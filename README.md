@@ -78,8 +78,12 @@ Press **`?`** in-game for the full keybinding list.
 | Key | Action |
 | --- | --- |
 | Mouse / `Space` | Click Big Cookie, Golden Cookies, Reindeer, Store, Minigames, Menus |
-| `Shift` / `Ctrl` + Click | Buy/sell 100 or 10 · Vault upgrades · Multi-plant/harvest in Garden |
+| `Shift` / `Ctrl` + Click | Buy/sell 100 or 10 · Vault upgrades · Multi-plant in Garden |
+| `Shift+Ctrl` + Click | On a seed, harvest all mature plants of that type |
 | `1`–`4` | Open Garden · Stock Market · Pantheon · Grimoire |
+| `Tab` / `Shift+Tab` | Move between visible minigame controls · `Enter` activates · `Esc` clears focus |
+| `X` / `V` / `Z` | Apply Shift / Ctrl / both to the focused or hovered control |
+| `Up` / `Down` | Scroll the active list to reveal more controls |
 | `C` / `B` | Switch store detail level / toggle buy and sell |
 | `Left` / `Right` | Switch between bakery, production and store below 36 columns |
 | `O` / `T` / `I` / `A` | Options · Stats · Info · Legacy / Ascend |

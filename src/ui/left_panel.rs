@@ -315,8 +315,7 @@ fn add_bakery_hit(screen: &mut ScreenBuffer, g: &GameState, x: i32, y: i32, w: i
     screen.add_hit(hit);
 }
 
-fn add_cookie_hit(screen: &mut ScreenBuffer, x: i32, y: i32, w: i32, h: i32) {
-    let mut hit = HitRegion::new("bigCookie", x, y, w, h, 14);
+fn add_cookie_hit(screen: &mut ScreenBuffer, mut hit: HitRegion) {
     hit.on_click = Some(HitAction::ClickBigCookie);
     hit.on_wheel = Some(WheelAction::BigCookieTriggerFinger);
     screen.add_hit(hit);
@@ -570,7 +569,7 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
             screen.draw_centered(x, by + 1, w, &format!("+{gain}{suffix}"), THEME.text_muted, None, 0);
         }
     }
-    add_cookie_hit(screen, x, bake_y, w, art_h + captions);
+    add_cookie_hit(screen, HitRegion::new("bigCookie", x, bake_y, w, art_h + captions, 14));
     render_minimal_buffs(screen, state, g, PanelRect { x, y: end - effects, w, h: effects });
 
     let milk = get_milk_visual(g);
@@ -752,7 +751,6 @@ fn render_full_bakery(
         .min((cookie_area_h as f64) * ch * 0.82)
         .max(cw.min(ch) * 2.0);
     let base_w = (resting / cw).round().max(2.0) as i32;
-    let base_diam_h = (resting / ch).round().max(1.0) as i32;
     let cookie_cx = x as f64 + w as f64 / 2.0;
     let half_h = resting / ch / 2.0;
     let cy_lo = cookie_area_top as f64 + half_h;
@@ -814,7 +812,8 @@ fn render_full_bakery(
                         0,
                         scroll_y,
                         &BlitOpts {
-                            alpha_scale: fade,
+                            // Keep the tiled layer behind the moving foreground particles.
+                            alpha_scale: 0.24 * fade,
                             ..Default::default()
                         },
                     );
@@ -832,7 +831,7 @@ fn render_full_bakery(
                     0,
                     scroll_y,
                     &BlitOpts {
-                        alpha_scale: 0.75,
+                        alpha_scale: 0.38,
                         additive: true,
                         ..Default::default()
                     },
@@ -1093,18 +1092,15 @@ fn render_full_bakery(
             cookie_cx,
             cookie_cy,
             resting / cw,
-            y,
+            cookie_area_top,
             y + h,
             w,
         );
     }
 
-    let base_left = (cookie_cx - base_w as f64 / 2.0).round() as i32;
-    let base_top = (cookie_cy - base_diam_h as f64 / 2.0).round() as i32;
-    let cookie_hover = mouse.x >= base_left
-        && mouse.x < base_left + base_w
-        && mouse.y >= base_top
-        && mouse.y < base_top + base_diam_h;
+    // Use the resting disc for both the spring and input, independent of its animation.
+    let cookie_hit = HitRegion::ellipse("bigCookie", cookie_cx, cookie_cy, resting / (2.0 * cw), half_h, 14);
+    let cookie_hover = cookie_hit.contains(mouse.x, mouse.y);
 
     let scale = if g.prefs.wobbly {
         state.step_cookie_spring(cookie_hover, mouse.down, now)
@@ -1211,7 +1207,7 @@ fn render_full_bakery(
         }
     }
 
-    add_cookie_hit(screen, base_left, base_top, base_w, base_diam_h);
+    add_cookie_hit(screen, cookie_hit);
 
     if milk_height > 0.0 {
         paint_dual_layer_milk(screen, g, sprites, rect, milk_vis, milk_height);
@@ -1493,15 +1489,14 @@ fn render_full_bakery(
         );
     }
 
-    // `#bakeryName`, `#cookies`, `#buffs` float ON TOP of `#backgroundLeftCanvas` (`index.html:103-106`)
-    // so orbiting cursors & top wrinklers pass cleanly BEHIND the translucent dark counter strip!
+    // Keep the name and production values readable over the moving background.
     let cur_y = name_y;
     let bakery_label = bakery_title(g);
     let rib_w = ((w as f64 * 0.78).round() as i32).clamp(1, (w - 2).max(1));
     let rib_x = x + (w - rib_w) / 2;
     let name_hover = mouse.y == cur_y && mouse.x >= rib_x && mouse.x < rib_x + rib_w;
     if pixel_mode {
-        let alpha = if name_hover { 136u8 } else { 102u8 };
+        let alpha = if name_hover { 178u8 } else { 144u8 };
         let key = format!("bakeryPill/{alpha}");
         screen.paint_rgba_surface(rib_x, cur_y, rib_w, 1, &key, &BlitOpts::default(), |i, j, ww, hh| {
             let rad = (hh as f64 * 0.45).min(12.0);
@@ -1545,7 +1540,7 @@ fn render_full_bakery(
     if pixel_mode {
         let band_h = (counter_end - counter_y).max(1);
         screen.paint_rgba_surface(x, counter_y, w, band_h, "cookiesBand", &BlitOpts::default(), |_, _, _, _| {
-            [0, 0, 0, 102]
+            [0, 0, 0, 146]
         });
     } else {
         let counter_bg = lerp_color(bg_theme.vignette, 0x000000, 0.55);

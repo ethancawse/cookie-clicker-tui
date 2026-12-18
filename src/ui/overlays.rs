@@ -15,7 +15,8 @@ use crate::tui::screen::{
     TooltipSource, WheelAction, ATTR_BOLD, ATTR_ITALIC, THEME,
 };
 use crate::tui::sprites::{Sprite, SpriteAtlas, YOU_GENE_LENS};
-use crate::ui::helpers::{ASCENSION_MODES, LANGS, MUSIC_TRACKS};
+use cookie_engine::loc::LANGS;
+use crate::ui::helpers::{ASCENSION_MODES, MUSIC_TRACKS};
 use crate::ui::menu_style::{
     button, caption, dialog_framed, hairline, input_well, label_left, over, section, ButtonOpts,
     MENU,
@@ -2290,7 +2291,7 @@ fn render_pick_challenge_prompt(
 
 fn render_change_lang_prompt(
     screen: &mut ScreenBuffer,
-    state: &UiState,
+    state: &mut UiState,
     sprites: &mut SpriteAtlas,
     prompt: &cookie_engine::state::PromptState,
 ) {
@@ -2316,7 +2317,18 @@ fn render_change_lang_prompt(
     );
 
     let col_w = ((box_w - 4) / cols as i32).max(6);
-    for (i, &(code, name)) in LANGS.iter().enumerate() {
+    let visible = (box_h - 4).max(0) as usize;
+    let rows = LANGS.len().div_ceil(cols);
+    let max = rows.saturating_sub(visible);
+    state.prompt_input.scroll = state.prompt_input.scroll.min(max);
+    if max > 0 && visible > 0 {
+        let mut scroll = HitRegion::new("languageScroll", bx, by + 2, box_w, visible as i32, 101);
+        scroll.on_wheel = Some(WheelAction::Scroll { key: "__prompt__".into(), step: 1, max });
+        screen.add_hit(scroll);
+        screen.draw_scrollbar(bx + box_w - 2, by + 2, visible as i32, state.prompt_input.scroll, rows, visible);
+    }
+    for (i, lang) in LANGS.iter().skip(state.prompt_input.scroll * cols).enumerate() {
+        let (code, name) = (lang.code, lang.name_native);
         let r = (i / cols) as i32;
         let c = (i % cols) as i32;
         let lx = bx + 2 + c * col_w;
@@ -2477,22 +2489,23 @@ pub fn render_help_overlay(
         ("Left Click", "Click Cookie, Golden/Wrath Cookies, Wrinklers, Store, Menus, Minigames"),
         ("Right Click", "Quick-sell 1 building in Store · Unslot spirit in Pantheon"),
         ("Shift + Click", "Buy or sell 100 · Vault an upgrade · Plant multiple seeds"),
-        ("Ctrl + Click", "Buy or sell 10 · Harvest one species in the Garden"),
+        ("Ctrl + Click", "Buy or sell 10 · Shift+Ctrl on a seed harvests mature plants of that type"),
         ("Drag & Drop", "Drag spirits to sockets in Pantheon · Pan Ascension constellation"),
         ("Mouse Wheel", "Scroll panels/lists · Zoom Ascension · Click cookie (Trigger finger)"),
-        ("Space / Enter", "Click the Big Cookie (or confirm focused Prompt button)"),
+        ("Space / Enter", "Bake · Enter activates the focused control when navigating"),
         ("Ctrl+S / S", "Save game immediately (autosaves every 60s)"),
         ("Ctrl+O / E", "Import Save (Ctrl+O) · Export Save (E / Ctrl+E)"),
         ("O / T / I / A", "Options · Stats (Tab cycles tabs) · Info · Legacy / Ascend"),
         ("N / G / U", "Rename Bakery · Pop active Golden Cookie/Reindeer · Harvest Lump"),
         ("B / C / M", "Toggle Buy/Sell · Toggle Store Cards/List · Mute/Unmute SFX"),
         ("1 / 2 / 3 / 4", "Toggle Garden / Stock Market / Pantheon / Grimoire (when Lv.1+)"),
+        ("Tab/Shift+Tab", "Next/previous visible minigame control · Enter to use · Esc to leave focus"),
         ("Up/Dn/PgUp/Dn", "Scroll active panel/menu/store (or pan Ascension map)"),
         ("Left / Right", "Switch panes in a narrow window (under 36 columns)"),
         ("Tab / Esc", "Cycle menu sections or prompt buttons · Close a menu"),
         ("F7", "Cycle available display modes (Minimal / Classic / Full)"),
         ("Ctrl+L", "Force full redraw · [ and ] scroll tooltips"),
-        ("Hover X/V/Z", "Shift / Ctrl / both + click without holding keys"),
+        ("X / V / Z", "Shift / Ctrl / both on the focused or hovered control"),
         ("? / F1 / Q", "Show help · Q saves and quits during play"),
     ];
 
@@ -2839,13 +2852,17 @@ pub fn render_tooltip(
     sprites: &mut SpriteAtlas,
 ) {
     state.tooltip_rect = None;
-    let mouse = state.mouse;
-    if mouse.x < 0 || mouse.y < 0 {
-        return;
-    }
-    let Some(hit) = screen.hits.hit_test(mouse.x, mouse.y, |r| r.tooltip.is_some()).cloned() else {
-        return;
+    let mut mouse = state.mouse;
+    let hit = if state.minigame_focus.is_empty() {
+        screen.hits.hit_test(mouse.x, mouse.y, |r| r.tooltip.is_some())
+    } else {
+        screen.hits.find_by_id(&state.minigame_focus)
     };
+    let Some(hit) = hit.cloned() else { return };
+    if !state.minigame_focus.is_empty() {
+        mouse.x = hit.x + hit.w / 2;
+        mouse.y = hit.y + hit.h / 2;
+    }
     let Some(ref src) = hit.tooltip else {
         return;
     };

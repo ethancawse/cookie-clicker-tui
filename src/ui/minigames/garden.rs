@@ -203,8 +203,9 @@ fn render_garden_pixel(
     let vis_rows = (grid_h / seed_h).max(1) as usize;
     let cols_full = (iw / seed_w).max(1) as usize;
     let rows_full = unlocked_seeds.len().div_ceil(cols_full);
-    let need_scroll = rows_full > vis_rows && iw > seed_w;
-    let usable_w = if need_scroll { (iw - 1).max(seed_w) } else { iw };
+    // Even a single wide seed must not turn the scrollbar into a harvest target.
+    let usable_w = iw - i32::from(rows_full > vis_rows);
+    let seed_w = seed_w.min(usable_w);
     let cols = (usable_w / seed_w).max(1) as usize;
     let total_rows = unlocked_seeds.len().div_ceil(cols);
     let cur_scroll = super::list_scroll(
@@ -272,6 +273,9 @@ fn render_garden_pixel(
                         ..Default::default()
                     },
                 );
+            } else {
+                let (tag, color) = plant_short(pl.key, seed_w < 3);
+                screen.draw_centered(sx, sy, seed_w, tag, if is_sel { THEME.gold } else { color }, None, ATTR_BOLD);
             }
             let mut sbtn = HitRegion::new(format!("gardenSeedBtn-{pid}"), sx, sy, seed_w, seed_h, 22);
             sbtn.on_click = Some(HitAction::GardenClickSeed(pid));
@@ -1141,10 +1145,10 @@ pub fn render_garden(
             }
             let cursor = if !is_sel { ' ' } else if minimal { '▌' } else { '>' };
             screen.set_cell(seed_x, ry, cursor, if minimal { BRASS } else { THEME.gold }, text_bg, attr);
-            let (name_x, name, show_cost) = if minimal {
+            let (name_x, show_cost) = if minimal {
                 let fg = if is_sel { BRASS } else if can_plant { MINT } else { THEME.text_muted };
                 screen.draw_text(seed_x + 1, ry, short, fg, Some(bg), ATTR_BOLD, short.len());
-                (seed_x + short.len() as i32 + 2, pl.name, sw >= 24)
+                (seed_x + short.len() as i32 + 2, sw >= 24)
             } else if let Some(seed_sp) = sprites.get_garden_plant(pl.icon as usize, 0, 2.0, 1.0) {
                 screen.blit_sprite(
                     &seed_sp,
@@ -1160,10 +1164,10 @@ pub fn render_garden(
                         ..Default::default()
                     },
                 );
-                (seed_x + 4, if sw < 12 { short } else { pl.name }, sw >= 28)
+                (seed_x + 4, sw >= 28)
             } else {
                 screen.set_cell(seed_x + 1, ry, 'o', if can_plant { col } else { THEME.text_dim }, text_bg, attr);
-                (seed_x + 3, pl.name, sw >= 24)
+                (seed_x + 3, sw >= 24)
             };
             let mut name_w = seed_x + sw - name_x;
             if show_cost {
@@ -1182,6 +1186,9 @@ pub fn render_garden(
             } else {
                 THEME.text_dim
             };
+            // Minimal already shows a unique tag. Don't rely on a clipped name
+            // alone to distinguish e.g. White mildew from White chocoroot.
+            let name = if !minimal && display_width(pl.name) as i32 > name_w { short } else { pl.name };
             screen.draw_text(name_x, ry, name, fg, text_bg, attr, name_w.max(0) as usize);
 
             let mut sbtn = HitRegion::new(format!("gardenSeedBtn-{pid}"), seed_x, ry, sw, 1, 22);

@@ -168,8 +168,10 @@ impl App {
             let _ = game.loc.load_js_source("EN", &en_src);
         }
         if lang_code != "EN" {
-            if let Some(src) = paths.load_asset_text(&format!("loc/{lang_code}.js")) {
-                let _ = game.loc.load_js_source(&lang_code, &src);
+            let loaded = paths.load_asset_text(&format!("loc/{lang_code}.js"))
+                .is_some_and(|src| game.loc.load_js_source(&lang_code, &src).is_ok());
+            if !loaded && opts.lang.is_some() {
+                return Err(format!("Could not load language {lang_code}. See --help for available languages."));
             }
         }
         game.calculate_gains();
@@ -210,7 +212,7 @@ impl App {
             .unwrap_or_else(|| storage.get("tuiEco") == Some("on"));
         state.update_check_enabled =
             !opts.no_update_check && storage.get("tuiUpdateCheck") != Some("off");
-        state.lang_code = lang_code;
+        state.lang_code.clone_from(&game.loc.lang_id);
         state.has_steam_save = paths.steam_save_path.is_some();
         state.steam_save_display = paths
             .steam_save_path
@@ -800,7 +802,7 @@ impl App {
         if !self.game.timedout {
             self.game.logic();
             if !self.opts.ephemeral
-                && !self.game.on_ascend
+                && self.can_access_save()
                 && self.game.prefs.autosave
                 && self.game.t > 0
                 && self.game.t % (self.game.fps as u64 * 60) == 0
@@ -821,6 +823,17 @@ impl App {
         self.state.crumb_particles.clear();
         self.state.popups.clear();
         self.state.last_cookie_click_ms = 0.0;
+        self.state.minigame_focus.clear();
+        self.state.minigame_hits = 0..0;
+        self.state.selected_god_id = None;
+        self.state.selected_stock_id = 0;
+        self.state.last_opened_mg = None;
+        self.state.open_minigame = self.game.buildings.iter().enumerate()
+            .find(|(id, b)| b.on_minigame && self.game.is_minigame_ready(*id))
+            .map(|(id, _)| BUILDINGS[id].name.to_owned());
+        self.state.last_ticker.clear();
+        self.state.old_ticker.clear();
+        self.game.get_new_ticker(true);
         self.game.calculate_gains();
         self.game.refresh_store();
         self.game.rebuild_upgrades();
@@ -830,7 +843,15 @@ impl App {
         self.state.diorama_key = std::array::from_fn(|_| (String::new(), 0, 0));
     }
 
+    // Reincarnation resets the bakery before starting its cosmetic intro.
+    pub(crate) fn can_access_save(&self) -> bool {
+        !self.game.on_ascend && self.game.ascend_timer == 0
+    }
+
     pub fn save_now(&mut self) -> bool {
+        if !self.can_access_save() {
+            return false;
+        }
         if self.opts.ephemeral {
             return true;
         }
@@ -849,6 +870,9 @@ impl App {
     }
 
     pub fn save_to_file(&mut self, path: &Path) -> Result<String, String> {
+        if !self.can_access_save() {
+            return Err("Reincarnate before saving.".into());
+        }
         check_destination(&self.paths, path)?;
         let data = self.game.write_save(1);
         save_file_atomic(path, &data, self.paths.steam_save_path.as_deref())?;
@@ -857,7 +881,7 @@ impl App {
 
     pub fn import_save_str(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if !self.can_access_save() || trimmed.is_empty() {
             return false;
         }
         if self.game.load_save(trimmed, false).is_ok() {
@@ -871,11 +895,17 @@ impl App {
     }
 
     pub fn import_save_from_file(&mut self, path: &Path) -> Result<bool, String> {
+        if !self.can_access_save() {
+            return Err("Reincarnate before importing.".into());
+        }
         let raw = fs::read_to_string(path).map_err(|e| format!("Could not read file: {e}"))?;
         Ok(self.import_save_str(&raw))
     }
 
     pub fn import_steam_save(&mut self) -> bool {
+        if !self.can_access_save() {
+            return false;
+        }
         let Some(ref sp) = self.paths.steam_save_path.clone() else {
             return false;
         };
@@ -965,7 +995,7 @@ impl App {
     }
 
     pub fn save_and_quit(&mut self) {
-        if !self.game.on_ascend && !self.save_now() {
+        if self.can_access_save() && !self.save_now() {
             self.dirty = true;
             return;
         }
@@ -1023,6 +1053,7 @@ impl App {
 
     pub fn render_to_buffer(&mut self) {
         self.screen.clear(THEME.bg_deep, THEME.text);
+        self.state.minigame_hits = 0..0;
         if !self.full_layout() {
             self.dirty = false;
             return;
@@ -1131,6 +1162,12 @@ impl App {
         if self.state.show_help {
             self.screen.hits.clear();
         }
+        if self.state.minigame_hits.is_empty() || self.game.prompt_on || self.state.custom_modal.is_some()
+            || self.state.show_help || self.game.timedout
+        {
+            self.state.minigame_hits = 0..0;
+            self.state.minigame_focus.clear();
+        }
         render_help_overlay(&mut self.screen, &mut self.state, &mut self.sprites);
         if self.state.dragging_god_id.is_none() && !self.state.ascend_panning {
             render_tooltip(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
@@ -1152,6 +1189,10 @@ impl App {
             self.render_to_buffer();
         }
         self.touch_activity();
+        if !self.state.minigame_focus.is_empty() {
+            self.state.minigame_focus.clear();
+            self.dirty = true;
+        }
         self.state.mouse.x = ev.x;
         self.state.mouse.y = ev.y;
 
@@ -1391,6 +1432,17 @@ impl App {
     }
 
     pub fn dispatch_action(&mut self, act: HitAction, click_x: i32, click_y: i32, shift: bool, ctrl: bool) {
+        if !self.can_access_save() && matches!(
+            act,
+            HitAction::SaveNow | HitAction::ExportSave | HitAction::ImportSave
+                | HitAction::OpenSaveFileModal | HitAction::OpenLoadFileModal
+                | HitAction::ImportSteamSave | HitAction::ExportCopyClip
+                | HitAction::ExportSaveFile | HitAction::ImportPasteClip
+                | HitAction::ImportLoadFile | HitAction::ImportSteamFromPrompt
+                | HitAction::ImportSaveSubmit
+        ) {
+            return;
+        }
         self.last_click_term = Some((click_x, click_y));
         match act {
             HitAction::Noop => {}
@@ -1483,6 +1535,8 @@ impl App {
                 }
             }
             HitAction::ToggleMinigame(name) => {
+                self.state.minigame_focus.clear();
+                self.state.minigame_hits = 0..0;
                 if let Some(bid) = BUILDINGS.iter().position(|b| b.name == name) {
                     if self.state.open_minigame.as_deref() == Some(name.as_str()) {
                         self.state.open_minigame = None;
@@ -1498,6 +1552,8 @@ impl App {
             }
             HitAction::CloseMinigame => {
                 self.state.open_minigame = None;
+                self.state.minigame_focus.clear();
+                self.state.minigame_hits = 0..0;
                 for b in &mut self.game.buildings {
                     b.on_minigame = false;
                 }
@@ -1721,8 +1777,10 @@ impl App {
             }
             HitAction::ClickUpgradeStore(uid) => {
                 let u = &UPGRADES[uid];
-                if shift && self.game.has("Inspired checklist") && !matches!(u.pool, cookie_engine::data::Pool::Toggle | cookie_engine::data::Pool::Tech) {
-                    self.game.toggle_vault(uid);
+                if shift {
+                    if self.game.has("Inspired checklist") && !matches!(u.pool, cookie_engine::data::Pool::Toggle | cookie_engine::data::Pool::Tech) {
+                        self.game.toggle_vault(uid);
+                    }
                 } else if uid == 452
                     && self.game.prefs.ask_lumps
                     && self.game.upgrade_can_buy(uid)
@@ -1767,15 +1825,12 @@ impl App {
                 self.state.minigame_expanded = !self.state.minigame_expanded;
             }
             HitAction::GardenClickTile(px, py) => {
-                let tile = self.game.garden_get_tile(px as isize, py as isize);
-                if ctrl && tile[0] > 0 {
-                    self.game.garden_harvest_all(Some((tile[0] - 1) as usize), true, false);
-                } else {
-                    self.game.garden_click_tile(px, py, shift);
-                }
+                self.game.garden_click_tile(px, py, shift);
             }
             HitAction::GardenClickSeed(pid) => {
-                if self.game.garden.seed_selected == pid as i32 {
+                if shift && ctrl {
+                    self.game.garden_harvest_all(Some(pid), true, false);
+                } else if self.game.garden.seed_selected == pid as i32 {
                     self.game.garden.seed_selected = -1;
                 } else {
                     self.game.garden.seed_selected = pid as i32;
@@ -2064,11 +2119,7 @@ impl App {
                 self.state.prompt_input.cursor = r.chars().count();
                 self.state.prompt_input.value = r;
             }
-            HitAction::ExportCopyClip => {
-                let s = self.state.prompt_input.value.clone();
-                copy_to_clipboard(&s);
-                self.game.notify("Copied!", "Save string copied to clipboard.", [16, 5], 3.0);
-            }
+            HitAction::ExportCopyClip => self.copy_prompt_value("Save string copied to clipboard.", [16, 5]),
             HitAction::ExportSaveFile => {
                 self.game.close_prompt();
                 self.dispatch_action(HitAction::OpenSaveFileModal, click_x, click_y, shift, ctrl);
@@ -2135,11 +2186,7 @@ impl App {
                     }
                 }
             }
-            HitAction::GiftCopyCode => {
-                let code = self.state.prompt_input.value.clone();
-                copy_to_clipboard(&code);
-                self.game.notify("Gift Code Copied!", "Share it with any Cookie Clicker player.", [34, 6], 4.0);
-            }
+            HitAction::GiftCopyCode => self.copy_prompt_value("Gift code copied to clipboard.", [34, 6]),
             HitAction::GiftRedeemPaste => {
                 let clip = read_from_clipboard();
                 if !clip.is_empty() {
@@ -2170,17 +2217,9 @@ impl App {
             HitAction::ModDeleteAll => {
                 self.game.mod_save_data.clear();
             }
-            HitAction::PermaPick(uid, slot) => {
-                self.game.put_upgrade_in_permanent_slot(uid as i32, slot);
-            }
-            HitAction::PermaConfirm(slot) => {
-                self.game.permanent_upgrades[slot] = self.game.selecting_permanent_upgrade;
-                self.game.build_ascend_tree();
-                self.game.close_prompt();
-            }
-            HitAction::PermaClear(slot) => {
-                self.game.put_upgrade_in_permanent_slot(-1, slot);
-            }
+            HitAction::PermaPick(uid, _) => self.game.selecting_permanent_upgrade = uid as i32,
+            HitAction::PermaClear(_) => self.game.selecting_permanent_upgrade = -1,
+            HitAction::PermaConfirm(slot) => self.confirm_permanent_upgrade(slot),
             HitAction::AuraPick(id, slot) => {
                 self.game.selecting_dragon_aura = id;
                 let _ = slot;
@@ -2229,10 +2268,7 @@ impl App {
                     false,
                 );
             }
-            HitAction::YouCopyGenes => {
-                copy_to_clipboard(&self.state.prompt_input.value);
-                self.game.notify("Copied!", "Clone genes copied to clipboard.", [0, 0], 3.0);
-            }
+            HitAction::YouCopyGenes => self.copy_prompt_value("Clone genes copied to clipboard.", [0, 0]),
             HitAction::CustomModalConfirm => self.execute_custom_modal(),
             HitAction::CustomModalCancel => self.state.custom_modal = None,
             HitAction::CustomModalUseSteam => {
@@ -2254,15 +2290,33 @@ impl App {
         self.last_click_term = None;
     }
 
+    fn copy_prompt_value(&mut self, message: &str, icon: [u16; 2]) {
+        if copy_to_clipboard(&self.state.prompt_input.value) {
+            self.game.notify("Copied!", message, icon, 3.0);
+        } else {
+            self.game.notify("Clipboard not confirmed", "Check your clipboard or copy the text manually.", icon, 5.0);
+        }
+    }
+
+    fn confirm_permanent_upgrade(&mut self, slot: usize) {
+        self.game.put_upgrade_in_permanent_slot(self.game.selecting_permanent_upgrade, slot);
+        self.game.build_ascend_tree();
+        self.game.close_prompt();
+    }
+
     fn execute_prompt_option(&mut self, pid: &str, action: &str) {
         if action == "close" {
             self.game.close_prompt();
+        } else if let Some(slot) = action.strip_prefix("perma:").and_then(|s| s.parse().ok()) {
+            self.confirm_permanent_upgrade(slot);
         } else if action == "ascend" || (pid == "Ascend" && action != "cancel") {
             self.game.close_prompt();
             self.game.ascend(true);
         } else if action == "reincarnate" || (pid == "Reincarnate" && action != "cancel") {
             self.game.close_prompt();
             self.game.reincarnate(true);
+            self.state.open_minigame = None;
+            self.state.selected_god_id = None;
         } else if action == "wipe2" {
             self.game.open_prompt(
                 "ReallyWipeSave",
@@ -2665,6 +2719,27 @@ impl App {
         }
     }
 
+    // Cycle only the controls drawn by the activity. Keep their IDs rather than
+    // coordinates: scrolling and changes in the window size move the same target.
+    fn cycle_minigame_focus(&mut self, backwards: bool) {
+        if self.state.minigame_hits.is_empty() || self.screen.hits.regions.is_empty() {
+            self.render_to_buffer();
+        }
+        let hits = &self.screen.hits.regions[self.state.minigame_hits.clone()];
+        let current = hits.iter().position(|hit| hit.id == self.state.minigame_focus);
+        let next = if backwards {
+            let (before, after) = hits.split_at(current.unwrap_or(hits.len()));
+            before.iter().rev().chain(after.iter().rev()).find(|hit| hit.on_click.is_some())
+        } else {
+            let (before, after) = hits.split_at(current.map_or(0, |i| i + 1));
+            after.iter().chain(before).find(|hit| hit.on_click.is_some())
+        };
+        if let Some(hit) = next {
+            self.state.minigame_focus.clone_from(&hit.id);
+        }
+        self.dirty = true;
+    }
+
     pub fn handle_key(&mut self, ev: KeyEvent) {
         self.touch_activity();
         let name = ev.name.to_lowercase();
@@ -2803,6 +2878,8 @@ impl App {
                 self.game.special_tab.clear();
             } else if !self.game.on_menu.is_empty() {
                 self.game.on_menu.clear();
+            } else if !self.state.minigame_focus.is_empty() {
+                self.state.minigame_focus.clear();
             } else if self.state.selected_god_id.is_some() {
                 self.state.selected_god_id = None;
             } else if self.game.garden.seed_selected >= 0 {
@@ -2819,24 +2896,29 @@ impl App {
             return;
         }
         if ev.ctrl && name == "o" {
-            self.open_import_save_prompt();
+            self.dispatch_action(HitAction::ImportSave, 0, 0, false, false);
             self.dirty = true;
             return;
         }
         if ev.ctrl && name == "e" {
-            self.open_export_save_prompt();
+            self.dispatch_action(HitAction::ExportSave, 0, 0, false, false);
             self.dirty = true;
             return;
         }
 
         if name == "q" {
             if self.game.prefs.warn {
+                let (message, label) = if self.can_access_save() {
+                    ("<h3>Save and quit?</h3>Save your bakery and close the terminal game?", "Save and quit")
+                } else {
+                    ("<h3>Quit without saving?</h3>Reincarnate first to save your progress.", "Quit without saving")
+                };
                 self.game.open_prompt(
                     "TuiQuit",
-                    "<h3>Save and quit?</h3>Save your bakery and close the terminal game?".into(),
+                    message.into(),
                     vec![
                         PromptOption { label: "Cancel".into(), action: "close".into() },
-                        PromptOption { label: "Save and quit".into(), action: "quit".into() },
+                        PromptOption { label: label.into(), action: "quit".into() },
                     ],
                     false,
                 );
@@ -2852,6 +2934,34 @@ impl App {
             self.state.show_help = !self.state.show_help;
             self.dirty = true;
             return;
+        }
+
+        if self.state.open_minigame.is_some() && self.center_visible() && self.game.on_menu.is_empty()
+            && !self.game.on_ascend && self.game.ascend_timer == 0
+            && self.game.choice_selector_on < 0 && !self.state.show_sesame
+        {
+            if name == "tab" {
+                self.cycle_minigame_focus(ev.shift);
+                return;
+            }
+            if !self.state.minigame_focus.is_empty() && matches!(name.as_str(), "enter" | "x" | "v" | "z") {
+                if self.screen.hits.regions.is_empty() || self.state.minigame_hits.is_empty() {
+                    self.render_to_buffer();
+                }
+                if let Some(hit) = self.screen.hits.find_by_id(&self.state.minigame_focus) {
+                    let modifiers = match name.as_str() {
+                        "enter" => Some((ev.shift, ev.ctrl)),
+                        _ if matches!(hit.on_click, Some(HitAction::GardenClickTile(..) | HitAction::GardenClickSeed(_)
+                            | HitAction::GardenHarvestAll | HitAction::MarketToggleHide(_))) => Some((name != "v", name != "x")),
+                        _ => None,
+                    };
+                    if let (Some(act), Some((shift, ctrl))) = (hit.on_click.clone(), modifiers) {
+                        self.dispatch_action(act, hit.x + hit.w / 2, hit.y + hit.h / 2, shift, ctrl);
+                        self.dirty = true;
+                    }
+                }
+                return;
+            }
         }
 
         // Hover X / V / Z modifier click emulation (for Windows Terminal!)
@@ -2926,6 +3036,10 @@ impl App {
             return;
         }
 
+        // A scroll and the next Tab can arrive in the same input batch.
+        if matches!(name.as_str(), "up" | "down" | "pageup" | "pagedown" | "home" | "end") {
+            self.state.minigame_hits = 0..0;
+        }
         // Scroll navigation keys
         match name.as_str() {
             "up" => { self.scroll_active_panel(-1); self.dirty = true; return; }
@@ -2965,7 +3079,7 @@ impl App {
                 }
             }
             "s" => self.dispatch_action(HitAction::SaveNow, 0, 0, false, false),
-            "e" => self.open_export_save_prompt(),
+            "e" => self.dispatch_action(HitAction::ExportSave, 0, 0, false, false),
             "o" => self.dispatch_action(HitAction::ShowMenu("prefs".into()), 0, 0, false, false),
             "t" => self.dispatch_action(HitAction::ShowMenu("stats".into()), 0, 0, false, false),
             "i" => self.dispatch_action(HitAction::ShowMenu("log".into()), 0, 0, false, false),
@@ -3485,6 +3599,10 @@ mod tests {
         app.game.unlock("Pointier hats");
         app.game.rebuild_upgrades();
         let before_owned = app.game.upgrades_owned;
+        let before_cookies = app.game.cookies;
+        app.dispatch_action(HitAction::ClickUpgradeStore(wiz_uid), 0, 0, true, false);
+        assert_eq!(app.game.cookies, before_cookies, "a vault gesture must not purchase an upgrade");
+        assert!(!app.game.has("Pointier hats"));
         app.dispatch_action(HitAction::ClickUpgradeStore(wiz_uid), 0, 0, false, false);
         assert!(app.game.has("Pointier hats"), "Wizard tower upgrade should be purchased cleanly");
         assert_eq!(app.game.upgrades_owned, before_owned + 1);
@@ -3604,6 +3722,47 @@ mod tests {
     }
 
     #[test]
+    fn garden_seed_harvest_targets_only_mature_matches_in_each_layout() {
+        for (cols, rows, mode) in [
+            (75, 18, DisplayMode::Classic),
+            (75, 18, DisplayMode::Minimal),
+            (160, 40, DisplayMode::Full),
+        ] {
+            let mut app = make_fresh_app(cols, rows, mode == DisplayMode::Full);
+            if mode == DisplayMode::Minimal {
+                app.set_display_mode(mode);
+            }
+            app.game.get_free_building(2, 1);
+            app.game.buildings[2].level = 9;
+            app.game.notes.clear();
+            app.state.open_minigame = Some("Farm".into());
+            app.state.minigame_expanded = true;
+            app.game.garden.unlocked_seeds.fill(true);
+            app.game.garden.unlocked_seeds[1] = false;
+            app.game.garden.unlocked_seeds[33] = false;
+            app.state.scroll_set("gardenSeeds", 100);
+            app.game.garden.plot[0][..4].copy_from_slice(&[[33, 75], [33, 90], [33, 74], [1, 90]]);
+            app.game.garden.seed_selected = 0;
+            app.render_to_buffer();
+            let (x, y) = target(&app, "gardenSeedBtn-32");
+            app.handle_mouse(MouseEvent { shift: true, ctrl: true, ..mouse(MouseKind::Down, x, y) });
+            assert_eq!(app.game.garden.plot[0][..4], [[0, 0], [0, 0], [33, 74], [1, 90]]);
+            assert_eq!(app.game.garden.seed_selected, 0);
+        }
+    }
+
+    #[test]
+    fn garden_ctrl_click_on_plot_only_harvests_that_tile() {
+        let mut app = make_fresh_app(75, 18, false);
+        app.game.buildings[2].level = 9;
+        app.game.garden.plot[0][..3].fill([1, 90]);
+        app.dispatch_action(HitAction::GardenClickTile(0, 0), 0, 0, false, true);
+        assert_eq!(app.game.garden.plot[0][..3], [[0, 0], [1, 90], [1, 90]]);
+        app.dispatch_action(HitAction::GardenClickTile(1, 0), 0, 0, true, true);
+        assert_eq!(app.game.garden.plot[0][..3], [[0, 0], [0, 0], [1, 90]]);
+    }
+
+    #[test]
     fn all_four_minigames_interactive_flows() {
         let mut app = make_fresh_app(140, 40, true);
         app.game.earn(1e15);
@@ -3669,8 +3828,78 @@ mod tests {
         for _ in 0..35 {
             app.tick_logic();
         }
-        assert!(app.game.grimoire.pending_gambler_spell.is_none(), "Gambler delayed cast should resolve within 35 ticks");
+        assert!(app.game.grimoire.pending_gambler_spells.is_empty(), "Gambler delayed cast should resolve within 35 ticks");
         app.render_to_buffer();
+    }
+
+    #[test]
+    fn ascension_protects_last_save_until_reincarnation() {
+        let mut app = make_fresh_app(140, 40, false);
+        let dir = std::env::temp_dir().join(format!("cookie-ascend-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        app.save_path = dir.join("save.txt");
+        app.opts.ephemeral = false;
+        let original = app.game.write_save(1);
+        fs::write(&app.save_path, &original).unwrap();
+        app.game.earn(12345.0);
+        for (timer, on_ascend) in [(1, false), (0, true)] {
+            app.game.ascend_timer = timer;
+            app.game.on_ascend = on_ascend;
+            for name in ["s", "e", "o"] {
+                app.handle_key(KeyEvent {
+                    name: name.into(), ctrl: true, shift: false, alt: false, ch: String::new(),
+                });
+                assert!(!app.game.prompt_on);
+            }
+            for action in [HitAction::OpenSaveFileModal, HitAction::OpenLoadFileModal] {
+                app.dispatch_action(action, 0, 0, false, false);
+                assert!(app.state.custom_modal.is_none());
+            }
+            assert!(!app.save_now());
+            assert!(app.save_to_file(&dir.join("export.txt")).is_err());
+            assert!(!app.import_save_str(&original));
+            app.save_and_quit();
+            assert!(app.quit_requested);
+            app.quit_requested = false;
+            assert_eq!(fs::read_to_string(&app.save_path).unwrap(), original);
+        }
+        app.game.reincarnate(true);
+        assert!(app.save_now());
+        assert_ne!(fs::read_to_string(&app.save_path).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ascension_permanent_slot_changes_only_on_confirmation() {
+        let mut app = make_fresh_app(140, 40, false);
+        app.game.on_ascend = true;
+        let node = upgrade_id_by_name("Permanent upgrade slot II").unwrap();
+        let uid = upgrade_id_by_name("Reinforced index finger").unwrap();
+        for id in [node, uid] {
+            app.game.upgrades[id].bought = true;
+            app.game.upgrades[id].unlocked = true;
+        }
+        let click = |app: &mut App, act| app.dispatch_action(act, 0, 0, false, false);
+        click(&mut app, HitAction::AscendClickNode(node));
+        click(&mut app, HitAction::PermaPick(uid, 1));
+        click(&mut app, HitAction::ClosePrompt);
+        assert_eq!(app.game.permanent_upgrades[1], -1);
+        click(&mut app, HitAction::AscendClickNode(node));
+        assert_eq!(app.game.selecting_permanent_upgrade, -1);
+        click(&mut app, HitAction::PermaPick(uid, 1));
+        app.render_to_buffer();
+        app.handle_key(KeyEvent {
+            name: "enter".into(), ctrl: false, shift: false, alt: false, ch: String::new(),
+        });
+        assert_eq!(app.game.permanent_upgrades[1], uid as i32);
+        click(&mut app, HitAction::AscendClickNode(node));
+        click(&mut app, HitAction::PermaClear(1));
+        click(&mut app, HitAction::ClosePrompt);
+        assert_eq!(app.game.permanent_upgrades[1], uid as i32);
+        click(&mut app, HitAction::AscendClickNode(node));
+        click(&mut app, HitAction::PermaClear(1));
+        click(&mut app, HitAction::PermaConfirm(1));
+        assert_eq!(app.game.permanent_upgrades[1], -1);
     }
 
     #[test]
@@ -3811,6 +4040,125 @@ mod tests {
         assert_eq!(app.game.buildings[0].amount, 27);
     }
 
+    fn press(app: &mut App, name: &str, shift: bool) {
+        app.handle_key(KeyEvent { name: name.into(), ch: name.into(), ctrl: false, shift, alt: false });
+    }
+
+    fn focus_control(app: &mut App, id: &str) {
+        app.render_to_buffer();
+        for _ in 0..app.screen.hits.regions.len() {
+            press(app, "tab", false);
+            if app.state.minigame_focus == id {
+                app.render_to_buffer();
+                return;
+            }
+        }
+        panic!("cannot focus {id} in {:?}", app.state.effective_display);
+    }
+
+    #[test]
+    fn minigame_keyboard_actions_follow_focus_across_layouts() {
+        for mode in [DisplayMode::Minimal, DisplayMode::Classic, DisplayMode::Full] {
+            let mut app = make_fresh_app(140, 40, mode == DisplayMode::Full);
+            if mode == DisplayMode::Minimal { app.set_display_mode(mode); }
+            app.game.earn(1e15);
+            for bid in 0..8 {
+                app.game.get_free_building(bid, 50);
+                app.game.buildings[bid].level = 9;
+            }
+            app.game.calculate_gains();
+            for _ in 0..10 { app.tick_logic(); }
+            app.game.notes.clear();
+            app.state.minigame_expanded = true;
+            press(&mut app, "1", false);
+            focus_control(&mut app, "gardenSeedBtn-0");
+            press(&mut app, "tab", false);
+            press(&mut app, "tab", true);
+            press(&mut app, "enter", false);
+            assert_eq!(app.game.garden.seed_selected, 0);
+            focus_control(&mut app, "gardenTile-1-1");
+            press(&mut app, "enter", false);
+            assert_eq!(app.game.garden.plot[1][1][0], 1);
+            app.game.garden.plot[1][1][1] = 90;
+            focus_control(&mut app, "gardenSeedBtn-0");
+            press(&mut app, "z", false);
+            assert_eq!(app.game.garden.plot[1][1], [0, 0]);
+
+            press(&mut app, "2", false);
+            focus_control(&mut app, "mktAct-0-1");
+            press(&mut app, "enter", false);
+            assert_eq!(app.game.market.goods[0].stock, 1);
+
+            press(&mut app, "3", false);
+            focus_control(&mut app, "pantheonGod-0");
+            press(&mut app, "enter", false);
+            focus_control(&mut app, "pantheonSlot-0");
+            press(&mut app, "enter", false);
+            assert_eq!(app.game.pantheon.slot[0], 0);
+
+            press(&mut app, "4", false);
+            app.game.grimoire.magic = app.game.grimoire.magic_m;
+            focus_control(&mut app, "grimoireSpellBtn-0");
+            app.handle_resize(120, 32);
+            press(&mut app, "enter", false);
+            assert_eq!(app.game.grimoire.spells_cast, 1);
+            assert_eq!(app.game.cookie_clicks, 0);
+            press(&mut app, "escape", false);
+            press(&mut app, "enter", false);
+            assert_eq!(app.game.cookie_clicks, 1);
+        }
+    }
+
+    #[test]
+    fn small_window_can_pick_last_language_and_recover_saved_panel() {
+        let mut app = make_probing_app(30, 12, Some(DisplayMode::Minimal));
+        app.dispatch_action(HitAction::ShowLangSelection, 0, 0, false, false);
+        app.render_to_buffer();
+        for _ in 0..3 { press(&mut app, "pagedown", false); }
+        app.render_to_buffer();
+        let (x, y) = target(&app, "langPick-NO");
+        app.handle_mouse(mouse(MouseKind::Down, x, y));
+        assert_eq!(app.game.loc.lang_id, "NO");
+        assert!(!app.game.prompt_on);
+        app.game.earn(1e15);
+        app.game.get_free_building(2, 5);
+        app.game.buildings[2].level = 1;
+        press(&mut app, "1", false);
+        let save = app.game.write_save(1);
+        press(&mut app, "1", false);
+        let old_news = app.game.ticker.clone();
+        assert!(app.import_save_str(&save));
+        assert_ne!(app.game.ticker, old_news);
+        assert_eq!(app.state.open_minigame.as_deref(), Some("Farm"));
+        app.render_to_buffer();
+        target(&app, "mgClose");
+    }
+
+    #[test]
+    fn crowded_muted_shelf_leaves_room_for_minigame_and_scrolls_to_last_badge() {
+        for full in [false, true] {
+            let mut app = make_fresh_app(75, 21, full);
+            if !full { app.set_display_mode(DisplayMode::Minimal); }
+            for b in &mut app.game.buildings[1..] {
+                b.amount = 1;
+                b.muted = true;
+            }
+            app.game.buildings[7].level = 1;
+            app.state.open_minigame = Some("Wizard tower".into());
+            app.game.notes.clear();
+            app.render_to_buffer();
+            target(&app, "grimoireSpellBtn-0");
+            let (x, y) = target(&app, "mutedScroll");
+            for _ in 0..8 {
+                app.handle_mouse(mouse(MouseKind::WheelDown, x, y));
+            }
+            app.render_to_buffer();
+            let (x, y) = target(&app, "muteBld-19");
+            app.handle_mouse(mouse(MouseKind::Down, x, y));
+            assert!(!app.game.buildings[19].muted);
+        }
+    }
+
     #[test]
     fn narrow_shortcuts_reveal_their_controls_and_scroll_only_the_visible_pane() {
         let mut app = make_probing_app(80, 24, Some(DisplayMode::Minimal));
@@ -3907,7 +4255,7 @@ mod tests {
                 .screen
                 .hits
                 .find_by_id("bigCookie")
-                .is_some_and(|h| center.0 >= h.x && center.0 < h.x + h.w && center.1 >= h.y && center.1 < h.y + h.h);
+                .is_some_and(|h| h.contains(center.0, center.1));
             app.handle_mouse(mouse(MouseKind::Down, center.0, center.1));
             assert_eq!(app.game.cookie_clicks, before_clicks + u64::from(on_live_cookie));
         }
@@ -3925,7 +4273,15 @@ mod tests {
         app.set_display_mode(DisplayMode::Classic);
         app.render_to_buffer();
         let cookie = app.screen.hits.find_by_id("bigCookie").unwrap();
-        assert!((cookie.w * 8 - cookie.h * 20).abs() <= 10);
+        // The enclosing rectangle includes partially covered cells. Measure
+        // the actual clickable diameters through the center, not that rectangle.
+        let width = (cookie.x..cookie.x + cookie.w)
+            .filter(|&x| cookie.contains(x, cookie.y + cookie.h / 2)).count() as i32;
+        let height = (cookie.y..cookie.y + cookie.h)
+            .filter(|&y| cookie.contains(cookie.x + cookie.w / 2, y)).count() as i32;
+        assert!(width >= app.compute_layout().left.w - 2);
+        assert!((width * 8 - height * 20).abs() <= 10);
+        assert!(!cookie.contains(cookie.x, cookie.y));
         app.set_display_mode(DisplayMode::Full);
         app.handle_graphics_report(GraphicsReport { width: Some(65), ..Default::default() });
         assert!(app.screen.pixels.is_none());

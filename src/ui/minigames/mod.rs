@@ -119,11 +119,39 @@ pub fn render_minigame(
     bid: usize,
     rect: PanelRect,
 ) {
+    let start = screen.hits.regions.len();
     match bid {
         2 => garden::render_garden(screen, state, g, sprites, rect),
         5 => market::render_market(screen, state, g, sprites, rect),
         6 => pantheon::render_pantheon(screen, state, g, sprites, rect),
         7 => grimoire::render_grimoire(screen, state, g, sprites, rect),
         _ => {}
+    }
+    state.minigame_hits = start..screen.hits.regions.len();
+    if state.minigame_focus.is_empty() {
+        return;
+    }
+    let Some(hit) = screen.hits.regions[state.minigame_hits.clone()].iter()
+        .find(|hit| hit.id == state.minigame_focus && hit.on_click.is_some())
+    else {
+        state.minigame_focus.clear();
+        return;
+    };
+    let (x, y, w, h) = (hit.x, hit.y, hit.w, hit.h);
+    if screen.pixels.is_some() {
+        screen.paint_rgba_surface(x, y, w, h, "minigameFocus", &Default::default(), |i, j, width, height| {
+            if i < 2 || j < 2 || i + 2 >= width || j + 2 >= height {
+                [255, 206, 92, 255]
+            } else {
+                [0; 4]
+            }
+        });
+    } else {
+        for row in y..y + h {
+            let start = row as usize * screen.width + x as usize;
+            let span = start..start + w as usize;
+            screen.bg[span.clone()].fill(BRASS);
+            screen.fg[span].fill(THEME.bg_deep);
+        }
     }
 }

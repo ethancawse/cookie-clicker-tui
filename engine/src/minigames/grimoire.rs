@@ -3,7 +3,7 @@
 use crate::data::{BUILDINGS, GRIMOIRE_SPELLS};
 use crate::format::{beautify, say_time};
 use crate::prng::SeedRng;
-use crate::state::GameState;
+use crate::state::{GameState, PendingGamblerSpell};
 
 impl GameState {
     pub fn grimoire_compute_magic_m(&mut self) {
@@ -83,7 +83,7 @@ impl GameState {
         let sp = &GRIMOIRE_SPELLS[spell_id];
         let is_fail = sp.has_fail && srng.next_f64() >= (1.0 - fail_chance);
 
-        let ok = self.grimoire_execute_spell(spell_id, is_fail, &mut srng);
+        let ok = self.grimoire_execute_spell(spell_id, is_fail, cost, &mut srng);
         if ok {
             if !passthrough {
                 self.grimoire.spells_cast += 1;
@@ -111,7 +111,13 @@ impl GameState {
         }
     }
 
-    fn grimoire_execute_spell(&mut self, spell_id: usize, is_fail: bool, srng: &mut SeedRng) -> bool {
+    fn grimoire_execute_spell(
+        &mut self,
+        spell_id: usize,
+        is_fail: bool,
+        cost: f64,
+        srng: &mut SeedRng,
+    ) -> bool {
         match (spell_id, is_fail) {
             // 0: Conjure Baked Goods
             (0, false) => {
@@ -331,11 +337,9 @@ impl GameState {
             }
             // 6: Gambler's Fever Dream
             (6, _) => {
-                let self_cost = self.grimoire_get_spell_cost(6);
+                let remaining = self.grimoire.magic - cost;
                 let eligible: Vec<usize> = (0..GRIMOIRE_SPELLS.len())
-                    .filter(|&i| {
-                        i != 6 && (self.grimoire.magic - self_cost) >= self.grimoire_get_spell_cost(i) * 0.5
-                    })
+                    .filter(|&i| i != 6 && remaining >= self.grimoire_get_spell_cost(i) * 0.5)
                     .collect();
                 if eligible.is_empty() {
                     self.popup("<div style=\"font-size:80%;\">No eligible spells!</div>", self.mouse_x, self.mouse_y);
@@ -343,7 +347,12 @@ impl GameState {
                 }
                 let pick = eligible[(srng.next_f64() * eligible.len() as f64).floor() as usize % eligible.len()];
                 let half_cost = self.grimoire_get_spell_cost(pick) * 0.5;
-                self.grimoire.pending_gambler_spell = Some((pick as u8, 30)); // 1 second = 30 ticks
+                self.grimoire.pending_gambler_spells.push_back(PendingGamblerSpell {
+                    spell_id: pick,
+                    ticks_remaining: 30,
+                    half_cost,
+                    refund: cost,
+                });
                 self.popup(
                     &format!(
                         "<div style=\"font-size:80%;\">Casting {}<br>for {} magic...</div>",
@@ -398,23 +407,22 @@ impl GameState {
         self.grimoire.magic_ps = regen;
         self.grimoire.magic = (self.grimoire.magic + regen).min(self.grimoire.magic_m);
 
-        // Delayed Gambler's Fever Dream cast
-        if let Some((sp_id, ticks)) = self.grimoire.pending_gambler_spell {
-            if ticks <= 1 {
-                self.grimoire.pending_gambler_spell = None;
-                let half_cost = self.grimoire_get_spell_cost(sp_id as usize) * 0.5;
-                let self_cost = self.grimoire_get_spell_cost(6);
-                let ok = self.grimoire_cast_spell(sp_id as usize, Some(half_cost), Some(0.5), true);
-                if !ok {
-                    self.grimoire.magic = (self.grimoire.magic + self_cost).min(self.grimoire.magic_m);
-                    self.popup(
-                        "<div style=\"font-size:80%;\">That's too bad!<br>Magic refunded.</div>",
-                        self.mouse_x,
-                        self.mouse_y,
-                    );
-                }
-            } else {
-                self.grimoire.pending_gambler_spell = Some((sp_id, ticks - 1));
+        // All Gambler casts have the same delay, so due spells form a FIFO prefix.
+        for spell in &mut self.grimoire.pending_gambler_spells {
+            spell.ticks_remaining -= 1;
+        }
+        while let Some(spell) = self.grimoire.pending_gambler_spells.front() {
+            if spell.ticks_remaining != 0 {
+                break;
+            }
+            let spell = self.grimoire.pending_gambler_spells.pop_front().unwrap();
+            if !self.grimoire_cast_spell(spell.spell_id, Some(spell.half_cost), Some(0.5), true) {
+                self.grimoire.magic = (self.grimoire.magic + spell.refund).min(self.grimoire.magic_m);
+                self.popup(
+                    "<div style=\"font-size:80%;\">That's too bad!<br>Magic refunded.</div>",
+                    self.mouse_x,
+                    self.mouse_y,
+                );
             }
         }
     }
@@ -459,7 +467,7 @@ impl GameState {
         self.grimoire_compute_magic_m();
         self.grimoire.magic = self.grimoire.magic_m;
         self.grimoire.spells_cast = 0;
-        self.grimoire.pending_gambler_spell = None;
+        self.grimoire.pending_gambler_spells.clear();
     }
 
     pub fn grimoire_spell_tooltip(&self, id: usize) -> String {
@@ -522,5 +530,72 @@ impl GameState {
         format!(
             "<div style=\"padding:8px;width:300px;font-size:11px;text-align:center;\">Click to refill <b>100 units</b> of your magic meter for <span class=\"price lump\">1 sugar lump</span>.<br><small>{cd}</small></div>"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tick(game: &mut GameState, count: usize) {
+        for _ in 0..count {
+            game.grimoire_logic();
+        }
+    }
+
+    #[test]
+    fn overlapping_gambler_casts_keep_their_deadlines_and_quoted_costs() {
+        let mut game = GameState::default();
+        game.t = 1; // Keep the test's magic capacities between tower recalculations.
+        // Only Haggler's Charm is affordable after each cast, at different prices.
+        game.grimoire.magic_m = 100.0;
+        game.grimoire.magic = 18.0;
+        assert!(game.grimoire_cast_spell(6, None, None, false));
+        tick(&mut game, 5);
+        game.grimoire.magic_m = 200.0;
+        game.grimoire.magic = 28.0;
+        assert!(game.grimoire_cast_spell(6, None, None, false));
+        game.grimoire.magic = 40.0;
+        tick(&mut game, 24);
+        assert!((40.0..40.1).contains(&game.grimoire.magic));
+        tick(&mut game, 1);
+        assert!((30.0..30.1).contains(&game.grimoire.magic));
+        tick(&mut game, 4);
+        assert!((30.0..30.1).contains(&game.grimoire.magic));
+        tick(&mut game, 1);
+        assert!((15.0..15.1).contains(&game.grimoire.magic));
+        assert_eq!(game.grimoire.spells_cast, 2);
+        assert_eq!(game.grimoire.spells_cast_total, 2);
+    }
+
+    #[test]
+    fn simultaneous_unaffordable_spells_refund_each_actual_payment_once() {
+        let mut game = GameState::default();
+        game.t = 1;
+        game.grimoire.magic_m = 100.0;
+        for cost in [2.0, 3.0] {
+            game.grimoire.magic = 10.0 + cost;
+            assert!(game.grimoire_cast_spell(6, Some(cost), None, false));
+        }
+        game.grimoire.magic = 0.0;
+        tick(&mut game, 30);
+        assert!((5.0..5.01).contains(&game.grimoire.magic));
+        tick(&mut game, 30);
+        assert!((5.0..5.1).contains(&game.grimoire.magic));
+    }
+
+    #[test]
+    fn reset_cancels_all_delayed_spells() {
+        let mut game = GameState::default();
+        game.t = 1;
+        game.grimoire.magic_m = 100.0;
+        for _ in 0..2 {
+            game.grimoire.magic = 18.0;
+            assert!(game.grimoire_cast_spell(6, None, None, false));
+        }
+        game.grimoire_reset();
+        game.grimoire.magic = 0.0;
+        tick(&mut game, 30);
+        assert!(game.grimoire.magic < 0.01);
     }
 }

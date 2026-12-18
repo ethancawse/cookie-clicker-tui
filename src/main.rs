@@ -40,8 +40,9 @@ Options:
   --no-audio             Disable Cookie Clicker sound effects & C418 music
   --update               Check GitHub Releases, verify SHA-256, and update in-place
   --no-update-check      Disable background startup update check for this session
-  --lang <code>          Language code (EN, FR, DE, ES, PT-BR, IT, JA, KO, ZH-CN, RU, PL, NL, CS, DA, SV)
+  --lang <code>          Language code (EN, FR, DE, ES, PT-BR, IT, JA, KO, ZH-CN, RU, PL, NL, CS, DA, NO)
   --render-preview <dir> Headlessly render visual PNG previews into <dir> and exit
+  --preview-size <WxH>   Terminal size in cells for --render-preview (default 140x40)
   -v, --version          Print version info
   -h, --help             Show this help message
 
@@ -49,9 +50,10 @@ Controls:
   Mouse Left Click       Click Big Cookie, Golden/Wrath Cookies, Wrinklers, Store, Menus, Minigames
   Mouse Right Click      Quick-sell 1 building in Store · Unslot spirit in Pantheon
   Shift / Ctrl + Click   Buy/sell 100 or 10 · Vault upgrades · Multi-plant in Garden
-  X / V / Z              Apply Shift / Ctrl / both to the hovered control
+  X / V / Z              Apply Shift / Ctrl / both to the focused or hovered control
   Mouse Wheel            Scroll panels & zoom Ascension constellation
-  Space / Enter          Click the Big Cookie
+  Space / Enter          Bake (Enter activates a focused control)
+  Tab / Shift+Tab        Cycle visible minigame controls; Esc clears focus
   Left / Right           Switch panes in windows under 36 columns
   1 / 2 / 3 / 4          Toggle Garden / Stock Market / Pantheon / Grimoire (when Lv.1+)
   O / T / I / A          Options · Stats · Info · Legacy / Ascend
@@ -69,6 +71,7 @@ Controls:
 struct CliArgs {
     opts: AppOptions,
     preview_dir: Option<PathBuf>,
+    preview_size: (usize, usize),
     run_update: bool,
     raw_args: Vec<String>,
 }
@@ -77,6 +80,7 @@ fn parse_args() -> CliArgs {
     let mut opts = AppOptions::default();
     let mut preview_dir = None;
     let mut run_update = false;
+    let mut preview_size = (140, 40);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -122,6 +126,17 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 preview_dir = Some(PathBuf::from(&args[i]));
             }
+            "--preview-size" if i + 1 < args.len() => {
+                i += 1;
+                let parsed = args[i].split_once(['x', 'X'])
+                    .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
+                    .filter(|&(c, r): &(usize, usize)| (20..=1000).contains(&c) && (10..=500).contains(&r));
+                let Some(size) = parsed else {
+                    eprintln!("Invalid --preview-size {}; expected e.g. 140x40", args[i]);
+                    std::process::exit(2);
+                };
+                preview_size = size;
+            }
             other => {
                 eprintln!("Unknown option: {other}\nRun `cookie-clicker-tui --help` for usage.");
                 std::process::exit(2);
@@ -129,7 +144,7 @@ fn parse_args() -> CliArgs {
         }
         i += 1;
     }
-    CliArgs { opts, preview_dir, run_update, raw_args: args }
+    CliArgs { opts, preview_dir, preview_size, run_update, raw_args: args }
 }
 
 fn run_cli_update() -> Result<(), String> {
@@ -164,13 +179,13 @@ fn save_preview_png(app: &mut App, dir: &Path, name: &str) -> Result<(), String>
         .map_err(|e| format!("Failed saving {}: {e}", out_path.display()))
 }
 
-fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
+fn run_preview_mode(mut opts: AppOptions, dir: &Path, (cols, rows): (usize, usize)) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
     opts.headless = true;
     opts.ephemeral = true;
     opts.no_audio = true;
-    opts.cols = 140;
-    opts.rows = 40;
+    opts.cols = cols;
+    opts.rows = rows;
     if opts.display_mode.is_none() {
         opts.display_mode = Some(DisplayMode::Full);
     }
@@ -196,6 +211,7 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
         }
         app.game.market_reset(true);
         app.game.gain_lumps(12.0);
+        app.game.get_new_ticker(true);
         app.game.calculate_gains();
         app.game.refresh_store();
         app.game.rebuild_upgrades();
@@ -258,7 +274,7 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
         save_preview_png(&mut app, dir, "grimoire.png")?;
         app.handle_resize(90, 70);
         save_preview_png(&mut app, dir, "portrait.png")?;
-        app.handle_resize(140, 40);
+        app.handle_resize(cols, rows);
     }
 
     // 10. Ascension Constellation
@@ -269,6 +285,62 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
 
     println!("Rendered previews to {}", dir.display());
     Ok(())
+}
+
+// Measure simulation debt in thirtieths of a nanosecond so even fractional
+// ticks survive short waits, input bursts and slow terminal writes.
+const TICKS_PER_SECOND: u64 = 30;
+const UNITS_PER_TICK: u64 = 1_000_000_000;
+const MAX_BACKLOG: Duration = Duration::from_secs(5);
+const TICKS_PER_PASS: u64 = 4;
+
+struct LoopClock {
+    sampled: Instant,
+    debt: u64,
+    last_frame: Option<Instant>,
+}
+
+impl LoopClock {
+    fn new(now: Instant) -> Self {
+        Self { sampled: now, debt: 0, last_frame: None }
+    }
+
+    fn take_ticks(&mut self, now: Instant) -> u64 {
+        // Bound recovery after e.g. a suspended terminal. Between batches
+        // return to the input queue, not another expensive terminal write.
+        let elapsed = now.duration_since(self.sampled).min(MAX_BACKLOG);
+        self.sampled = now;
+        self.debt = (self.debt + elapsed.as_nanos() as u64 * TICKS_PER_SECOND)
+            .min(MAX_BACKLOG.as_nanos() as u64 * TICKS_PER_SECOND);
+        let ticks = (self.debt / UNITS_PER_TICK).min(TICKS_PER_PASS);
+        self.debt -= ticks * UNITS_PER_TICK;
+        ticks
+    }
+
+    fn frame_due(&self, now: Instant, eco: bool, dirty: bool) -> Instant {
+        let Some(last) = self.last_frame else { return now };
+        if eco {
+            last + Duration::from_millis(125)
+        } else if dirty {
+            now
+        } else {
+            last + Duration::from_millis(50)
+        }
+    }
+
+    fn wait(&self, now: Instant, eco: bool, dirty: bool) -> Duration {
+        let remaining = UNITS_PER_TICK.saturating_sub(self.debt);
+        let tick = self.sampled + Duration::from_nanos(remaining.div_ceil(TICKS_PER_SECOND));
+        tick.min(self.frame_due(now, eco, dirty)).saturating_duration_since(now)
+    }
+
+    fn start_frame(&mut self, now: Instant, eco: bool, dirty: bool, resized: bool) -> bool {
+        if !resized && (self.debt >= UNITS_PER_TICK || now < self.frame_due(now, eco, dirty)) {
+            return false;
+        }
+        self.last_frame = Some(now);
+        true
+    }
 }
 
 fn main() {
@@ -282,7 +354,7 @@ fn main() {
         return;
     }
     if let Some(dir) = cli.preview_dir {
-        if let Err(e) = run_preview_mode(cli.opts, &dir) {
+        if let Err(e) = run_preview_mode(cli.opts, &dir, cli.preview_size) {
             eprintln!("Preview render failed: {e}");
             std::process::exit(1);
         }
@@ -327,19 +399,12 @@ fn main() {
     let mut parser = InputParser::new();
     let mut stdout = io::stdout();
 
-    let logic_interval = Duration::from_micros(33_333); // 30 FPS game engine
-
-    let mut next_logic = Instant::now() + logic_interval;
-    let mut next_render = Instant::now();
+    let mut clock = LoopClock::new(Instant::now());
     let mut disconnected = false;
     let mut probe_size = false;
 
     while !app.quit_requested {
-        let wait = if app.dirty {
-            Duration::ZERO
-        } else {
-            next_logic.min(next_render).saturating_duration_since(Instant::now())
-        };
+        let wait = clock.wait(Instant::now(), app.state.eco, app.dirty);
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
@@ -364,6 +429,7 @@ fn main() {
             }
         }
         parser.flush_escape_if_elapsed(Instant::now());
+        let mut resized = false;
         for event in parser.events.drain(..) {
             match event {
                 InputEvent::Key(k) => app.handle_key(k),
@@ -374,6 +440,7 @@ fn main() {
                 InputEvent::Paste(p) => app.handle_paste(&p),
                 InputEvent::Graphics(g) => app.handle_graphics_report(g),
                 InputEvent::Resize(c, r) => {
+                    resized = true;
                     probe_size |= (c, r) != (app.screen.width, app.screen.height);
                     app.handle_resize(c, r);
                 }
@@ -386,26 +453,13 @@ fn main() {
             break;
         }
 
-        let now2 = Instant::now();
-        app.check_probe_timeout(now2);
+        app.check_probe_timeout(Instant::now());
         app.poll_updater();
-        let mut ticks = 0;
-        while now2 >= next_logic && ticks < 4 {
+        for _ in 0..clock.take_ticks(Instant::now()) {
             app.tick_logic();
-            next_logic += logic_interval;
-            ticks += 1;
-        }
-        if now2 > next_logic + Duration::from_millis(200) {
-            next_logic = now2 + logic_interval;
         }
 
-        let render_interval = if app.state.eco {
-            Duration::from_millis(125) // 8 FPS eco
-        } else {
-            Duration::from_millis(50) // 20 FPS smooth
-        };
-
-        if app.dirty || now2 >= next_render {
+        if clock.start_frame(Instant::now(), app.state.eco, app.dirty, resized) {
             app.render_to_buffer();
             let diff = app.screen.render_diff();
             if probe_size || !diff.is_empty() {
@@ -421,12 +475,11 @@ fn main() {
                     break;
                 }
             }
-            next_render = now2 + render_interval;
         }
     }
 
     // Explicit quit already saved. A closed terminal bypasses that action.
-    let save_failed = !app.quit_requested && !app.game.on_ascend && !app.save_now();
+    let save_failed = !app.quit_requested && app.can_access_save() && !app.save_now();
     app.stop_audio();
     let cleanup_gfx = app.screen.release_graphics();
     if !cleanup_gfx.is_empty() {
@@ -446,5 +499,80 @@ fn main() {
     if save_failed {
         eprintln!("Failed to save {} on terminal close", app.save_path.display());
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn one_second_stall_recovers_all_ticks_before_rendering() {
+        let start = Instant::now();
+        let mut clock = LoopClock::new(start);
+        assert!(clock.start_frame(start, false, true, false));
+        let now = start + Duration::from_secs(1);
+        let mut ticks = clock.take_ticks(now);
+        while ticks < 30 {
+            assert_eq!(clock.wait(now, false, false), Duration::ZERO);
+            assert!(!clock.start_frame(now, false, true, false));
+            let batch = clock.take_ticks(now);
+            assert!(batch > 0);
+            ticks += batch;
+        }
+        assert_eq!(ticks, 30);
+        assert!(clock.start_frame(now, false, false, false));
+        assert_eq!(clock.take_ticks(now), 0);
+        assert_eq!(clock.take_ticks(now + Duration::from_millis(100)), 3);
+    }
+
+    #[test]
+    fn long_pause_has_bounded_catch_up() {
+        let start = Instant::now();
+        let mut clock = LoopClock::new(start);
+        let now = start + Duration::from_secs(3600);
+        let limit = MAX_BACKLOG.as_secs() * TICKS_PER_SECOND;
+        let ticks: u64 = (0..limit.div_ceil(TICKS_PER_PASS)).map(|_| clock.take_ticks(now)).sum();
+        assert_eq!(ticks, limit);
+        assert_eq!(clock.take_ticks(now), 0);
+        assert!(clock.wait(now, true, false).is_zero()); // first frame
+        assert!(clock.start_frame(now, true, false, false));
+        assert!(clock.wait(now, true, false) > Duration::ZERO);
+    }
+
+    #[test]
+    fn eco_paces_idle_and_dirty_frames_without_spinning() {
+        let start = Instant::now();
+        for dirty in [false, true] {
+            let mut clock = LoopClock::new(start);
+            assert!(clock.start_frame(start, true, dirty, false));
+            let mut ticks = 0;
+            for ms in 1..125 {
+                let now = start + Duration::from_millis(ms);
+                ticks += clock.take_ticks(now);
+                assert!(!clock.start_frame(now, true, dirty, false));
+                assert!(clock.wait(now, true, dirty) > Duration::ZERO);
+            }
+            assert_eq!(ticks, 3);
+            let due = start + Duration::from_millis(125);
+            assert_eq!(clock.wait(due, true, dirty), Duration::ZERO);
+            assert!(clock.start_frame(due, true, dirty, false));
+            assert!(clock.start_frame(due + Duration::from_millis(1), true, dirty, true));
+        }
+    }
+
+    #[test]
+    fn normal_mode_redraws_immediately_on_input_or_at_idle_deadline() {
+        let start = Instant::now();
+        let mut clock = LoopClock::new(start);
+        assert!(clock.start_frame(start, false, false, false));
+        let click = start + Duration::from_millis(10);
+        assert!(!clock.start_frame(click, false, false, false));
+        assert_eq!(clock.wait(click, false, true), Duration::ZERO);
+        assert!(clock.start_frame(click, false, true, false));
+        let now = start + Duration::from_millis(34);
+        assert_eq!(clock.take_ticks(now), 1);
+        assert_eq!(clock.wait(now, false, false), Duration::from_millis(26));
+        assert!(clock.start_frame(click + Duration::from_millis(50), false, false, false));
     }
 }

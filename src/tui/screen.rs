@@ -476,6 +476,14 @@ pub enum TooltipSource {
 }
 
 #[derive(Clone, Debug)]
+struct Ellipse {
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct HitRegion {
     pub id: String,
     pub x: i32,
@@ -492,6 +500,7 @@ pub struct HitRegion {
     pub drop_slot: Option<usize>,
     pub tooltip: Option<TooltipSource>,
     pub order: u32,
+    ellipse: Option<Ellipse>,
 }
 
 impl HitRegion {
@@ -512,7 +521,31 @@ impl HitRegion {
             drop_slot: None,
             tooltip: None,
             order: 0,
+            ellipse: None,
         }
+    }
+
+    pub(crate) fn ellipse(id: impl Into<String>, cx: f64, cy: f64, rx: f64, ry: f64, z: i32) -> Self {
+        let x = (cx - rx).floor() as i32;
+        let y = (cy - ry).floor() as i32;
+        let w = (cx + rx).ceil() as i32 - x;
+        let h = (cy + ry).ceil() as i32 - y;
+        let mut hit = Self::new(id, x, y, w, h, z);
+        // Clipping the bounds must not shift or resize the original ellipse.
+        hit.ellipse = Some(Ellipse { cx, cy, rx, ry });
+        hit
+    }
+
+    pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
+        if x < self.x || x >= self.x + self.w || y < self.y || y >= self.y + self.h {
+            return false;
+        }
+        if let Some(e) = &self.ellipse {
+            let dx = (x as f64 + 0.5 - e.cx) / e.rx;
+            let dy = (y as f64 + 0.5 - e.cy) / e.ry;
+            return dx * dx + dy * dy <= 1.0;
+        }
+        true
     }
 }
 
@@ -570,7 +603,7 @@ impl HitMap {
         let mut best: Option<&HitRegion> = None;
         let mut floor = -1i32;
         for r in &self.regions {
-            if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+            if r.contains(x, y) {
                 if r.barrier && r.z > floor {
                     floor = r.z;
                 }
@@ -591,6 +624,46 @@ impl HitMap {
 
     pub fn find_by_id(&self, id: &str) -> Option<&HitRegion> {
         self.regions.iter().find(|r| r.id == id)
+    }
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+
+    #[test]
+    fn disc_samples_cell_centers_at_different_aspects() {
+        for (cw, ch) in [(1.0, 2.0), (9.0, 19.0), (12.0, 12.0)] {
+            let radius = 6.25 * cw;
+            let hit = HitRegion::ellipse("disc", 8.5, 7.25, radius / cw, radius / ch, 1);
+            for y in 0..15 {
+                for x in 0..17 {
+                    let dx = (x as f64 + 0.5 - 8.5) * cw;
+                    let dy = (y as f64 + 0.5 - 7.25) * ch;
+                    assert_eq!(hit.contains(x, y), dx.hypot(dy) <= radius, "{cw}x{ch} at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_disc_passes_corner_clicks_and_scrolls_to_rectangle_below() {
+        let mut hits = HitMap::new();
+        let clip = ClipRect { x: 10, y: 0, w: 10, h: 10 };
+        let mut rect = HitRegion::new("rect", 10, 0, 10, 10, 1);
+        rect.on_click = Some(HitAction::OpenRenameBakery);
+        rect.on_wheel = Some(WheelAction::Volume { music: false });
+        hits.add(rect, clip);
+        let mut disc = HitRegion::ellipse("disc", 10.0, 5.0, 10.0, 5.0, 2);
+        disc.on_click = Some(HitAction::ClickBigCookie);
+        disc.on_wheel = Some(WheelAction::BigCookieTriggerFinger);
+        hits.add(disc, clip);
+
+        assert!(hits.hit_test(9, 5, |_| true).is_none());
+        for (x, y, expected) in [(10, 0, "disc"), (19, 4, "disc"), (19, 0, "rect"), (19, 9, "rect")] {
+            assert_eq!(hits.hit_test(x, y, |r| r.on_click.is_some()).unwrap().id, expected);
+            assert_eq!(hits.hit_test(x, y, |r| r.on_wheel.is_some()).unwrap().id, expected);
+        }
     }
 }
 

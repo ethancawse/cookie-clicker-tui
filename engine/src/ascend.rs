@@ -221,7 +221,51 @@ impl GameState {
 
         self.kill_buffs();
         self.seed = make_seed(&mut self.rng);
-        self.cookies_reset += self.cookies_earned;
+        let now = self.current_time_ms().floor();
+        if hard {
+            self.full_date = now;
+            self.cookies_reset = 0.0;
+            self.golden_clicks = 0;
+            self.missed_golden_clicks = 0;
+            self.achievements.fill(Default::default());
+            self.achievements_owned = 0;
+            self.resets = 0;
+            self.prestige = 0.0;
+            self.heavenly_chips = 0.0;
+            self.heavenly_chips_spent = 0.0;
+            self.heavenly_cookies = 0.0;
+            self.permanent_upgrades = [-1; 5];
+            self.selecting_permanent_upgrade = -1;
+            self.ascension_mode = 0;
+            self.next_ascension_mode = 0;
+            self.on_ascend = false;
+            self.ascend_timer = 0;
+            self.reincarnate_timer = 0;
+            self.ascend_meter_percent = 0.0;
+            self.ascend_meter_percent_t = 0.0;
+            self.ascend_meter_level = 1e29;
+            self.lumps = -1.0;
+            self.lumps_total = -1.0;
+            self.lump_t = now;
+            self.lump_refill = 0.0;
+            self.lump_current_type = 0;
+            self.mod_save_data.clear();
+            self.garden.freeze = false;
+            self.pantheon.last_swap_t = 0.0;
+            self.grimoire.spells_cast_total = 0;
+            self.last_click = 0.0;
+            self.autoclicker_detected = 0.0;
+            self.last_clicked_special_pic = 0.0;
+            self.ticker_n = 0;
+            self.cookies_d = 0.0;
+            self.milk_h = 0.0;
+        } else {
+            self.cookies_reset += self.cookies_earned;
+            if self.gained_prestige > 0.0 {
+                self.resets += 1;
+            }
+        }
+        self.gained_prestige = 0.0;
         self.cookies = 0.0;
         self.cookies_earned = 0.0;
         self.cookie_clicks = 0;
@@ -247,7 +291,6 @@ impl GameState {
         self.season_uses = 0;
         self.season = self.base_season.clone();
 
-        let now = self.current_time_ms().floor();
         self.start_date = now;
         self.last_date = now;
         self.cookies_sucked = 0.0;
@@ -263,11 +306,6 @@ impl GameState {
         self.fortune_cps = false;
         self.ticker_clicks = 0;
 
-        if self.gained_prestige > 0.0 {
-            self.resets += 1;
-        }
-        self.gained_prestige = 0.0;
-
         for b in &mut self.buildings {
             b.amount = 0;
             b.bought = 0;
@@ -277,11 +315,14 @@ impl GameState {
             b.on_minigame = false;
             b.unlocked = false;
             if hard {
+                b.level = 0;
+                // Level-zero buildings export their cached payload instead of live state.
+                b.minigame_save.clear();
                 b.muted = false;
             }
         }
 
-        let has_keepsakes = self.has("Keepsakes");
+        let has_keepsakes = !hard && self.has("Keepsakes");
         let has_o_fortuna = self.has_achiev("O Fortuna");
         let asc_mode = self.ascension_mode;
         for id in 0..UPGRADES.len() {
@@ -360,34 +401,8 @@ impl GameState {
     }
 
     pub fn hard_reset_execute(&mut self) {
-        for a in &mut self.achievements {
-            a.won = false;
-        }
-        for b in &mut self.buildings {
-            b.level = 0;
-        }
-        self.achievements_owned = 0;
-        self.golden_clicks = 0;
-        self.missed_golden_clicks = 0;
         self.reset(true);
-        self.resets = 0;
-        let now = self.current_time_ms().floor();
-        self.full_date = now;
         self.bakery_name = random_bakery_name(&mut self.rng);
-        self.cookies_reset = 0.0;
-        self.prestige = 0.0;
-        self.heavenly_chips = 0.0;
-        self.heavenly_chips_spent = 0.0;
-        self.heavenly_cookies = 0.0;
-        self.permanent_upgrades = [-1; 5];
-        self.ascension_mode = 0;
-        self.next_ascension_mode = 0;
-        self.lumps = -1.0;
-        self.lumps_total = -1.0;
-        self.lump_t = now;
-        self.lump_refill = 0.0;
-        self.lump_current_type = 0;
-        self.calculate_gains();
     }
 
     pub fn put_upgrade_in_permanent_slot(&mut self, upgrade_id: i32, slot: usize) {
@@ -403,6 +418,57 @@ impl GameState {
             if !u.no_perm && matches!(u.pool, Pool::Normal | Pool::Cookie) {
                 self.permanent_upgrades[slot] = upgrade_id;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GameState;
+
+    #[test]
+    fn reincarnation_preserves_lifetime_progress_but_wipe_removes_it() {
+        let mut game = GameState::new();
+        game.buildings[7].level = 3;
+        game.grimoire.spells_cast = 4;
+        game.grimoire.spells_cast_total = 25;
+        game.garden.harvests_total = 10;
+        game.cookies_earned = 100.0;
+        game.mod_save_data.insert("sample".into(), "progress".into());
+
+        game.reincarnate(true);
+        assert_eq!(game.grimoire.spells_cast, 0);
+        assert_eq!(game.grimoire.spells_cast_total, 25);
+        assert_eq!(game.buildings[7].level, 3);
+        assert_eq!(game.garden.harvests_total, 10);
+        assert_eq!(game.cookies_reset, 100.0);
+        assert_eq!(game.mod_save_data["sample"], "progress");
+
+        game.hard_reset_execute();
+        assert_eq!(game.reincarnate_timer, 0);
+        assert_eq!(game.grimoire.spells_cast_total, 0);
+        assert_eq!(game.buildings[7].level, 0);
+        assert_eq!(game.garden.harvests_total, 0);
+        assert_eq!(game.cookies_reset, 0.0);
+        assert!(game.mod_save_data.is_empty());
+    }
+
+    #[test]
+    fn wiped_save_does_not_export_cached_minigames() {
+        let mut game = GameState::new();
+        for id in [2, 5, 6, 7] {
+            game.buildings[id].level = 1;
+            game.buildings[id].minigame_save = "old-progress".into();
+        }
+        game.buildings[0].minigame_save = "opaque-progress".into();
+        game.reset(false);
+        assert!(game.write_save(2).contains("opaque-progress"));
+
+        game.hard_reset_execute();
+        let save = game.write_save(2);
+        let buildings = save.split('|').nth(5).unwrap();
+        for building in buildings.split_terminator(';') {
+            assert_eq!(building.split(',').nth(4), Some(""));
         }
     }
 }

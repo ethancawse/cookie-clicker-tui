@@ -163,13 +163,6 @@ pub struct InfoCache {
     pub headings: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
-pub struct GamblerCast {
-    pub spell_id: usize,
-    pub half_cost: f64,
-    pub fire_at_ms: f64,
-}
-
 pub struct UiState {
     pub mouse: MouseState,
     pub scroll: HashMap<String, usize>,
@@ -228,7 +221,9 @@ pub struct UiState {
     pub tip_scroll: usize,
     pub tip_last_key: String,
     pub info_cache: Option<InfoCache>,
-    pub gambler_pending: Vec<GamblerCast>,
+    // Hit indices last only for one frame. Preserve focus across reflow by control ID.
+    pub minigame_hits: std::ops::Range<usize>,
+    pub minigame_focus: String,
     pub has_steam_save: bool,
     pub steam_save_display: String,
     pub save_path_display: String,
@@ -325,7 +320,8 @@ impl Default for UiState {
             tip_scroll: 0,
             tip_last_key: String::new(),
             info_cache: None,
-            gambler_pending: Vec::new(),
+            minigame_hits: 0..0,
+            minigame_focus: String::new(),
             has_steam_save: false,
             steam_save_display: String::new(),
             save_path_display: String::new(),

@@ -1,6 +1,6 @@
 //! Complete Cookie Clicker v2.053 runtime state in pure Rust.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -564,13 +564,21 @@ impl PantheonState {
 }
 
 #[derive(Clone, Debug)]
+pub struct PendingGamblerSpell {
+    pub spell_id: usize,
+    pub ticks_remaining: u8,
+    pub half_cost: f64,
+    pub refund: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct GrimoireState {
     pub magic: f64,
     pub magic_m: f64,
     pub magic_ps: f64,
     pub spells_cast: u32,
     pub spells_cast_total: u32,
-    pub pending_gambler_spell: Option<(u8, u32)>, // (spell_id, ticks_remaining)
+    pub pending_gambler_spells: VecDeque<PendingGamblerSpell>,
 }
 
 impl Default for GrimoireState {
@@ -581,7 +589,7 @@ impl Default for GrimoireState {
             magic_ps: 0.002,
             spells_cast: 0,
             spells_cast_total: 0,
-            pending_gambler_spell: None,
+            pending_gambler_spells: VecDeque::new(),
         }
     }
 }

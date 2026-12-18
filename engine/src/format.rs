@@ -328,8 +328,7 @@ pub fn utf8_to_b64(input: &str) -> String {
 
 /// Exact match for Cookie Clicker's `b64_to_utf8(str)` (`main.js:127`).
 pub fn b64_to_utf8(input: &str) -> Option<String> {
-    let bytes = base64_decode(input)?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(base64_decode(input)?).ok()
 }
 
 /// Exact JS `escape(str)` (ECMA-262 Annex B.2.1.1) used in Cookie Clicker's `WriteSave`.

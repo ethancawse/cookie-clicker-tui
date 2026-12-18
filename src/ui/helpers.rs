@@ -257,24 +257,6 @@ pub fn get_pending_prestige(g: &GameState) -> (f64, f64, f64) {
     (pending, frac, next_need - total)
 }
 
-pub const LANGS: &[(&str, &str)] = &[
-    ("EN", "English"),
-    ("FR", "Français"),
-    ("DE", "Deutsch"),
-    ("NL", "Nederlands"),
-    ("CS", "Čeština"),
-    ("PL", "Polski"),
-    ("IT", "Italiano"),
-    ("ES", "Español"),
-    ("PT-BR", "Português"),
-    ("JA", "日本語"),
-    ("ZH-CN", "中文"),
-    ("KO", "한국어"),
-    ("RU", "Русский"),
-    ("SV", "Svenska"),
-    ("DA", "Dansk"),
-];
-
 pub const ASCENSION_MODES: &[(&str, &str)] = &[
     (
         "Standard",

@@ -5,6 +5,7 @@ use cookie_engine::data::{
     PANTHEON_GODS, SANTA_LEVELS, SEASONS, UPDATE_LOG, UPGRADES,
 };
 use cookie_engine::state::upgrade_id_by_name;
+use cookie_engine::loc::LANGS;
 use cookie_engine::GameState;
 
 use crate::tui::richtext::{parse_rich_html, strip_html};
@@ -16,7 +17,6 @@ use crate::tui::screen::{
 use crate::tui::sprites::SpriteAtlas;
 use crate::ui::helpers::{
     building_name, fmt, fmt_time, get_building_badge, get_milk_visual, get_pending_prestige, milk_color, ASCENSION_MODES,
-    LANGS,
 };
 use crate::ui::menu_style::{
     banner, button, caption, crate_box_real, crate_icon_size, crate_size, divider_real,
@@ -1446,22 +1446,40 @@ fn render_buildings_and_minigames<F>(
         screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, y, w, h, 0, 0, 0.25, None);
     }
 
-    if !muted.is_empty() && h >= 6 {
+    // Never let a large muted collection push the active controls off screen.
+    const MIN_GAME_H: i32 = 9;
+    let room = h - if open_bid.is_some() { MIN_GAME_H } else { 3 };
+    if !muted.is_empty() && h >= 6 && room > 0 {
         let m_bg = if screen.minimal { THEME.bg_deep } else { 0x121212 };
-        let cols = ((w - 8) / 3).max(1) as usize;
-        let rows_needed = muted.len().div_ceil(cols) as i32;
+        let inset = if w >= 14 { 7 } else { 0 };
+        let cols = ((w - inset - 1) / 3).max(1) as usize;
+        let total_rows = muted.len().div_ceil(cols);
+        let rows_needed = (total_rows as i32).min(room).min(2);
+        let max = total_rows - rows_needed as usize;
+        let start = state.scroll_get("mutedBuildings").min(max);
+        if start != state.scroll_get("mutedBuildings") {
+            state.scroll_set("mutedBuildings", start);
+        }
         screen.fill_rect(x, cur_y, w, rows_needed, ' ', THEME.text_muted, Some(m_bg), 0);
         if !screen.minimal && screen.pixels.is_some() {
             screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, cur_y, w, rows_needed, 0, 0, 0.0, None);
-            label_left(screen, (x + 1) as f64, cur_y as f64, 6.0, "Muted:", 0xaaaaaa, 0.82, 1.0, false, true);
-        } else {
+            if inset > 0 {
+                label_left(screen, (x + 1) as f64, cur_y as f64, 6.0, "Muted:", 0xaaaaaa, 0.82, 1.0, false, true);
+            }
+        } else if inset > 0 {
             screen.draw_text(x + 1, cur_y, "Muted:", THEME.text_muted, Some(m_bg), 0, 6);
+        }
+        if max > 0 {
+            let mut scroll = HitRegion::new("mutedScroll", x, cur_y, w, rows_needed, 17);
+            scroll.on_wheel = Some(WheelAction::Scroll { key: "mutedBuildings".into(), step: 1, max });
+            screen.add_hit(scroll);
+            screen.draw_scrollbar(x + w - 1, cur_y, rows_needed, start, total_rows, rows_needed as usize);
         }
         let mouse = state.mouse;
         let business = g.season == "fools";
         let mute_iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.4, 2.6);
-        for (i, &bid) in muted.iter().enumerate() {
-            let mx = x + 7 + (i % cols) as i32 * 3;
+        for (i, &bid) in muted.iter().skip(start * cols).take(rows_needed as usize * cols).enumerate() {
+            let mx = x + inset + (i % cols) as i32 * 3;
             let my = cur_y + (i / cols) as i32;
             let hover = mouse.y == my && mouse.x >= mx && mouse.x < mx + 3;
             let def = &BUILDINGS[bid];
@@ -1488,7 +1506,7 @@ fn render_buildings_and_minigames<F>(
             screen.add_hit(mhit);
         }
         cur_y += rows_needed;
-        if !screen.minimal && y + h - cur_y >= 5 {
+        if !screen.minimal && room > rows_needed && y + h - cur_y >= 5 {
             divider_real(screen, sprites, x, cur_y, w);
             cur_y += 1;
         }
@@ -1511,7 +1529,6 @@ fn render_buildings_and_minigames<F>(
 
     // The garden needs three tool rows and all six plot rows. Reserve the
     // minigame before computing how many complete building rows can scroll.
-    const MIN_GAME_H: i32 = 9;
     let min_row_h = if screen.minimal { 2 } else { 3 };
     if let Some(bid) = open_bid {
         if unmuted.is_empty() || avail_h < MIN_GAME_H + min_row_h {
@@ -1835,8 +1852,8 @@ fn render_options_menu_authentic(
     let mut rows: Vec<SteamOptRow> = Vec::new();
     let cur_lang_name = LANGS
         .iter()
-        .find(|(code, _)| *code == state.lang_code)
-        .map(|(_, name)| *name)
+        .find(|lang| lang.code == state.lang_code)
+        .map(|lang| lang.name_native)
         .unwrap_or("English");
 
     // 1. General (`main.js:6610-6626`)
@@ -2327,8 +2344,8 @@ fn render_options_menu(
 
     let cur_lang_name = LANGS
         .iter()
-        .find(|(code, _)| *code == state.lang_code)
-        .map(|(_, name)| *name)
+        .find(|lang| lang.code == state.lang_code)
+        .map(|lang| lang.name_native)
         .unwrap_or("English");
     add_buttons(
         &mut rows,

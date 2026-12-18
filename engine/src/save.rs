@@ -144,14 +144,15 @@ fn validate_current_save(
     if sections.len() < 10 {
         return Err("Incomplete save: missing sections".to_string());
     }
-    if run.len() < 6 || run[..3].iter().any(|field| field.is_empty()) {
-        return Err("Incomplete save: missing run details".to_string());
+    let is_number = |field: &str| field.trim().parse::<f64>().is_ok_and(f64::is_finite);
+    if run.len() < 6 || run[..3].iter().any(|field| !is_number(field)) {
+        return Err("Invalid or incomplete run details".to_string());
     }
-    // The season and vault can legitimately be empty.
+    // The season and vault are text and can legitimately be empty.
     if misc.len() < 55 || misc[..55].iter().enumerate().any(|(i, field)| {
-        !matches!(i, 22 | 47) && field.is_empty()
+        !matches!(i, 22 | 47) && !is_number(field)
     }) {
-        return Err("Incomplete save: missing game data".to_string());
+        return Err("Invalid or incomplete game data".to_string());
     }
     if buildings.len() < BUILDINGS.len() {
         return Err("Incomplete save: missing buildings".to_string());
@@ -160,8 +161,8 @@ fn validate_current_save(
         let mut fields = entry.split(',');
         for i in 0..7 {
             let field = fields.next().unwrap_or("");
-            if i != 4 && field.is_empty() {
-                return Err("Incomplete save: missing building data".to_string());
+            if i != 4 && !is_number(field) {
+                return Err("Invalid or incomplete building data".to_string());
             }
         }
     }
@@ -177,8 +178,8 @@ fn validate_current_save(
     }
     // Buff arguments vary by type; only ID and both timers are mandatory.
     for buff in sections[8].split(';').filter(|s| !s.is_empty()) {
-        if buff.split(',').take(3).filter(|s| !s.is_empty()).count() < 3 {
-            return Err("Incomplete save: missing buff data".to_string());
+        if buff.split(',').take(3).filter(|s| is_number(s)).count() < 3 {
+            return Err("Invalid or incomplete buff data".to_string());
         }
     }
     Ok(())
@@ -443,7 +444,7 @@ impl GameState {
         }
         let unescaped = js_unescape(trimmed);
         let b64_part = unescaped.split("!END!").next().unwrap_or("");
-        let decoded = b64_to_utf8(b64_part).ok_or_else(|| "Invalid Base64 save data".to_string())?;
+        let decoded = b64_to_utf8(b64_part).ok_or_else(|| "Invalid Base64 or UTF-8 save data".to_string())?;
         if decoded.is_empty() {
             return Err("Empty decoded save".to_string());
         }
@@ -485,6 +486,8 @@ impl GameState {
 
         let now = self.current_time_ms();
         self.t = 0;
+        // Old golden cookies must not boost offline CpS via Dragon's Fortune.
+        self.shimmers.clear();
 
         // Section 2: run details
         self.start_date = parse_f64_or(spl2.first().copied(), now);
@@ -1003,11 +1006,11 @@ impl GameState {
 
         self.heralds = actual_heralds;
         self.update_special_tabs();
-        self.shimmers.clear();
+        // Rebuild spawn intervals only after restoring upgrades, effects and buffs.
+        self.kill_shimmers();
         self.special_tab.clear();
         self.buy_bulk = 1;
         self.buy_mode = 1;
-        self.recalculate_gains = true;
         self.store_to_refresh = true;
         self.upgrades_to_rebuild = true;
         self.calculate_gains();
@@ -1289,6 +1292,60 @@ mod tests {
         malformed = sections;
         malformed[6] = &invalid_bits;
         reject(&malformed.join("|"));
+    }
+
+    #[test]
+    fn corrupt_current_import_preserves_live_progress() {
+        let mut live = populated_game();
+        live.t = 1234;
+        let before = live.write_save(2);
+        let mut source = fixed_game();
+        source.bakery_name = "Café".into();
+        let raw = source.write_save(2);
+        let mut invalid_utf8 = raw.as_bytes().to_vec();
+        invalid_utf8[raw.find('é').unwrap()] = 0xff;
+        let mut reject = |bytes: &[u8]| {
+            let export = js_escape(&format!("{}!END!", crate::format::base64_encode(bytes)));
+            assert!(live.load_save(&export, false).is_err());
+            assert_eq!(live.t, 1234);
+            assert_eq!(live.write_save(2), before);
+        };
+        reject(&invalid_utf8);
+        let sections: Vec<_> = raw.split('|').collect();
+        for (index, bad) in [
+            (0, "broken"), (1, "NaN"), (4, " "), (8, "Infinity"),
+            (26, "-inf"), (42, "1e999"), (51, "12x"),
+        ] {
+            let mut misc: Vec<_> = sections[4].split(';').collect();
+            misc[index] = bad;
+            let data = misc.join(";");
+            let mut corrupted = sections.clone();
+            corrupted[4] = &data;
+            reject(corrupted.join("|").as_bytes());
+        }
+    }
+
+    #[test]
+    fn live_import_restarts_timed_spawns_with_loaded_upgrades() {
+        let mut live = fixed_game();
+        live.season = "christmas".into();
+        live.golden_time = live.golden_max_time;
+        live.reindeer_time = live.reindeer_max_time;
+        live.update_shimmers();
+        assert!(live.golden_spawned && live.reindeer_spawned);
+        live.golden_chain = 3;
+
+        let mut source = fixed_game();
+        source.season = "christmas".into();
+        source.earn_upgrade(crate::state::upgrade_id_by_name("Lucky day").unwrap());
+        live.load_save(&source.write_save(1), false).unwrap();
+        assert!(live.shimmers.is_empty());
+        assert!(!live.golden_spawned && !live.reindeer_spawned);
+        assert_eq!(live.golden_chain, 0);
+        assert_eq!((live.golden_time, live.reindeer_time), (0.0, 0.0));
+        assert_eq!(live.golden_max_time, source.golden_time_mod(false, 15.0));
+        live.update_shimmers();
+        assert_eq!((live.golden_time, live.reindeer_time), (1.0, 1.0));
     }
 
     #[test]
