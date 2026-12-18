@@ -124,6 +124,8 @@ impl GameState {
         if s.is_empty() {
             return;
         }
+        self.pantheon.slot = [-1, -1, -1];
+        self.pantheon.god_slot = [-1; 11];
         let parts: Vec<&str> = s.split(' ').collect();
         if let Some(slots) = parts.first() {
             for (slot_idx, tok) in slots.split('/').take(3).enumerate() {
@@ -206,23 +208,40 @@ impl GameState {
         let gid = self.pantheon.slot[slot_idx];
         if gid < 0 {
             return format!(
-                "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">{} slot (empty)</div><div class=\"line\"></div><div class=\"description\">Select or drag a spirit onto this slot to assign it.</div></div>",
+                "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">{} slot (empty)</div><div class=\"line\"></div><div class=\"description\">Drag a spirit onto this slot to assign it.</div></div>",
                 PANTHEON_SLOT_NAMES[slot_idx]
             );
         }
         let g = &PANTHEON_GODS[gid as usize];
+        let bg = format!(
+            "background-position:{}px {}px;",
+            -(g.icon[0] as i32) * 48,
+            -(g.icon[1] as i32) * 48
+        );
+        let eff_slot = if self.has_aura("Supreme Intellect") {
+            slot_idx.saturating_sub(1)
+        } else {
+            slot_idx
+        };
         let active = self
             .pantheon_active_desc(gid as usize)
             .map(|s| format!("<div class=\"templeEffectOn\">{s}</div>"))
             .unwrap_or_default();
+        let tier = |idx: usize, label: &str, desc: &str| -> String {
+            if idx == eff_slot {
+                format!("<div><b class=\"green\">&bull; {label} (active):</b> {desc}</div>")
+            } else {
+                format!("<div style=\"opacity:0.65;\">{label}: {desc}</div>")
+            }
+        };
         format!(
-            "<div style=\"padding:8px 4px;min-width:350px;\"><div class=\"name\">{} slot — {}</div><div class=\"line\"></div>{active}<div class=\"description\">{}<div>Diamond: {}</div><div>Ruby: {}</div><div>Jade: {}</div>{}<q>{}</q></div></div>",
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipPantheonSlot\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">{} slot — {}</div><div class=\"line\"></div>{active}<div class=\"description\">{}{}{}{}{}<q>{}</q></div></div>",
             PANTHEON_SLOT_NAMES[slot_idx],
             g.name,
             g.desc_before,
-            g.desc1,
-            g.desc2,
-            g.desc3,
+            tier(0, "Diamond", g.desc1),
+            tier(1, "Ruby", g.desc2),
+            tier(2, "Jade", g.desc3),
             g.desc_after,
             g.quote
         )

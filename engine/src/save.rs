@@ -6,7 +6,10 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::data::{ACHIEVEMENTS, ACHIEV_COUNT, BUFF_TYPE_NAMES, BUILDINGS, SEASONS, UPGRADES, UPGRADE_COUNT};
+use crate::data::{
+    Pool, ACHIEVEMENTS, ACHIEV_COUNT, ALL_MILKS, BUFF_TYPE_NAMES, BUILDINGS, DRAGON_LEVELS,
+    SEASONS, UPGRADES, UPGRADE_COUNT,
+};
 use crate::format::{b64_to_utf8, beautify, js_escape, js_unescape, make_seed, random_bakery_name, say_time, utf8_to_b64};
 use crate::gains::how_much_prestige;
 use crate::state::{counts_as_achiev_owned, counts_as_upgrade_owned, GameState, ENGINE_VERSION};
@@ -96,6 +99,35 @@ fn unpack2(s: &str) -> String {
             bits.insert(0, '0');
         }
         out.push_str(&bits);
+    }
+    out
+}
+
+/// Legacy `UncompressLargeBin` for saves from v1.035..v1.05 (`main.js:609-652`).
+fn uncompress_large_bin(s: &str) -> String {
+    let mut out = String::new();
+    for chunk in s.split(';') {
+        if let Ok(num) = chunk.trim().parse::<u64>() {
+            let bin = format!("{num:b}");
+            let rev: Vec<char> = bin.chars().rev().collect();
+            if rev.len() >= 2 {
+                for &ch in &rev[1..rev.len() - 1] {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Legacy `unpack` for saves from v1.05..v1.0502 (`main.js:664-672`).
+fn unpack_legacy(s: &str) -> String {
+    let mut out = String::new();
+    for u in s.encode_utf16() {
+        let hi = (u >> 8) & 0xff;
+        let lo = u & 0xff;
+        out.push(if hi != 0 { '1' } else { '0' });
+        out.push(if lo != 0 { '1' } else { '0' });
     }
     out
 }
@@ -470,6 +502,7 @@ impl GameState {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| make_seed(&mut self.rng));
+        self.you_customizer = Default::default();
         self.you_customizer.load(spl2.get(5).copied().unwrap_or(""));
 
         // Section 3: prefs
@@ -555,6 +588,12 @@ impl GameState {
             self.permanent_upgrades[slot] = parse_i64_or(s4.get(30 + slot).copied(), -1) as i32;
         }
         self.dragon_level = parse_i64_or(s4.get(35).copied(), 0).max(0) as usize;
+        if version < 2.0041 && self.dragon_level == DRAGON_LEVELS.len() - 2 {
+            self.dragon_level = DRAGON_LEVELS.len() - 1;
+        }
+        if self.milk_type >= ALL_MILKS.len() {
+            self.milk_type = 0;
+        }
         self.dragon_aura = parse_i64_or(s4.get(36).copied(), 0).max(0) as usize;
         self.dragon_aura2 = parse_i64_or(s4.get(37).copied(), 0).max(0) as usize;
         self.chime_type = parse_i64_or(s4.get(38).copied(), 0).max(0) as usize;
@@ -618,7 +657,7 @@ impl GameState {
                 b.level = lvl;
                 b.highest = highest;
                 b.muted = muted;
-                b.unlocked = amt > 0 || bought > 0;
+                b.unlocked = amt > 0 || bought > 0 || self.cookies_earned >= BUILDINGS[i].base_price;
                 mg.clone_into(&mut b.minigame_save);
                 mg_saves[i] = mg;
                 self.buildings_owned += amt;
@@ -637,35 +676,83 @@ impl GameState {
 
         // Section 6: upgrades bitfield
         let u_raw = sections.get(6).copied().unwrap_or("");
-        let u_bits: Vec<char> = if version < 2.0046 && version >= 1.0502 {
-            unpack2(u_raw).chars().collect()
-        } else {
-            u_raw.chars().collect()
-        };
         self.upgrades_owned = 0;
-        for id in 0..UPGRADE_COUNT {
-            let unlocked = u_bits.get(id * 2).map(|&c| c == '1').unwrap_or(false);
-            let bought = u_bits.get(id * 2 + 1).map(|&c| c == '1').unwrap_or(false);
-            self.upgrades[id].unlocked = unlocked;
-            self.upgrades[id].bought = bought;
-            if bought && counts_as_upgrade_owned(UPGRADES[id].pool) {
-                self.upgrades_owned += 1;
+        if version < 1.035 && (u_raw.contains(',') || u_raw.contains(';')) {
+            let entries: Vec<&str> = u_raw.split(';').collect();
+            for id in 0..UPGRADE_COUNT {
+                let (unlocked, bought) = if let Some(entry) = entries.get(id).filter(|s| !s.is_empty()) {
+                    let mut parts = entry.split(',');
+                    let ul = parse_i64_or(parts.next(), 0) != 0;
+                    let bt = parse_i64_or(parts.next(), 0) != 0;
+                    (ul, bt)
+                } else {
+                    (false, false)
+                };
+                self.upgrades[id].unlocked = unlocked;
+                self.upgrades[id].bought = bought;
+                if bought && counts_as_upgrade_owned(UPGRADES[id].pool) {
+                    self.upgrades_owned += 1;
+                }
+            }
+        } else {
+            let is_plain_bits = u_raw.bytes().all(|b| b == b'0' || b == b'1');
+            let u_bits: Vec<char> = if is_plain_bits {
+                u_raw.chars().collect()
+            } else if version < 1.05 {
+                uncompress_large_bin(u_raw).chars().collect()
+            } else if version < 1.0502 {
+                unpack_legacy(u_raw).chars().collect()
+            } else if version < 2.0046 {
+                unpack2(u_raw).chars().collect()
+            } else {
+                u_raw.chars().collect()
+            };
+            for id in 0..UPGRADE_COUNT {
+                let unlocked = u_bits.get(id * 2).map(|&c| c == '1').unwrap_or(false);
+                let bought = u_bits.get(id * 2 + 1).map(|&c| c == '1').unwrap_or(false);
+                self.upgrades[id].unlocked = unlocked;
+                self.upgrades[id].bought = bought;
+                if bought && counts_as_upgrade_owned(UPGRADES[id].pool) {
+                    self.upgrades_owned += 1;
+                }
             }
         }
 
         // Section 7: achievements bitfield
         let a_raw = sections.get(7).copied().unwrap_or("");
-        let a_bits: Vec<char> = if version < 2.0046 && version >= 1.0502 {
-            unpack2(a_raw).chars().collect()
-        } else {
-            a_raw.chars().collect()
-        };
         self.achievements_owned = 0;
-        for id in 0..ACHIEV_COUNT {
-            let won = a_bits.get(id).map(|&c| c == '1').unwrap_or(false);
-            self.achievements[id].won = won;
-            if won && counts_as_achiev_owned(ACHIEVEMENTS[id].pool) {
-                self.achievements_owned += 1;
+        if version < 1.035 && (a_raw.contains(',') || a_raw.contains(';')) {
+            let entries: Vec<&str> = a_raw.split(';').collect();
+            for id in 0..ACHIEV_COUNT {
+                let won = entries
+                    .get(id)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| parse_i64_or(s.split(',').next(), 0) != 0)
+                    .unwrap_or(false);
+                self.achievements[id].won = won;
+                if won && counts_as_achiev_owned(ACHIEVEMENTS[id].pool) {
+                    self.achievements_owned += 1;
+                }
+            }
+        } else {
+            let is_plain_bits = a_raw.bytes().all(|b| b == b'0' || b == b'1');
+            let a_bits: Vec<char> = if is_plain_bits {
+                a_raw.chars().collect()
+            } else if version < 1.05 {
+                uncompress_large_bin(a_raw).chars().collect()
+            } else if version < 1.0502 {
+                unpack_legacy(a_raw).chars().collect()
+            } else if version < 2.0046 {
+                unpack2(a_raw).chars().collect()
+            } else {
+                a_raw.chars().collect()
+            };
+            for id in 0..ACHIEV_COUNT {
+                let won = a_bits.get(id).map(|&c| c == '1').unwrap_or(false);
+                self.achievements[id].won = won;
+                if won && counts_as_achiev_owned(ACHIEVEMENTS[id].pool) {
+                    self.achievements_owned += 1;
+                }
             }
         }
 
@@ -744,7 +831,21 @@ impl GameState {
         }
 
         self.prestige = how_much_prestige(self.cookies_reset).floor();
-        self.bakery_name = bakery_name;
+        if (version - 1.9).abs() < 1e-9 {
+            for id in 0..UPGRADE_COUNT {
+                if self.upgrades[id].bought && UPGRADES[id].pool == Pool::Prestige {
+                    self.upgrades[id].unlocked = false;
+                    self.upgrades[id].bought = false;
+                }
+            }
+            self.heavenly_chips = self.prestige;
+            self.heavenly_chips_spent = 0.0;
+        }
+        if version <= 1.0466 {
+            self.heavenly_chips = self.prestige;
+            self.heavenly_chips_spent = 0.0;
+        }
+        self.bakery_name_set(&bakery_name);
 
         if self.ascension_mode != 1 {
             if self.has("Starter kit") {
@@ -862,6 +963,42 @@ impl GameState {
             .count();
         if prestige_owned >= 100 {
             self.win("All the stars in heaven");
+        }
+
+        if !self.season.is_empty() && self.season == self.base_season {
+            match self.season.as_str() {
+                "valentines" => self.notify(
+                    &self.loc.t("Valentine's Day!"),
+                    &self.loc.t("It's <b>Valentine's season</b>!<br>Love's in the air and cookies are just that much sweeter!"),
+                    [20, 3],
+                    180.0,
+                ),
+                "fools" => self.notify(
+                    &self.loc.t("Business Day!"),
+                    &self.loc.t("It's <b>Business season</b>!<br>Don't panic! Things are gonna be looking a little more corporate for a few days."),
+                    [17, 6],
+                    180.0,
+                ),
+                "halloween" => self.notify(
+                    &self.loc.t("Halloween!"),
+                    &self.loc.t("It's <b>Halloween season</b>!<br>Everything is just a little bit spookier!"),
+                    [13, 8],
+                    180.0,
+                ),
+                "christmas" => self.notify(
+                    &self.loc.t("Christmas time!"),
+                    &self.loc.t("It's <b>Christmas season</b>!<br>Bring good cheer to all and you just may get cookies in your stockings!"),
+                    [12, 10],
+                    180.0,
+                ),
+                "easter" => self.notify(
+                    &self.loc.t("Easter!"),
+                    &self.loc.t("It's <b>Easter season</b>!<br>Keep an eye out and you just might click a rabbit or two!"),
+                    [0, 12],
+                    180.0,
+                ),
+                _ => {}
+            }
         }
 
         self.heralds = actual_heralds;

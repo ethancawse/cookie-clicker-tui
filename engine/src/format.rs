@@ -421,14 +421,18 @@ const BAKERY_SECOND: &[&str] = &[
     "Clicker", "Spaceship", "Factory", "Portal", "Machine", "Experiment", "Monster", "Panic",
     "Burglar", "Bandit", "Booty", "Potato", "Pizza", "Burger", "Sausage", "Meatball",
     "Spaghetti", "Macaroni", "Kitten", "Puppy", "Giraffe", "Zebra", "Parrot", "Dolphin",
-    "Duckling", "Sloth", "Turtle", "Goblin", "Gnome", "Computer", "Pirate", "Ninja", "Zombie",
-    "Robot",
+    "Duckling", "Sloth", "Turtle", "Goblin", "Pixie", "Gnome", "Computer", "Pirate", "Ninja",
+    "Zombie", "Robot",
 ];
 
 pub fn random_bakery_name(rng: &mut SeedRng) -> String {
-    let a = rng.choose(BAKERY_FIRST).copied().unwrap_or("Magic");
     let b = rng.choose(BAKERY_SECOND).copied().unwrap_or("Cookie");
-    format!("{a} {b}")
+    if rng.next_f64() > 0.05 {
+        let a = rng.choose(BAKERY_FIRST).copied().unwrap_or("Magic");
+        format!("{a} {b}")
+    } else {
+        format!("Mc{b}")
+    }
 }
 
 #[cfg(test)]

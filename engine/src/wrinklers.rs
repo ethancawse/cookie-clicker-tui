@@ -62,6 +62,19 @@ impl GameState {
         Some(pick)
     }
 
+    /// Pop all active wrinklers with full rewards (`Game.CollectWrinklers()`, `main.js:14285-14291`).
+    pub fn pop_all_wrinklers(&mut self) {
+        let active: Vec<usize> = self
+            .wrinklers
+            .iter()
+            .filter(|w| w.phase > 0)
+            .map(|w| w.id)
+            .collect();
+        for idx in active {
+            self.explode_wrinkler(idx);
+        }
+    }
+
     pub fn click_wrinkler(&mut self, idx: usize) -> bool {
         if idx >= self.wrinklers.len() || self.wrinklers[idx].phase == 0 {
             return false;

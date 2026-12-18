@@ -183,14 +183,20 @@ pub fn label_left(
         let mut measured = screen.pixels.as_mut().unwrap().measure_label(&s, scale, attr);
         if measured > 0 && measured as f64 > max_px {
             let mut chars: Vec<char> = s.chars().collect();
+            let mut fit = false;
             while chars.len() > 1 {
                 chars.pop();
                 let cand: String = chars.iter().collect::<String>() + "…";
                 measured = screen.pixels.as_mut().unwrap().measure_label(&cand, scale, attr);
                 if measured > 0 && measured as f64 <= max_px {
                     s = cand;
+                    fit = true;
                     break;
                 }
+            }
+            if !fit {
+                s = truncate_text(text, w.floor().max(1.0) as usize);
+                measured = screen.pixels.as_mut().unwrap().measure_label(&s, scale, attr);
             }
         }
         if measured > 0 && s.chars().count() == display_width(&s) {
@@ -295,6 +301,23 @@ fn css_option_bevel_px(
     let g = (((bg >> 8) & 0xff) + delta).clamp(0, 255) as u8;
     let b = ((bg & 0xff) + delta).clamp(0, 255) as u8;
     [r, g, b, 240]
+}
+
+/// Authentic Cookie Clicker `<input>` / `<textarea>` inset well (`style.css:774-784`).
+pub fn input_well(screen: &mut ScreenBuffer, x: i32, y: i32, w: i32, focused: bool) {
+    if w < 1 || screen.minimal || screen.pixels.is_none() {
+        return;
+    }
+    let bg = if focused { 0x181512 } else { MENU.well };
+    let (tc, rc, bc, lc) = if focused {
+        (0xece2b6, 0xc99c62, 0x875526, 0xdfbc9a)
+    } else {
+        (0x76715b, 0x442a13, 0x391c13, 0x6f5e4d)
+    };
+    let key = format!("ccInput/{bg}/{focused}");
+    screen.paint_rgba_surface(x, y, w, 1, &key, &BlitOpts::default(), |i, j, ww, hh| {
+        css_option_bevel_px(i, j, ww, hh, bg, tc, rc, bc, lc)
+    });
 }
 
 /// Legacy signature kept for minimal/custom callers — renders authentic `style.css` dark framed panel.
@@ -772,6 +795,9 @@ pub fn dialog_framed(
     close_action: Option<HitAction>,
     z: i32,
 ) {
+    if w < 2 || h < 2 {
+        return;
+    }
     if screen.minimal || screen.pixels.is_none() {
         dialog(screen, state, x, y, w, h, title, close_id, close_action, z);
         return;
@@ -786,8 +812,11 @@ pub fn dialog_framed(
         display_width(&t) as f64
     };
     let cx = x as f64 + w as f64 * 0.5;
-    let feather_w = 3.6;
-    let feather_h = 1.1;
+    // Preserve exact 39x23 aspect ratio of `featherLeft.png` / `featherRight.png` (`style.css:2813-2831`).
+    let feather_h = 1.15;
+    let feather_w = (feather_h * (39.0 / 23.0) / screen.cell_aspect())
+        .min(((w as f64 - 6.0) * 0.25).max(1.8))
+        .max(1.8);
     let left_fx = cx - text_cells * 0.5 - feather_w - 0.3;
     let right_fx = cx + text_cells * 0.5 + 0.3;
     if left_fx > x as f64 + 0.5 {
@@ -795,7 +824,7 @@ pub fn dialog_framed(
             sprites,
             "featherLeft.png",
             left_fx,
-            y as f64 + 0.75,
+            y as f64 + 0.72,
             feather_w,
             feather_h,
             &BlitOpts::default(),
@@ -806,7 +835,7 @@ pub fn dialog_framed(
             sprites,
             "featherRight.png",
             right_fx,
-            y as f64 + 0.75,
+            y as f64 + 0.72,
             feather_w,
             feather_h,
             &BlitOpts::default(),
@@ -831,7 +860,7 @@ pub fn dialog_framed(
             y as f64 + 0.3,
             2.0,
             "x",
-            if hot { 0xffffff } else { 0xaaaaaa },
+            if hot { 0xffffff } else { 0xcccccc },
             1.0,
             1.0,
             false,
@@ -951,10 +980,13 @@ pub fn pref_row(
     id: &str,
     on_click: HitAction,
 ) -> bool {
+    if w < 4 {
+        return false;
+    }
     let btn_w = if desc.is_empty() || w < 38 {
-        w.min(28)
+        w.min(28).min((w - 2).max(2))
     } else {
-        (w / 2).clamp(20, 27)
+        (w / 2).clamp(20, 27).min((w - 2).max(2))
     };
     let hot = over(state, x, y, w, 1);
     if screen.minimal || screen.pixels.is_none() {
@@ -1082,12 +1114,15 @@ pub fn volume_row(
     w: i32,
     music: bool,
 ) {
+    if w < 14 {
+        return;
+    }
     let value = (if music { g.volume_music } else { g.volume }).round() as i32;
     let id = if music { "volMusic" } else { "vol" };
     let label = if music { "Volume (Music)" } else { "Volume" };
     let bg = palette(screen).base;
-    let start = x + 19.min((w / 3).max(10));
-    let length = (w - (start - x) - 9).max(6);
+    let start = x + 19.min((w / 3).max(8));
+    let length = (w - (start - x) - 9).max(3);
 
     if screen.minimal || screen.pixels.is_none() {
         screen.draw_text(x + 1, y, label, palette(screen).ink, Some(bg), ATTR_BOLD, (start - x - 4).max(4) as usize);

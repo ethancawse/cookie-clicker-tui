@@ -417,8 +417,8 @@ pub const MARKET_OFFICES: &[MarketOfficeDef] = &[
 
 pub const MARKET_LOANS: &[MarketLoanDef] = &[
     MarketLoanDef { id: 1, name: "1st loan", desc: "A modest loan", office_req: 2, up_mult: 1.5, down_mult: 0.25, duration_min: 120.0, interest_min: 240.0, upfront_pct: 0.2 },
-    MarketLoanDef { id: 2, name: "2nd loan", desc: "A retirement loan", office_req: 4, up_mult: 2.0, down_mult: 0.1, duration_min: 40.0, interest_min: 2400.0, upfront_pct: 0.4 },
-    MarketLoanDef { id: 3, name: "3rd loan", desc: "A penthouse loan", office_req: 5, up_mult: 1.2, down_mult: 0.8, duration_min: 2880.0, interest_min: 7200.0, upfront_pct: 0.5 },
+    MarketLoanDef { id: 2, name: "2nd loan", desc: "A pawnshop loan", office_req: 4, up_mult: 2.0, down_mult: 0.1, duration_min: 0.67, interest_min: 40.0, upfront_pct: 0.4 },
+    MarketLoanDef { id: 3, name: "3rd loan", desc: "A retirement loan", office_req: 5, up_mult: 1.2, down_mult: 0.8, duration_min: 2880.0, interest_min: 7200.0, upfront_pct: 0.5 },
 ];
 
 pub const PANTHEON_GODS: &[PantheonGodDef] = &[

@@ -129,10 +129,15 @@ impl GameState {
                 true
             }
             (0, true) => {
-                self.gain_buff("clot", 60.0 * 15.0, 0.5, 0.0, 0.0);
+                let bkey = self.gain_buff("clot", 60.0 * 15.0, 0.5, 0.0, 0.0);
                 let val = ((self.cookies * 0.15).min(self.cookies_ps * 60.0 * 15.0) + 13.0)
                     .min(self.cookies);
                 self.spend(val);
+                if let Some(ref k) = bkey {
+                    if let Some((dname, desc, icon)) = self.buffs.get(k).map(|b| (b.dname.clone(), b.desc.clone(), b.icon)) {
+                        self.notify(&dname, &desc, icon, 6.0);
+                    }
+                }
                 let s = beautify(val, 0, self.prefs.format);
                 let pl = self.loc.plural("%1 cookie", val, &s);
                 self.popup(
@@ -144,6 +149,12 @@ impl GameState {
             }
             // 1: Force the Hand of Fate
             (1, false) => {
+                // `new Game.shimmer('golden', {noWrath:true})` consumes picX (in Valentines/Easter) + x + y from seeded RNG before rolling `choices` (`main.js:5336-5355`)
+                if self.season == "valentines" || self.season == "easter" {
+                    let _ = srng.next_f64();
+                }
+                let sx = (srng.next_f64() * (self.window_w - 300.0 - 128.0).max(100.0)).floor();
+                let sy = (srng.next_f64() * (self.window_h - 128.0).max(100.0)).floor();
                 let mut choices: Vec<&'static str> = vec!["frenzy", "multiply cookies"];
                 if self.has_buff("Dragonflight").is_none() {
                     choices.push("click frenzy");
@@ -162,9 +173,15 @@ impl GameState {
                 }
                 let force = choices[(srng.next_f64() * choices.len() as f64).floor() as usize % choices.len()];
                 let sid = self.spawn_shimmer("golden", force, Some(false), false, false);
-                if force == "cookie storm drop" {
-                    let sm = srng.next_f64() * 0.75 + 0.25;
-                    if let Some(sh) = self.shimmers.iter_mut().find(|s| s.id == sid) {
+                let size_mult = if force == "cookie storm drop" {
+                    Some(srng.next_f64() * 0.75 + 0.25)
+                } else {
+                    None
+                };
+                if let Some(sh) = self.shimmers.iter_mut().find(|s| s.id == sid) {
+                    sh.x = sx;
+                    sh.y = sy;
+                    if let Some(sm) = size_mult {
                         sh.size_mult = sm;
                     }
                 }
@@ -172,6 +189,11 @@ impl GameState {
                 true
             }
             (1, true) => {
+                if self.season == "valentines" || self.season == "easter" {
+                    let _ = srng.next_f64();
+                }
+                let sx = (srng.next_f64() * (self.window_w - 300.0 - 128.0).max(100.0)).floor();
+                let sy = (srng.next_f64() * (self.window_h - 128.0).max(100.0)).floor();
                 let mut choices: Vec<&'static str> = vec!["clot", "ruin cookies"];
                 if srng.next_f64() < 0.1 {
                     choices.extend(["cursed finger", "blood frenzy"]);
@@ -183,7 +205,11 @@ impl GameState {
                     choices = vec!["blab"];
                 }
                 let force = choices[(srng.next_f64() * choices.len() as f64).floor() as usize % choices.len()];
-                self.spawn_shimmer("golden", force, Some(true), false, false);
+                let sid = self.spawn_shimmer("golden", force, Some(true), false, false);
+                if let Some(sh) = self.shimmers.iter_mut().find(|s| s.id == sid) {
+                    sh.x = sx;
+                    sh.y = sy;
+                }
                 self.popup(
                     "<div style=\"font-size:80%;\">Backfire!<br>Sinister fate!</div>",
                     self.mouse_x,
@@ -244,7 +270,9 @@ impl GameState {
                 let bid = eligible[(srng.next_f64() * eligible.len() as f64).floor() as usize % eligible.len()];
                 self.buildings[bid].amount += 1;
                 self.buildings[bid].bought += 1;
+                self.buildings[bid].unlocked = true;
                 self.buildings[bid].highest = self.buildings[bid].highest.max(self.buildings[bid].amount);
+                self.buildings[bid].price = self.get_building_price(bid);
                 self.buildings_owned += 1;
                 self.recalculate_gains = true;
                 self.refresh_building(bid);
@@ -437,7 +465,17 @@ impl GameState {
     pub fn grimoire_spell_tooltip(&self, id: usize) -> String {
         let sp = &GRIMOIRE_SPELLS[id];
         let cost = self.grimoire_get_spell_cost(id);
-        let fail = (self.grimoire_get_fail_chance(id) * 100.0).ceil() as i32;
+        let cost_str = beautify(cost, 0, self.prefs.format);
+        let breakdown = if sp.cost_percent > 0.0 {
+            format!(
+                " <small>({} magic +{}% of max magic)</small>",
+                beautify(sp.cost_min, 0, self.prefs.format),
+                beautify((sp.cost_percent * 100.0).ceil(), 0, self.prefs.format)
+            )
+        } else {
+            String::new()
+        };
+        let fail = ((self.grimoire_get_fail_chance(id) * 100.0) - 1e-9).ceil().max(0.0) as i32;
         let bg = format!(
             "background-position:{}px {}px;",
             -(sp.icon[0] as i32) * 48,
@@ -456,10 +494,9 @@ impl GameState {
             String::new()
         };
         format!(
-            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipSpell\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">{}</div><div>Magic cost: <b style=\"color:#{};\">{}</b></div>{fail_html}<div class=\"line\"></div><div class=\"description\"><b>Effect:</b> <span class=\"green\">{}</span>{fail_desc}</div></div>",
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipSpell\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">{}</div><div>Magic cost: <b style=\"color:#{};\">{cost_str}</b>{breakdown}</div>{fail_html}<div class=\"line\"></div><div class=\"description\"><b>Effect:</b> <span class=\"green\">{}</span>{fail_desc}</div></div>",
             sp.name,
             if cost <= self.grimoire.magic { "6f6" } else { "f66" },
-            beautify(cost, 0, self.prefs.format),
             sp.desc
         )
     }

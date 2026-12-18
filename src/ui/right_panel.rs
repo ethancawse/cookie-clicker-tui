@@ -98,6 +98,43 @@ fn draw_upgrade_row(screen: &mut ScreenBuffer, g: &GameState, uid: usize, x: i32
     screen.draw_text(name_x, y, name, THEME.text, Some(bg), 0, (price_x - name_x - 1).max(1) as usize);
 }
 
+fn pie_timer_frac(g: &GameState, uid: usize) -> Option<f64> {
+    if !g.upgrades[uid].bought {
+        return None;
+    }
+    if uid == 74 && g.pledge_t > 0.0 {
+        let dur = g.get_pledge_duration().max(1.0);
+        return Some((1.0 - g.pledge_t / dur).clamp(0.0, 0.999));
+    }
+    if matches!(uid, 182..=185 | 209) && !g.has("Eternal seasons") && g.season_t > 0.0 {
+        let dur = g.get_season_duration().max(1.0);
+        return Some((1.0 - g.season_t / dur).clamp(0.0, 0.999));
+    }
+    None
+}
+
+fn draw_store_divider_toggle(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    sprites: &mut SpriteAtlas,
+    x: i32,
+    y: i32,
+    w: i32,
+    id: &str,
+    label: &str,
+    action: HitAction,
+    tooltip: Option<TooltipSource>,
+) {
+    let hover = state.mouse.y == y && state.mouse.x >= x && state.mouse.x < x + w;
+    divider_real(screen, sprites, x, y, w);
+    let fg = if hover { 0xffffff } else { 0xf6dab8 };
+    label_left(screen, (x + 1) as f64, y as f64, (w - 2).max(1) as f64, label, fg, 0.88, 1.0, false, true);
+    let mut hit = HitRegion::new(id, x, y, w, 1, 16);
+    hit.on_click = Some(action);
+    hit.tooltip = tooltip;
+    screen.add_hit(hit);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_upgrade_shelf(
     screen: &mut ScreenBuffer,
@@ -138,6 +175,7 @@ fn render_upgrade_shelf(
     }
 
     let mouse = state.mouse;
+    let has_checklist = g.has("Inspired checklist");
     for r in 0..vis_rows {
         let row_idx = cur_scroll + r;
         let ry = y + (r as i32) * crate_h;
@@ -159,26 +197,35 @@ fn render_upgrade_shelf(
                 continue;
             };
             let u = &UPGRADES[uid];
-            let can_buy = g.upgrade_can_buy(uid);
+            let is_vault = ctx_tag == "vault" || (ctx_tag == "store" && has_checklist && g.is_vaulted(uid));
+            // `main.js:3768`: owned display-when-owned upgrades (Elder Pledge, active Season) render disabled frame.
+            let can_buy = !g.upgrades[uid].bought && g.upgrade_can_buy(uid);
             // REAL `upgradeFrame.png` 60x60 crate (`style.css:2217-2258`)
-            crate_box_real(screen, sprites, cx, ry, crate_w, crate_h, can_buy, hover, false);
+            crate_box_real(screen, sprites, cx, ry, crate_w, crate_h, can_buy && (!is_vault || hover), hover, false);
 
+            let ix = cx as f64 + (crate_w as f64 - icon_w) / 2.0;
+            let iy = ry as f64 + (crate_h as f64 - icon_h) / 2.0;
             if let Some(sp) = sprites.get_icon(u.icon, icon_w, icon_h) {
                 let opts = BlitOpts {
-                    brightness: if can_buy {
+                    brightness: if is_vault && !hover {
+                        0.55
+                    } else if can_buy {
                         if hover { 1.18 } else { 1.04 }
+                    } else if hover {
+                        0.92
                     } else {
                         0.68
                     },
-                    alpha_scale: if can_buy || hover { 1.0 } else { 0.80 },
+                    alpha_scale: if is_vault && !hover {
+                        0.50
+                    } else if can_buy || hover {
+                        1.0
+                    } else {
+                        0.80
+                    },
                     ..Default::default()
                 };
-                screen.blit_sprite(
-                    &sp,
-                    cx as f64 + (crate_w as f64 - icon_w) / 2.0,
-                    ry as f64 + (crate_h as f64 - icon_h) / 2.0,
-                    &opts,
-                );
+                screen.blit_sprite(&sp, ix, iy, &opts);
             } else {
                 caption(
                     screen,
@@ -188,9 +235,33 @@ fn render_upgrade_shelf(
                     "*",
                     if can_buy { THEME.gold } else { THEME.text_dim },
                     1.0,
-                    1.0,
+                    if is_vault && !hover { 0.50 } else { 1.0 },
                     false,
                 );
+            }
+            // `.pieTimer` (`main.js:16722-16730`, `style.css:2277-2289`): `pieFill.png` (18x8 x 48x48)
+            if screen.pixels.is_some() {
+                if let Some(frac) = pie_timer_frac(g, uid) {
+                    let frame = ((frac * 144.0).floor() as usize) % 144;
+                    let psx = (frame % 18) as f64 * 48.0;
+                    let psy = (frame / 18) as f64 * 48.0;
+                    screen.draw_tex_rect(
+                        sprites,
+                        "pieFill.png",
+                        psx,
+                        psy,
+                        48.0,
+                        48.0,
+                        ix,
+                        iy,
+                        icon_w,
+                        icon_h,
+                        &BlitOpts {
+                            alpha_scale: 0.50,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
             // `.selectorCorner`: REAL `upgradeSelector.png` badge on Choice Selectors (`style.css:2260-2270`)
             if screen.pixels.is_some()
@@ -199,13 +270,15 @@ fn render_upgrade_shelf(
                     "Milk selector" | "Background selector" | "Golden cookie sound selector" | "Jukebox"
                 )
             {
+                let sw = (crate_w as f64 * 0.22).max(1.0);
+                let sh = sw * screen.cell_aspect();
                 screen.draw_stretched_tex(
                     sprites,
                     "upgradeSelector.png",
                     cx as f64,
-                    (ry + crate_h) as f64 - 0.65,
-                    1.2,
-                    0.65,
+                    (ry + crate_h) as f64 - sh,
+                    sw,
+                    sh,
                     &BlitOpts::default(),
                 );
             }
@@ -303,8 +376,8 @@ pub fn render_right_panel(
     screen.fill_rect(x, y, w, h, ' ', THEME.text, Some(store_bg), 0);
     screen.push_clip(x, y, w, h);
     if !minimal && screen.pixels.is_some() {
-        // Real `#sectionRight` (`style.css:680-690`): darkened `darkNoise.jpg`
-        screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, y, w, h, 0, 0, 0.42, None);
+        // Real `#sectionRight` (`style.css:680-690`): `darkNoise.jpg` darkened by `rgba(0,0,0,0.5)`
+        screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, y, w, h, 0, 0, 0.48, None);
     }
 
     let mut cur_y = y;
@@ -377,34 +450,44 @@ pub fn render_right_panel(
     if separate && !toggle_upgrades.is_empty() {
         let sw_open = state.switches_expanded;
         let sw_label = format!("{} Switches ({})", if sw_open { 'v' } else { '>' }, toggle_upgrades.len());
-        button(
-            screen,
-            state,
-            x,
-            cur_y,
-            w,
-            &sw_label,
-            ButtonOpts {
-                id: "switchesToggle".to_string(),
-                z: 16,
-                align_left: true,
-                fg: Some(THEME.cyan),
-                bg: Some(if minimal {
-                    THEME.bg_panel_alt
-                } else if mouse.y == cur_y && mouse.x >= x && mouse.x < x + w {
-                    0x242b33
-                } else {
-                    0x1a1612
-                }),
-                on_click: Some(HitAction::ToggleShelfExpand("switches".to_string())),
-                tooltip: Some(TooltipSource::Static(format!(
-                    "<div class=\"name\">Switches ({})</div><div class=\"line\"></div>Click to {} switches, season toggles, and Milk/Background/Chime selectors.",
-                    toggle_upgrades.len(),
-                    if sw_open { "collapse" } else { "expand" }
-                ))),
-                ..Default::default()
-            },
-        );
+        let sw_tip = Some(TooltipSource::Static(format!(
+            "<div class=\"name\">Switches ({})</div><div class=\"line\"></div>Click to {} switches, season toggles, and Milk/Background/Chime selectors.",
+            toggle_upgrades.len(),
+            if sw_open { "collapse" } else { "expand" }
+        )));
+        if !minimal && screen.pixels.is_some() {
+            draw_store_divider_toggle(
+                screen,
+                state,
+                sprites,
+                x,
+                cur_y,
+                w,
+                "switchesToggle",
+                &sw_label,
+                HitAction::ToggleShelfExpand("switches".to_string()),
+                sw_tip,
+            );
+        } else {
+            button(
+                screen,
+                state,
+                x,
+                cur_y,
+                w,
+                &sw_label,
+                ButtonOpts {
+                    id: "switchesToggle".to_string(),
+                    z: 16,
+                    align_left: true,
+                    fg: Some(THEME.cyan),
+                    bg: Some(if minimal { THEME.bg_panel_alt } else { 0x1a1612 }),
+                    on_click: Some(HitAction::ToggleShelfExpand("switches".to_string())),
+                    tooltip: sw_tip,
+                    ..Default::default()
+                },
+            );
+        }
         cur_y += 1;
         if sw_open {
             cur_y = render_upgrade_shelf(
@@ -430,9 +513,14 @@ pub fn render_right_panel(
         } else {
             format!("Research ({})", tech_upgrades.len())
         };
-        let (fg, bg) = if minimal { (THEME.cyan, THEME.bg_panel_alt) } else { (THEME.purple, 0x1a1321) };
-        screen.fill_rect(x, cur_y, w, 1, ' ', fg, Some(bg), 0);
-        screen.draw_text(x + 1, cur_y, &res_label, fg, Some(bg), ATTR_BOLD, (w - 2).max(1) as usize);
+        if !minimal && screen.pixels.is_some() {
+            divider_real(screen, sprites, x, cur_y, w);
+            label_left(screen, (x + 1) as f64, cur_y as f64, (w - 2).max(1) as f64, &res_label, 0xf6dab8, 0.88, 1.0, false, true);
+        } else {
+            let (fg, bg) = if minimal { (THEME.cyan, THEME.bg_panel_alt) } else { (THEME.purple, 0x1a1321) };
+            screen.fill_rect(x, cur_y, w, 1, ' ', fg, Some(bg), 0);
+            screen.draw_text(x + 1, cur_y, &res_label, fg, Some(bg), ATTR_BOLD, (w - 2).max(1) as usize);
+        }
         cur_y += 1;
         if !tech_upgrades.is_empty() {
             cur_y = render_upgrade_shelf(
@@ -454,23 +542,43 @@ pub fn render_right_panel(
     if separate && !vault_upgrades.is_empty() {
         let v_open = state.vault_expanded;
         let v_label = format!("{} Vault ({})", if v_open { 'v' } else { '>' }, vault_upgrades.len());
-        button(
-            screen,
-            state,
-            x,
-            cur_y,
-            w,
-            &v_label,
-            ButtonOpts {
-                id: "vaultToggle".to_string(),
-                z: 16,
-                align_left: true,
-                fg: Some(THEME.text_muted),
-                bg: Some(if minimal { THEME.bg_panel_alt } else { 0x1a1612 }),
-                on_click: Some(HitAction::ToggleShelfExpand("vault".to_string())),
-                ..Default::default()
-            },
-        );
+        let v_tip = Some(TooltipSource::Static(format!(
+            "<div class=\"name\">Vault ({})</div><div class=\"line\"></div>Upgrades placed in the vault (Shift-click) are not bought by <b>Buy all upgrades</b>.",
+            vault_upgrades.len()
+        )));
+        if !minimal && screen.pixels.is_some() {
+            draw_store_divider_toggle(
+                screen,
+                state,
+                sprites,
+                x,
+                cur_y,
+                w,
+                "vaultToggle",
+                &v_label,
+                HitAction::ToggleShelfExpand("vault".to_string()),
+                v_tip,
+            );
+        } else {
+            button(
+                screen,
+                state,
+                x,
+                cur_y,
+                w,
+                &v_label,
+                ButtonOpts {
+                    id: "vaultToggle".to_string(),
+                    z: 16,
+                    align_left: true,
+                    fg: Some(THEME.text_muted),
+                    bg: Some(if minimal { THEME.bg_panel_alt } else { 0x1a1612 }),
+                    on_click: Some(HitAction::ToggleShelfExpand("vault".to_string())),
+                    tooltip: v_tip,
+                    ..Default::default()
+                },
+            );
+        }
         cur_y += 1;
         if v_open {
             cur_y = render_upgrade_shelf(
@@ -542,7 +650,7 @@ pub fn render_right_panel(
                 bg: Some(if minimal { THEME.bg_panel } else { 0x1a120c }),
                 on_click: Some(HitAction::StoreBuyAll),
                 tooltip: Some(TooltipSource::Static(
-                    "<div class=\"name\">Buy all upgrades</div><div class=\"line\"></div>Purchase all affordable non-vaulted upgrades at once.".to_string(),
+                    "<div class=\"name\">Buy all upgrades</div><div class=\"line\"></div>Will <b>instantly purchase</b> every upgrade you can afford, starting from the cheapest one.<br>Upgrades in the <b>vault</b> will not be auto-purchased.<br>You may place an upgrade into the vault by <b>Shift-clicking</b> on it.".to_string(),
                 )),
                 ..Default::default()
             },
@@ -605,6 +713,13 @@ pub fn render_right_panel(
     } else {
         screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, cur_y, w, bar_h, 0, 0, 0.0, None);
     }
+    if !minimal && screen.pixels.is_some() {
+        let mut bulk_tip = HitRegion::new("storeBulkTip", x, cur_y, w, bar_h, 16);
+        bulk_tip.tooltip = Some(TooltipSource::Static(
+            "You can also press <b>Ctrl</b> to bulk-buy or sell <b>10</b> of a building at a time, or <b>Shift</b> for <b>100</b>.".to_string(),
+        ));
+        screen.add_hit(bulk_tip);
+    }
     let mode_w = if stacked { 6 } else { 5 };
     for (i, (label, id, fg, bg)) in [
         ("Buy", "storeBuyMode", 0x66ff66, 0x243822),
@@ -615,8 +730,8 @@ pub fn render_right_panel(
         let by = if stacked { cur_y + i as i32 } else { cur_y };
         let hot = mouse.y == by && mouse.x >= bx && mouse.x < bx + mode_w;
         if !minimal && screen.pixels.is_some() {
-            let text_fg = if active { fg } else if hot { 0xffffff } else { 0x888888 };
-            caption(screen, bx as f64, by as f64, mode_w as f64, label, text_fg, 0.90, if active || hot { 1.0 } else { 0.55 }, false);
+            let text_fg = if active { fg } else if hot { 0xffffff } else { 0xcccccc };
+            caption(screen, bx as f64, by as f64, mode_w as f64, label, text_fg, 0.90, if active || hot { 1.0 } else { 0.50 }, false);
             let mut hit = HitRegion::new(id, bx, by, mode_w, 1, 17);
             hit.on_click = Some(HitAction::StoreBulk(i as i32));
             screen.add_hit(hit);
@@ -635,11 +750,12 @@ pub fn render_right_panel(
     let start = x + if stacked { 8 } else { mode_w * 2 };
     let room = w - (start - x);
     for (i, &(label, val)) in bulks[..count].iter().enumerate() {
-        let bx = start + room * i as i32 / count as i32;
-        let bw = start + room * (i + 1) as i32 / count as i32 - bx;
+        // Keep 1 / 10 / 100 fixed in slots 0..3; `All` is `visibility: hidden` when buying (`main.js:8537`).
+        let bx = start + room * i as i32 / 4;
+        let bw = start + room * (i + 1) as i32 / 4 - bx;
         let hot = mouse.y >= cur_y && mouse.y < cur_y + bar_h && mouse.x >= bx && mouse.x < bx + bw;
         let active = g.buy_bulk == val;
-        let fg = if minimal && active { THEME.cyan } else if active || hot { 0xffffff } else { 0x888888 };
+        let fg = if minimal && active { THEME.cyan } else { 0xffffff };
         if (hot || active) && (minimal || screen.pixels.is_none()) {
             let bg = if minimal { THEME.bg_hover } else { 0x262626 };
             screen.fill_rect(bx, cur_y, bw, bar_h, ' ', fg, Some(bg), 0);
@@ -652,7 +768,7 @@ pub fn render_right_panel(
             label,
             fg,
             0.96,
-            if active || hot { 1.0 } else { 0.55 },
+            if active || hot { 1.0 } else { 0.50 },
             false,
         );
         let mut hit = HitRegion::new(format!("storeBulk-{label}"), bx, cur_y, bw, bar_h, 17);
@@ -725,12 +841,10 @@ pub fn render_right_panel(
         }
         let price_color = if minimal {
             if !can_afford { THEME.text_muted } else if g.buy_mode == 1 { THEME.green } else { THEME.gold }
-        } else if g.buy_mode == 1 {
-            if can_afford { 0x66ff66 } else { 0xff5959 }
-        } else if obj.amount > 0 {
-            THEME.gold
+        } else if can_afford {
+            0x66ff66
         } else {
-            THEME.text_dim
+            0xff5959
         };
         let amt_str = if minimal || obj.amount > 0 {
             obj.amount.to_string()
@@ -792,8 +906,15 @@ pub fn render_right_panel(
             }
 
             let icon_w = (3.0 / screen.cell_aspect()).round().clamp(4.0, 8.0) as i32;
-            let icon_row = if business { def.fool_icon } else { def.icon };
-            if let Some(bld_sp) = sprites.get_building_icon(icon_row, mystery, icon_w as f64, 3.0, business) {
+            // `main.js:8140-8160, 8795-8800`: Business Day uses `[2, me.icon]` / `[3, me.icon]`,
+            // while Grandmapocalypse swaps Grandma's unlocked icon across row 2 of `buildings.png`.
+            let bld_sp = if !business && !mystery && bid == 1 && g.elder_wrath > 0 {
+                let gx = if g.prefs.not_scary { 3 } else { (g.elder_wrath as usize).saturating_sub(1).min(2) };
+                sprites.get_sprite("buildings.png", gx * 64, 2 * 64, 64, 64, icon_w as f64, 3.0)
+            } else {
+                sprites.get_building_icon(def.icon, mystery, icon_w as f64, 3.0, business)
+            };
+            if let Some(bld_sp) = bld_sp {
                 let opts = BlitOpts {
                     brightness: if mystery {
                         0.85
@@ -876,8 +997,13 @@ pub fn render_right_panel(
                 0x26211c
             };
             screen.fill_rect(x, ry, list_w, 2, ' ', THEME.text_bright, Some(card_bg), 0);
-            let icon_row = if business { def.fool_icon } else { def.icon };
-            if let Some(bld_sp) = sprites.get_building_icon(icon_row, mystery, 4.0, 2.0, business) {
+            let bld_sp = if !business && !mystery && bid == 1 && g.elder_wrath > 0 {
+                let gx = if g.prefs.not_scary { 3 } else { (g.elder_wrath as usize).saturating_sub(1).min(2) };
+                sprites.get_sprite("buildings.png", gx * 64, 2 * 64, 64, 64, 4.0, 2.0)
+            } else {
+                sprites.get_building_icon(def.icon, mystery, 4.0, 2.0, business)
+            };
+            if let Some(bld_sp) = bld_sp {
                 let opts = BlitOpts {
                     fallback_bg: Some(card_bg),
                     brightness: if can_afford { 1.0 } else { 0.6 },

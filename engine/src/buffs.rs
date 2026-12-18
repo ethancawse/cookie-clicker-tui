@@ -22,10 +22,10 @@ pub const BUILDING_BUFF_NAMES: &[(&str, &str)] = &[
     ("Solar flare", "Eclipse"),
     ("Winning streak", "Dry spell"),
     ("Macrocosm", "Microcosm"),
-    ("Refactoring", "Bugs"),
+    ("Refactoring", "Antipattern"),
     ("Cosmic nursery", "Big crunch"),
     ("Brainstorm", "Brain freeze"),
-    ("Deduplication", "Clone breakdown"),
+    ("Deduplication", "Clone strike"),
 ];
 
 pub const BUILDING_ICON_COLS: &[u16] = &[
@@ -152,12 +152,10 @@ impl GameState {
                 let bname = BUILDING_BUFF_NAMES[bid].0;
                 let pct = beautify((pow * 100.0 - 100.0).ceil(), 0, raw_fmt);
                 let amt = self.buildings[bid].amount;
+                let amt_str = beautify(amt as f64, 0, raw_fmt);
+                let amt_label = self.loc.plural(&format!("%1 {}", BUILDINGS[bid].single), amt as f64, &amt_str);
                 let desc = format!(
-                    "Your {} {} are boosting your CpS!<br>Cookie production +{}% for {}!",
-                    beautify(amt as f64, 0, raw_fmt),
-                    BUILDINGS[bid].plural,
-                    pct,
-                    time_str
+                    "Your {amt_label} are boosting your CpS!<br>Cookie production +{pct}% for {time_str}!"
                 );
                 (
                     bname.to_string(),
@@ -172,12 +170,10 @@ impl GameState {
                 let bname = BUILDING_BUFF_NAMES[bid].1;
                 let pct = beautify((pow * 100.0 - 100.0).ceil(), 0, raw_fmt);
                 let amt = self.buildings[bid].amount;
+                let amt_str = beautify(amt as f64, 0, raw_fmt);
+                let amt_label = self.loc.plural(&format!("%1 {}", BUILDINGS[bid].single), amt as f64, &amt_str);
                 let desc = format!(
-                    "Your {} {} are rusting your CpS!<br>Cookie production {}% slower for {}!",
-                    beautify(amt as f64, 0, raw_fmt),
-                    BUILDINGS[bid].plural,
-                    pct,
-                    time_str
+                    "Your {amt_label} are rusting your CpS!<br>Cookie production {pct}% slower for {time_str}!"
                 );
                 (
                     bname.to_string(),
@@ -365,12 +361,21 @@ impl GameState {
                 match tname.as_str() {
                     "loan 1" => {
                         self.gain_buff("loan 1 interest", 60.0 * 240.0, 0.25, 0.0, 0.0);
+                        let title = self.loc.t("Loan over");
+                        let desc = self.loc.t("Your loan has expired, and you must now repay the interest.");
+                        self.notify(&title, &desc, [1, 33], 0.0);
                     }
                     "loan 2" => {
-                        self.gain_buff("loan 2 interest", 60.0 * 2400.0, 0.1, 0.0, 0.0);
+                        self.gain_buff("loan 2 interest", 60.0 * 40.0, 0.1, 0.0, 0.0);
+                        let title = self.loc.t("Loan over");
+                        let desc = self.loc.t("Your loan has expired, and you must now repay the interest.");
+                        self.notify(&title, &desc, [1, 33], 0.0);
                     }
                     "loan 3" => {
                         self.gain_buff("loan 3 interest", 60.0 * 7200.0, 0.8, 0.0, 0.0);
+                        let title = self.loc.t("Loan over");
+                        let desc = self.loc.t("Your loan has expired, and you must now repay the interest.");
+                        self.notify(&title, &desc, [1, 33], 0.0);
                     }
                     _ => {}
                 }

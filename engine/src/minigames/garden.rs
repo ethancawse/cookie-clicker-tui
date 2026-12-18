@@ -453,6 +453,13 @@ impl GameState {
         harvested
     }
 
+    fn garden_check_full_plot_achiev(&mut self) {
+        let planted = self.garden.plot.iter().flatten().filter(|t| t[0] > 0).count();
+        if planted >= 36 {
+            self.win("In the garden of Eden (baby)");
+        }
+    }
+
     pub fn garden_click_tile(&mut self, x: usize, y: usize, keep_seed: bool) -> bool {
         if x >= 6 || y >= 6 || !self.garden_is_tile_unlocked(x, y) {
             return false;
@@ -473,10 +480,7 @@ impl GameState {
                     self.garden.to_rebuild = true;
                     let n = (self.rng.next_f64() * 3.0).floor() as u8 + 1;
                     self.play_sound(&format!("snd/tillb{n}.mp3"), 1.0);
-                    let planted = self.garden.plot.iter().flatten().filter(|t| t[0] > 0).count();
-                    if planted >= 36 {
-                        self.win("In the garden of Eden (baby)");
-                    }
+                    self.garden_check_full_plot_achiev();
                     true
                 } else {
                     false
@@ -638,7 +642,7 @@ impl GameState {
                             } else {
                                 self.garden.plot[y][x][1] = new_age;
                                 // Contamination check for non-immune plants
-                                if !p.no_contam {
+                                if !p.no_contam && !p.immortal {
                                     let contam_list = [
                                         ("meddleweed", 0.05, true),
                                         ("crumbspore", 0.03, false),
@@ -656,26 +660,37 @@ impl GameState {
                                         let contam = cands[(self.rng.next_f64() * cands.len() as f64)
                                             .floor() as usize
                                             % cands.len()];
-                                        if contam != p.key
-                                            && self.rng.next_f64() < self.garden.plot_boost[y][x][2]
-                                        {
-                                            let dirs = [(0isize, -1isize), (0, 1), (-1, 0), (1, 0)];
-                                            let mut has_mature_contam = false;
-                                            for (dx, dy) in dirs {
-                                                let nt = self.garden_get_tile(x as isize + dx, y as isize + dy);
-                                                if nt[0] > 0 {
-                                                    let npid = (nt[0] - 1) as usize;
-                                                    if GARDEN_PLANTS[npid].key == contam
-                                                        && (nt[1] as f64) >= self.garden_plant_mature(npid)
-                                                    {
-                                                        has_mature_contam = true;
-                                                        break;
+                                        if contam != p.key {
+                                            if let Some(cpid) = plant_id_by_key(contam) {
+                                                let cp = &GARDEN_PLANTS[cpid];
+                                                if (!cp.weed && !cp.fungus)
+                                                    || self.rng.next_f64()
+                                                        < self.garden.plot_boost[y][x][2]
+                                                {
+                                                    let dirs =
+                                                        [(0isize, -1isize), (0, 1), (-1, 0), (1, 0)];
+                                                    let mut has_mature_contam = false;
+                                                    for (dx, dy) in dirs {
+                                                        let nt = self.garden_get_tile(
+                                                            x as isize + dx,
+                                                            y as isize + dy,
+                                                        );
+                                                        if nt[0] > 0 {
+                                                            let npid = (nt[0] - 1) as usize;
+                                                            if GARDEN_PLANTS[npid].key == contam
+                                                                && (nt[1] as f64)
+                                                                    >= self
+                                                                        .garden_plant_mature(npid)
+                                                            {
+                                                                has_mature_contam = true;
+                                                                break;
+                                                            }
+                                                        }
                                                     }
-                                                }
-                                            }
-                                            if has_mature_contam {
-                                                if let Some(cpid) = plant_id_by_key(contam) {
-                                                    self.garden.plot[y][x] = [(cpid + 1) as i32, 0];
+                                                    if has_mature_contam {
+                                                        self.garden.plot[y][x] =
+                                                            [(cpid + 1) as i32, 0];
+                                                    }
                                                 }
                                             }
                                         }
@@ -742,6 +757,10 @@ impl GameState {
                 self.garden.to_rebuild = true;
                 self.garden.to_compute = true;
             }
+        }
+        if self.garden.to_rebuild {
+            self.garden.to_rebuild = false;
+            self.garden_check_full_plot_achiev();
         }
         if self.garden.to_compute {
             self.garden_compute_boost_plot();
@@ -1053,6 +1072,7 @@ impl GameState {
         self.garden_compute_step_t();
         self.garden_compute_boost_plot();
         self.garden_compute_effs();
+        self.garden_check_full_plot_achiev();
     }
 
     pub fn garden_reset(&mut self, hard: bool) {
@@ -1075,6 +1095,75 @@ impl GameState {
         self.garden_compute_step_t();
         self.garden_compute_boost_plot();
         self.garden_compute_effs();
+        self.garden_check_full_plot_achiev();
+    }
+
+    fn garden_plant_desc_html(&self, id: usize) -> String {
+        let p = &GARDEN_PLANTS[id];
+        let mature = self.garden_plant_mature(id);
+        let dragon_boost = 1.0 / (1.0 + 0.05 * self.aura_mult("Supreme Intellect"));
+        let avg_tick = (p.age_tick + p.age_tick_r / 2.0).max(1e-6);
+        let mut out = String::from("<div class=\"description\">");
+        if !p.immortal {
+            let ticks = (100.0 / (avg_tick / dragon_boost)).ceil();
+            let frames = (100.0 / avg_tick) * dragon_boost * self.garden.step_t * self.fps;
+            let time_str = say_time(frames, -1, self.fps, &self.loc, self.prefs.format);
+            let tick_s = beautify(ticks, 0, self.prefs.format);
+            out.push_str(&format!(
+                "<div style=\"margin:6px 0px;font-size:11px;\"><b>Average lifespan:</b> {time_str} <small>({tick_s} ticks)</small></div>"
+            ));
+        }
+        {
+            let ticks = ((100.0 / (avg_tick / dragon_boost)) * (mature / 100.0)).ceil();
+            let frames =
+                (100.0 / avg_tick) * (mature / 100.0) * dragon_boost * self.garden.step_t * self.fps;
+            let time_str = say_time(frames, -1, self.fps, &self.loc, self.prefs.format);
+            let tick_s = beautify(ticks, 0, self.prefs.format);
+            out.push_str(&format!(
+                "<div style=\"margin:6px 0px;font-size:11px;\"><b>Average maturation:</b> {time_str} <small>({tick_s} ticks)</small></div>"
+            ));
+        }
+        if p.weed {
+            out.push_str("<div style=\"margin:6px 0px;font-size:11px;\"><b>Is a weed</b></div>");
+        }
+        if p.fungus {
+            out.push_str("<div style=\"margin:6px 0px;font-size:11px;\"><b>Is a fungus</b></div>");
+        }
+        if !p.details_str.is_empty() {
+            out.push_str(&format!(
+                "<div style=\"margin:6px 0px;font-size:11px;\"><b>Details:</b> {}</div>",
+                p.details_str
+            ));
+        }
+        if !p.children.is_empty() {
+            let mut muts = Vec::new();
+            for &ckey in p.children {
+                if let Some(cid) = plant_id_by_key(ckey) {
+                    if self.garden.unlocked_seeds[cid] {
+                        muts.push(GARDEN_PLANTS[cid].name);
+                    } else {
+                        muts.push("???");
+                    }
+                }
+            }
+            if !muts.is_empty() {
+                out.push_str(&format!(
+                    "<div style=\"margin:6px 0px;font-size:11px;\"><b>Possible mutations:</b> {}</div>",
+                    muts.join(", ")
+                ));
+            }
+        }
+        out.push_str("<div class=\"line\"></div>");
+        out.push_str("<div style=\"margin:6px 0px;\"><b>Effects:</b> <span style=\"font-size:11px;\">(while plant is alive; scales with plant growth)</span></div>");
+        out.push_str(&format!(
+            "<div style=\"font-size:11px;font-weight:bold;\">{}</div>",
+            p.effs_str
+        ));
+        if !p.quote.is_empty() {
+            out.push_str(&format!("<q>{}</q>", p.quote));
+        }
+        out.push_str("</div>");
+        out
     }
 
     pub fn garden_seed_tooltip(&self, id: usize) -> String {
@@ -1082,41 +1171,122 @@ impl GameState {
         let cost = shorten_number(self.garden_get_cost(id)).round();
         let can = self.garden_can_plant(id);
         let cost_html = if p.plantable {
+            let cps_time =
+                say_time(p.cost * 60.0 * self.fps, -1, self.fps, &self.loc, self.prefs.format);
+            let min_cookies = beautify(p.cost_m, 0, self.prefs.format);
             format!(
-                "<div style=\"float:right;text-align:right;width:100px;\"><small>Planting cost:</small><br><span class=\"price{}\">{}</span></div>",
+                "<div style=\"float:right;text-align:right;width:100px;\"><small>Planting cost:</small><br><span class=\"price{}\">{}</span><br><small>{cps_time} of CpS,<br>minimum {min_cookies} cookies</small></div>",
                 if can { "" } else { " disabled" },
                 beautify(cost, 0, self.prefs.format)
             )
         } else {
             String::new()
         };
+        let action_hint = if p.plantable {
+            "Click to select this seed for planting."
+        } else {
+            "<span class=\"red\">This seed cannot be planted.</span>"
+        };
+        let desc = self.garden_plant_desc_html(id);
         format!(
-            "<div style=\"padding:8px 4px;min-width:400px;\" id=\"tooltipGardenSeed\">{cost_html}<div class=\"name\">{} seed</div><div class=\"line\"></div><div class=\"description\">{}<q>{}</q></div></div>",
-            p.name, p.effs_str, p.quote
+            "<div style=\"padding:8px 4px;min-width:400px;\" id=\"tooltipGardenSeed\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:0px {}px;\"></div>{cost_html}<div class=\"name\">{} seed</div><div><small>{action_hint}<br>Shift+Ctrl+Click to harvest all mature plants of this type.</small></div><div class=\"line\"></div>{desc}</div>",
+            -(p.icon as i32) * 48,
+            p.name
         )
     }
 
     pub fn garden_tile_tooltip(&self, x: usize, y: usize) -> String {
         let tile = self.garden.plot[y][x];
+        let boost = self.garden.plot_boost[y][x];
+        let mut boost_str = String::new();
+        if (boost[0] - 1.0).abs() > 1e-6 {
+            boost_str.push_str(&format!(
+                "<br><small>Aging multiplier: {}%</small>",
+                beautify(boost[0] * 100.0, 0, self.prefs.format)
+            ));
+        }
+        if (boost[1] - 1.0).abs() > 1e-6 {
+            boost_str.push_str(&format!(
+                "<br><small>Effect multiplier: {}%</small>",
+                beautify(boost[1] * 100.0, 0, self.prefs.format)
+            ));
+        }
+        if (boost[2] - 1.0).abs() > 1e-6 {
+            boost_str.push_str(&format!(
+                "<br><small>Weeds/fungus repellent: {}%</small>",
+                beautify(100.0 - boost[2] * 100.0, 0, self.prefs.format)
+            ));
+        }
         if tile[0] <= 0 {
-            return "<div style=\"padding:8px 4px;min-width:300px;\" id=\"tooltipGardenTile\"><div class=\"name\">Empty tile</div><div class=\"line\"></div><div class=\"description\">This tile of dirt is empty. Select a seed and click here to plant it.</div></div>".to_string();
+            let sel_str = if self.garden.seed_selected >= 0
+                && (self.garden.seed_selected as usize) < GARDEN_PLANTS.len()
+            {
+                let pid = self.garden.seed_selected as usize;
+                let sp = &GARDEN_PLANTS[pid];
+                let cost = self.garden_get_cost(pid).round();
+                let can = self.garden_can_plant(pid);
+                format!(
+                    "<div style=\"float:right;text-align:right;\"><span class=\"price{}\">{}</span></div><div class=\"line\"></div>Click to plant <b>{}</b>.<br><small>(Shift-click to plant multiple.)</small>",
+                    if can { "" } else { " disabled" },
+                    beautify(cost, 0, self.prefs.format),
+                    sp.name
+                )
+            } else {
+                String::new()
+            };
+            return format!(
+                "<div style=\"padding:8px 4px;min-width:350px;text-align:center;\" id=\"tooltipGardenTile\"><div class=\"name\">Empty tile</div><div class=\"line\"></div><div class=\"description\">This tile of soil is empty.<br>Pick a seed and plant something!{sel_str}{boost_str}</div></div>"
+            );
         }
         let pid = (tile[0] - 1) as usize;
         let p = &GARDEN_PLANTS[pid];
         let mature = self.garden_plant_mature(pid);
         let age = tile[1] as f64;
-        let stage = if age >= mature {
-            "mature"
+        let (stage_num, stage, eff_pct) = if age >= mature {
+            (4i32, "mature", "100%; may reproduce, will drop seed when harvested")
         } else if age >= mature * 0.666 {
-            "bloom"
+            (3i32, "bloom", "50%")
         } else if age >= mature * 0.333 {
-            "sprout"
+            (2i32, "sprout", "25%")
         } else {
-            "bud"
+            (1i32, "bud", "10%")
         };
+        let dragon_boost = 1.0 / (1.0 + 0.05 * self.aura_mult("Supreme Intellect"));
+        let avg_rate = (boost[0] * (p.age_tick + p.age_tick_r / 2.0)).max(1e-6);
+        let eta_str = if stage_num < 4 {
+            let rem = ((mature - age) / 100.0).max(0.0);
+            let frames = (100.0 / avg_rate) * rem * dragon_boost * self.garden.step_t * self.fps;
+            let ticks = ((100.0 / (avg_rate / dragon_boost)) * rem).ceil();
+            format!(
+                "Mature in about {} ({} ticks)",
+                say_time(frames, -1, self.fps, &self.loc, self.prefs.format),
+                beautify(ticks, 0, self.prefs.format)
+            )
+        } else if !p.immortal {
+            let rem = ((100.0 - age) / 100.0).max(0.0);
+            let frames = (100.0 / avg_rate) * rem * dragon_boost * self.garden.step_t * self.fps;
+            let ticks = ((100.0 / (avg_rate / dragon_boost)) * rem).ceil();
+            format!(
+                "Decays in about {} ({} ticks)",
+                say_time(frames, -1, self.fps, &self.loc, self.prefs.format),
+                beautify(ticks, 0, self.prefs.format)
+            )
+        } else {
+            "Does not decay".to_string()
+        };
+        let click_hint = if stage_num == 4 {
+            "Click to harvest."
+        } else {
+            "Click to unearth."
+        };
+        let desc = self.garden_plant_desc_html(pid);
         format!(
-            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenTile\"><div class=\"name\">{}</div><b>Stage:</b> {stage} ({:.0}/{:.0})<div class=\"line\"></div><div class=\"description\">{}<q>{}</q></div></div>",
-            p.name, age, mature, p.effs_str, p.quote
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenTile\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:{}px {}px;\"></div><div class=\"name\">{}</div><div><small>This plant is growing here.</small></div><div class=\"line\"></div><div style=\"text-align:center;\"><b>Stage:</b> {stage} ({:.0}/{:.0})<br><small>Plant effects: {eff_pct}</small><br><small>{eta_str}</small>{boost_str}</div><div class=\"line\"></div><div style=\"text-align:center;\">{click_hint}</div><div class=\"line\"></div>{desc}</div>",
+            -stage_num * 48,
+            -(p.icon as i32) * 48,
+            p.name,
+            age,
+            mature
         )
     }
 
@@ -1128,9 +1298,25 @@ impl GameState {
                 s.req
             );
         }
+        let now = self.current_time_ms();
+        let status = if self.garden.soil == id {
+            "Your field is currently using this soil.".to_string()
+        } else if self.garden.next_soil > now {
+            let rem_frames = (self.garden.next_soil - now) / 1000.0 * self.fps + self.fps;
+            format!(
+                "You will be able to change your soil again in {}.",
+                say_time(rem_frames, -1, self.fps, &self.loc, self.prefs.format)
+            )
+        } else {
+            "Click to use this type of soil for your whole field.".to_string()
+        };
         format!(
-            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenSoil\"><div class=\"name\">{}</div><div class=\"line\"></div><div class=\"description\">{}<q>{}</q></div></div>",
-            s.name, s.effs_str, s.quote
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenSoil\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:{}px {}px;\"></div><div><div class=\"name\">{}</div><div><small>{status}</small></div></div><div class=\"line\"></div><div class=\"description\"><div style=\"margin:6px 0px;\"><b>Effects:</b></div><div style=\"font-size:11px;font-weight:bold;\">{}</div><q>{}</q></div></div>",
+            -(s.icon as i32) * 48,
+            -34 * 48,
+            s.name,
+            s.effs_str,
+            s.quote
         )
     }
 
@@ -1160,57 +1346,74 @@ impl GameState {
     pub fn garden_tool_tooltip(&self, id: usize) -> String {
         match id {
             0 => {
-                let e = &self.garden.effs;
-                let pairs = [
-                    ("CpS", e.cps),
-                    ("cookies/click", e.click),
-                    ("cursor CpS", e.cursor_cps),
-                    ("grandma CpS", e.grandma_cps),
-                    ("golden cookie gains", e.golden_cookie_gain),
-                    ("golden cookie frequency", e.golden_cookie_freq),
-                    ("golden cookie duration", e.golden_cookie_dur),
-                    ("golden cookie effect duration", e.golden_cookie_eff_dur),
-                    ("wrath cookie gains", e.wrath_cookie_gain),
-                    ("wrath cookie frequency", e.wrath_cookie_freq),
-                    ("wrath cookie duration", e.wrath_cookie_dur),
-                    ("wrath cookie effect duration", e.wrath_cookie_eff_dur),
-                    ("reindeer gains", e.reindeer_gain),
-                    ("reindeer frequency", e.reindeer_freq),
-                    ("reindeer duration", e.reindeer_dur),
-                    ("random drops", e.item_drops),
-                    ("milk effects", e.milk),
-                    ("wrinkler spawn rate", e.wrinkler_spawn),
-                    ("wrinkler cookies digested", e.wrinkler_eat),
-                    ("upgrade costs", e.upgrade_cost),
-                    ("building costs", e.building_cost),
-                ];
-                let mut effs = Vec::new();
-                for (k, v) in pairs {
-                    if (v - 1.0).abs() > 1e-6 {
-                        let pct = (v - 1.0) * 100.0;
-                        let sign = if pct >= 0.0 { "+" } else { "" };
-                        effs.push(format!("&bull; {k} <b>{sign}{pct:.1}%</b>"));
-                    }
-                }
-                let body = if effs.is_empty() {
-                    "No active garden effects.".to_string()
+                let body = if self.garden.freeze {
+                    "Your garden is frozen, providing no effects.".to_string()
                 } else {
-                    effs.join("<br>")
+                    let e = &self.garden.effs;
+                    let pairs = [
+                        ("CpS", e.cps, false),
+                        ("cookies/click", e.click, false),
+                        ("cursor CpS", e.cursor_cps, false),
+                        ("grandma CpS", e.grandma_cps, false),
+                        ("golden cookie gains", e.golden_cookie_gain, false),
+                        ("golden cookie frequency", e.golden_cookie_freq, false),
+                        ("golden cookie duration", e.golden_cookie_dur, false),
+                        ("golden cookie effect duration", e.golden_cookie_eff_dur, false),
+                        ("wrath cookie gains", e.wrath_cookie_gain, false),
+                        ("wrath cookie frequency", e.wrath_cookie_freq, false),
+                        ("wrath cookie duration", e.wrath_cookie_dur, false),
+                        ("wrath cookie effect duration", e.wrath_cookie_eff_dur, false),
+                        ("reindeer gains", e.reindeer_gain, false),
+                        ("reindeer frequency", e.reindeer_freq, false),
+                        ("reindeer duration", e.reindeer_dur, false),
+                        ("random drops", e.item_drops, false),
+                        ("milk effects", e.milk, false),
+                        ("wrinkler spawn rate", e.wrinkler_spawn, false),
+                        ("wrinkler appetite", e.wrinkler_eat, false),
+                        ("upgrade costs", e.upgrade_cost, true),
+                        ("building costs", e.building_cost, true),
+                    ];
+                    let mut effs = Vec::new();
+                    for (k, v, rev) in pairs {
+                        if (v - 1.0).abs() > 1e-6 {
+                            let amount = (v - 1.0) * 100.0;
+                            let good = if rev { amount < 0.0 } else { amount > 0.0 };
+                            let cls = if good { "green" } else { "red" };
+                            let sign = if amount > 0.0 { "+" } else { "-" };
+                            let val_s = beautify(amount.abs(), 2, self.prefs.format);
+                            effs.push(format!(
+                                "<b>&bull; {k}</b> <span class=\"{cls}\">{sign}{val_s}%</span>"
+                            ));
+                        }
+                    }
+                    if effs.is_empty() {
+                        "<b>None.</b>".to_string()
+                    } else {
+                        effs.join("<br>")
+                    }
                 };
                 format!(
-                    "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">Garden information</div><div class=\"line\"></div><div>{body}</div><div class=\"line\"></div><div>Mature plants harvested: <b>{}</b> (total: <b>{}</b>)</div></div>",
-                    self.garden.harvests, self.garden.harvests_total
+                    "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenTool\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:{}px {}px;\"></div><div><div class=\"name\">Garden information</div></div><div class=\"line\"></div><div class=\"description\"><div>Combined effects of all your plants:</div>{body}<div class=\"line\"></div><small>&bull; You can cross-breed plants by planting them close to each other; new plants will grow in the empty tiles next to them.<br>&bull; Unlock new seeds by harvesting mature plants.<br>&bull; When you ascend, your garden plants are reset, but you keep all the seeds you've unlocked.<br>&bull; Your garden has no effect and does not grow while the game is closed.</small></div></div>",
+                    -3 * 48,
+                    -35 * 48
                 )
             }
-            1 => "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">Harvest all</div><div class=\"line\"></div><div>Instantly harvest all plants in your garden.<br><small>Ctrl+Shift+Click to harvest only mature, mortal plants.</small></div></div>".to_string(),
+            1 => format!(
+                "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenTool\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:{}px {}px;\"></div><div><div class=\"name\">Harvest all</div></div><div class=\"line\"></div><div class=\"description\">Instantly harvest all plants in your garden.<div class=\"line\"></div>Shift+Ctrl+Click to harvest only mature, mortal plants.</div></div>",
+                0,
+                -35 * 48
+            ),
             2 => format!(
-                "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">Freeze</div><div class=\"line\"></div><div>Cryopreserve your garden. Plants no longer grow, spread or die; they provide no benefits.</div><div>Status: <b>{}</b></div></div>",
+                "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenTool\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:{}px {}px;\"></div><div><div class=\"name\">Freeze</div></div><div class=\"line\"></div><div class=\"description\">Cryogenically preserve your garden.<br>Plants no longer grow, spread or die; they provide no benefits.<br>Soil cannot be changed.<div class=\"line\"></div>Status: <b>{}</b></div></div>",
+                -1 * 48,
+                -35 * 48,
                 if self.garden.freeze { "Frozen" } else { "Active" }
             ),
             3 => format!(
-                "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">Sacrifice garden</div><div class=\"line\"></div><div>A swarm of sugar hornets comes down on your garden, <span class=\"red\">destroying every plant as well as every seed unlocked</span> - leaving only a Baker's wheat seed.<br>In exchange, they will grant you <span class=\"green\"><b>10 sugar lumps</b></span>.<br><small>Requires all {} seeds unlocked ({}/{}).</small></div></div>",
-                GARDEN_PLANTS.len(),
-                self.garden.plants_unlocked_n,
+                "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipGardenTool\"><div class=\"icon\" style=\"background:url(img/gardenPlants.png);float:left;margin-left:-8px;margin-top:-8px;background-position:{}px {}px;\"></div><div><div class=\"name\">Sacrifice garden</div></div><div class=\"line\"></div><div class=\"description\">A swarm of sugar hornets comes down on your garden, <span class=\"red\">destroying every plant as well as every seed you've unlocked</span> - leaving only a Baker's wheat seed.<br>In exchange, they will grant you <span class=\"green\"><b>10 sugar lumps</b></span>.<br>This action is only available with a complete seed log ({}/{}).</div></div>",
+                -2 * 48,
+                -35 * 48,
+                self.garden.unlocked_seeds.iter().filter(|&&u| u).count(),
                 GARDEN_PLANTS.len()
             ),
             _ => String::new(),

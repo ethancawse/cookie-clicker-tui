@@ -1262,27 +1262,51 @@ impl Default for GameState {
     }
 }
 
-/// Detect calendar base season identically to `main.js:11640-11665` (using UTC/local day-of-year).
+/// Detect calendar base season identically to `main.js:1296-1309` (including Gregorian Easter).
 pub fn detect_base_season() -> String {
-    // Simple UTC calendar approximation from UNIX_EPOCH
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let days = (secs / 86400) as i64;
     let (year, month, day) = civil_from_days(days);
-    let _ = year;
-    if month == 2 && (10..=16).contains(&day) {
+    let leap = i64::from((year % 4 == 0 && year % 100 != 0) || year % 400 == 0);
+    let doy = day_of_year(year, month, day);
+    if (41..=46).contains(&doy) {
         "valentines".to_string()
-    } else if (month == 3 && day == 31) || (month == 4 && (1..=2).contains(&day)) {
+    } else if doy + leap >= 90 && doy <= 92 + leap {
         "fools".to_string()
-    } else if (month == 10 && day >= 24) || (month == 11 && day <= 1) {
+    } else if doy >= 304 - 7 + leap && doy <= 304 + leap {
         "halloween".to_string()
-    } else if month == 12 && (15..=31).contains(&day) {
+    } else if doy >= 349 + leap && doy <= 365 + leap {
         "christmas".to_string()
     } else {
-        String::new()
+        // Exact Easter Sunday formula from `main.js:1306-1308`
+        let c = year / 100;
+        let n = year - 19 * (year / 19);
+        let k = (c - 17) / 25;
+        let mut i = c - c / 4 - (c - k) / 3 + 19 * n + 15;
+        i -= 30 * (i / 30);
+        i -= (i / 28) * (1 - (i / 28) * (29 / (i + 1)) * ((21 - n) / 11));
+        let mut j = year + year / 4 + i + 2 - c + c / 4;
+        j -= 7 * (j / 7);
+        let l = i - j;
+        let em = (3 + (l + 40) / 44) as u32;
+        let ed = (l + 28 - 31 * (em as i64 / 4)) as u32;
+        let easter_doy = day_of_year(year, em, ed);
+        if doy >= easter_doy - 7 && doy <= easter_doy {
+            "easter".to_string()
+        } else {
+            String::new()
+        }
     }
+}
+
+fn day_of_year(year: i64, month: u32, day: u32) -> i64 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    const PREFIX: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let idx = (month.saturating_sub(1) as usize).min(11);
+    PREFIX[idx] + i64::from(leap && month > 2) + day as i64
 }
 
 /// Howard Hinnant's civil date from Unix day count.

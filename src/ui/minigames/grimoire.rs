@@ -42,6 +42,12 @@ pub fn render_grimoire(
     let edge = super::header_controls(screen, state, rect);
     let title = if w < 38 {
         "Grimoire".to_string()
+    } else if has_px {
+        format!(
+            "Grimoire · Spells cast: {} (total: {})",
+            fmt(g, m.spells_cast as f64, 0),
+            fmt(g, m.spells_cast_total as f64, 0)
+        )
     } else {
         format!(
             "* Grimoire · Spells cast: {} (total: {})",
@@ -55,19 +61,38 @@ pub fn render_grimoire(
 
     let magic_pct = if m.magic_m > 0.0 { m.magic / m.magic_m } else { 0.0 };
     let regen = m.magic_ps * g.fps;
-    let current = m.magic.floor() as i64;
+    let current = m.magic.floor().min(m.magic_m.floor()) as i64;
     let capacity = m.magic_m.floor() as i64;
-    let (bar_label, refill_w, refill_label) = if w < 44 {
-        (format!("{current}/{capacity} MP"), 8, "♦ +100")
+    let regen_suffix = if m.magic < m.magic_m {
+        format!(" (+{regen:.2}/s)")
     } else {
-        (format!("Magic: {current} / {capacity} (+{regen:.2}/s)"), 14, "♦ +100 Magic")
+        String::new()
+    };
+    let (bar_label, refill_w, refill_label) = if w < 44 {
+        (
+            format!("{current}/{capacity} MP"),
+            8,
+            if has_px { "  +100" } else { "♦ +100" },
+        )
+    } else {
+        (
+            format!("Magic: {current} / {capacity}{regen_suffix}"),
+            14,
+            if has_px { "  +100 Magic" } else { "♦ +100 Magic" },
+        )
     };
     let bar_w = (w - refill_w - 3).max(4);
     if has_px {
-        // REAL `timerBars.png` (128x32) arcane magic meter bar!
+        // REAL `smallFramed` + `timerBars.png` (128x32) arcane magic meter bar!
         screen.paint_rgba_surface(x + 1, cur_y, bar_w, 1, "magicBarBg", &BlitOpts::default(), |i, j, ww, hh| {
-            if i == 0 || j == 0 || i + 1 == ww || j + 1 == hh {
-                [140, 110, 80, 230]
+            if j == 0 {
+                [0xec, 0xe2, 0xb6, 255]
+            } else if j + 1 == hh {
+                [0x73, 0x37, 0x26, 255]
+            } else if i == 0 {
+                [0xdf, 0xbc, 0x9a, 255]
+            } else if i + 1 == ww {
+                [0x87, 0x55, 0x26, 255]
             } else {
                 [16, 12, 28, 220]
             }
@@ -97,10 +122,7 @@ pub fn render_grimoire(
     }
     let mut mhit = HitRegion::new("grimoireMagicBar", x + 1, cur_y, bar_w.max(1), 1, 20);
     mhit.tooltip = Some(TooltipSource::Static(format!(
-        "<div class=\"name\">Magic meter</div><div class=\"line\"></div>Current magic: <b>{} / {}</b><br>Refill rate: <b>+{:.2}/s</b><br><small>Max magic scales with Wizard tower count and level. Higher magic regenerates faster.</small>",
-        m.magic.floor() as i64,
-        m.magic_m.floor() as i64,
-        regen
+        "<div class=\"name\">Magic meter</div><div class=\"line\"></div>Current magic: <b>{current} / {capacity}</b> (+{regen:.2}/s)<div class=\"line\"></div>Your maximum amount of magic varies depending on your amount of <b>Wizard towers</b>, and their level.<div class=\"line\"></div>Magic refills over time. The lower your magic meter, the slower it refills."
     )));
     screen.add_hit(mhit);
 
@@ -125,15 +147,18 @@ pub fn render_grimoire(
             ..Default::default()
         },
     );
+    if has_px {
+        screen.draw_real_price_icon(sprites, "sugarLump.png", refill_x as f64 + 0.4, cur_y as f64);
+    }
     cur_y += 1;
 
     let list_h = (y + h - cur_y).max(0);
     let (tile_w, tile_h) = crate_size(screen);
     // REAL `minigameGrimoire.js:388-417`: compact grid of `spellBG.png` arcane cards (hover for full tooltip!)
-    if has_px && w >= 34 && list_h >= 8 {
-        let grid_cols = if w >= 54 { 5 } else { 3 };
-        let grid_rows = GRIMOIRE_SPELLS.len().div_ceil(grid_cols) as i32;
-        let card_h = ((list_h - 1) / grid_rows).clamp(3, 5);
+    let grid_cols = if w >= 54 { 5 } else { 3 };
+    let grid_rows = GRIMOIRE_SPELLS.len().div_ceil(grid_cols) as i32;
+    if has_px && w >= 34 && list_h >= grid_rows * 4 {
+        let card_h = (list_h / grid_rows - 1).clamp(3, 5);
         let card_w = ((w - 2 - (grid_cols as i32 - 1)) / grid_cols as i32).clamp(6, 12);
         let (iw, ih) = crate_icon_size(screen, card_w.min(tile_w + 2), (card_h - 1).max(2));
         let top_pad = ((list_h - grid_rows * (card_h + 1)) / 2).max(0);
@@ -144,7 +169,7 @@ pub fn render_grimoire(
             let row_w = count_in_row as i32 * card_w + (count_in_row as i32 - 1).max(0);
             let row_x = x + (w - row_w) / 2;
             let sy = cur_y + top_pad + row_idx as i32 * (card_h + 1);
-            if sy + card_h > y + h {
+            if sy + card_h + 1 > y + h {
                 break;
             }
             for c in 0..count_in_row {

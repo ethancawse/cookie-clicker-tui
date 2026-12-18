@@ -60,7 +60,7 @@ impl GameState {
         let cost = self.cookies_ps_raw_highest * cost_in_s * overhead;
         if n == 10000 {
             n = if cost > 0.0 {
-                (self.cookies / cost).floor().max(0.0).min(1_000_000.0) as u32
+                (self.cookies / cost).floor().max(0.0).min(u32::MAX as f64) as u32
             } else {
                 0
             };
@@ -189,7 +189,8 @@ impl GameState {
         let down = self.cookies * loan.upfront_pct;
         self.spend(down);
         let type_name = format!("loan {id}");
-        self.gain_buff(&type_name, loan.duration_min * 60.0, loan.up_mult, 0.0, 0.0);
+        let (_, duration_min, _, _) = loan_steam_spec(id);
+        self.gain_buff(&type_name, duration_min * 60.0, loan.up_mult, 0.0, 0.0);
         self.play_sound("snd/cashIn2.mp3", 0.6);
         true
     }
@@ -200,7 +201,9 @@ impl GameState {
         }
         let loan = &MARKET_LOANS[(id - 1) as usize];
         let type_name = format!("loan {id} interest");
-        self.gain_buff(&type_name, loan.interest_min * 60.0, loan.down_mult, 0.0, 0.0);
+        let (_, _, interest_min, _) = loan_steam_spec(id);
+        self.gain_buff(&type_name, interest_min * 60.0, loan.down_mult, 0.0, 0.0);
+        self.notify("Loan over", "Your loan has expired, and you must now repay the interest.", [1, 33], 0.0);
         true
     }
 
@@ -465,53 +468,87 @@ impl GameState {
     pub fn market_good_tooltip(&self, id: usize) -> String {
         let def = &MARKET_GOODS[id];
         let g = &self.market.goods[id];
+        let b = &self.buildings[def.building_id as usize];
+        let b_def = &crate::data::BUILDINGS[def.building_id as usize];
         let name = def.name.replace("%1", &self.bakery_name);
+        let company = def.company.replace("%1", &self.bakery_name);
         let desc = def.desc.replace("%1", &self.bakery_name);
-        let val = beautify(g.val, 2, self.prefs.format);
+        let val_num = self.market_get_good_price(id);
+        let val = beautify(val_num, 2, self.prefs.format);
+        let owned_val = beautify(val_num * g.stock as f64, 2, self.prefs.format);
         let max_s = self.market_get_good_max_stock(id);
+        let delta = self.market_good_delta(id, 0);
+        let delta_cls = if delta >= 0.0 { "green" } else { "red" };
+        let delta_arrow = if delta >= 0.0 { "▲" } else { "▼" };
+        let bg = format!(
+            "background-position:{}px {}px;",
+            -(def.icon[0] as i32) * 48,
+            -(def.icon[1] as i32) * 48
+        );
         format!(
-            "<div style=\"padding:8px 4px;min-width:350px;\"><div class=\"name\">{name} ({})</div><div class=\"line\"></div><div class=\"description\"><q>{desc}</q></div><div class=\"line\"></div><div>Worth <b>${val}</b> each · Stock: <b>{}</b>/{max_s}</div></div>",
-            def.symbol, g.stock
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipMarketGood\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">{name} <small>(from {company})</small> <span class=\"{delta_cls}\">{} {delta:.2}%{delta_arrow}</span></div><div class=\"line\"></div><div class=\"description\"><q>{desc}</q></div><div class=\"line\"></div><div style=\"font-size:11px;\">&bull; {name}: currently worth <b>${val}</b> per unit.<br>&bull; You currently own <b>{}</b>x {name} (worth <b>${owned_val}</b>).<br>&bull; Your warehouses can store up to <b>{}</b>x {name}.<br>&bull; Increase storage via offices, more {}, and {} levels (currently: <b>+{}</b>).<br>&bull; Worth depends on {} and Bank level.</div><div style=\"font-size:11px;opacity:0.5;margin-top:3px;\">Shift-click the hide button to toggle all other stocks.</div></div>",
+            def.symbol,
+            beautify(g.stock as f64, 0, self.prefs.format),
+            beautify(max_s as f64, 0, self.prefs.format),
+            b_def.plural,
+            b_def.single,
+            b.level * 10,
+            b_def.plural,
         )
     }
 
     pub fn market_loan_tooltip(&self, id: u8) -> String {
-        let loan = &MARKET_LOANS[(id.clamp(1, 3) - 1) as usize];
+        let lid = id.clamp(1, 3);
+        let loan = &MARKET_LOANS[(lid - 1) as usize];
+        let (loan_name, duration_min, interest_min, quote) = loan_steam_spec(lid);
         let up_pct = ((loan.up_mult - 1.0) * 100.0).round() as i32;
         let dn_pct = ((loan.down_mult - 1.0) * 100.0).round() as i32;
-        let t1 = say_time(60.0 * loan.duration_min * self.fps, 0, self.fps, &self.loc, self.prefs.format);
-        let t2 = say_time(60.0 * loan.interest_min * self.fps, 0, self.fps, &self.loc, self.prefs.format);
+        let t1 = say_time(60.0 * duration_min * self.fps, -1, self.fps, &self.loc, self.prefs.format);
+        let t2 = say_time(60.0 * interest_min * self.fps, -1, self.fps, &self.loc, self.prefs.format);
         let down = beautify(self.cookies * loan.upfront_pct, 0, self.prefs.format);
+        let bg = format!("background-position:{}px {}px;", -48, -(33 * 48));
         format!(
-            "<div style=\"padding:8px 4px;min-width:350px;\"><div class=\"name\">Take out {}</div><div class=\"line\"></div><div><b class=\"green\">+{up_pct}%</b> CpS for <b>{t1}</b>, then <b class=\"red\">{dn_pct}%</b> CpS for <b>{t2}</b>.</div><div>Downpayment: <b class=\"red\">{down}</b> ({:.0}% of bank)</div></div>",
-            loan.desc,
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipMarketLoan\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">Take out {loan_name}</div><div class=\"line\"></div><div class=\"description\" style=\"font-size:11px;\">By taking this loan, you will get <b class=\"green\">+{up_pct}%</b> CpS for the next <b>{t1}</b>.<br>However, you will get <b class=\"red\">{dn_pct}%</b> CpS for the next <b>{t2}</b> after that.<br>You must also pay an immediate downpayment of <b class=\"red\">{down}</b> (<b>{:.0}%</b> of your current bank).<q>{quote}</q></div></div>",
             loan.upfront_pct * 100.0
         )
     }
 
     pub fn market_office_tooltip(&self) -> String {
-        let off = &MARKET_OFFICES[self.market.office_level.min(MARKET_OFFICES.len() - 1)];
+        let lvl = self.market.office_level.min(MARKET_OFFICES.len() - 1);
+        let off = &MARKET_OFFICES[lvl];
+        let bg = format!(
+            "background-position:{}px {}px;",
+            -(off.icon[0] as i32) * 48,
+            -(off.icon[1] as i32) * 48
+        );
         let upgrade_note = if off.cost_cursors > 0 {
+            let amt_cls = if self.buildings[0].amount >= off.cost_cursors { "green" } else { "red" };
+            let lvl_cls = if self.buildings[0].level >= off.cost_cursor_lvl { "green" } else { "red" };
             format!(
-                "<div class=\"line\"></div><div>Upgrade to next office for <b>{} cursors</b> (requires Level {} Cursors).</div>",
+                "<div class=\"line\"></div><div style=\"font-size:11px;\">Upgrading will cost you <b class=\"{amt_cls}\">{} Cursors</b>.<br>Upgrading requires <b class=\"{lvl_cls}\">Level {} Cursors</b>.</div>",
                 off.cost_cursors, off.cost_cursor_lvl
             )
         } else {
-            "<div class=\"line\"></div><div>Maximum office level reached.</div>".to_string()
+            String::new()
         };
         format!(
-            "<div style=\"padding:8px 4px;min-width:320px;\"><div class=\"name\">{}</div><div class=\"line\"></div><div>{}</div>{upgrade_note}</div>",
-            off.name, off.desc
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipMarketOffice\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">{} <small>[Level {} offices]</small></div><div class=\"line\"></div><div class=\"description\" style=\"font-size:11px;\">{}</div>{upgrade_note}</div>",
+            off.name,
+            lvl + 1,
+            off.desc
         )
     }
 
     pub fn market_brokers_tooltip(&self) -> String {
         let max_b = self.market_get_max_brokers();
         let price = self.market_get_broker_price();
-        let overhead = (0.2 * 0.95_f64.powi(self.market.brokers as i32)) * 100.0;
+        let overhead = 20.0 * 0.95_f64.powi(self.market.brokers as i32);
+        let bg = format!("background-position:{}px {}px;", -48, -(33 * 48));
+        let price_cls = if self.cookies >= price { "green" } else { "red" };
+        let max_cls = if self.market.brokers < max_b { "green" } else { "red" };
         format!(
-            "<div style=\"padding:8px 4px;min-width:320px;\"><div class=\"name\">Stockbrokers ({}/{max_b})</div><div class=\"line\"></div><div>Each broker reduces overhead costs by 5%.<br>Current overhead: <b>{overhead:.2}%</b></div><div class=\"line\"></div><div>Hire cost: <b>{} cookies</b> ($1,200)</div></div>",
-            self.market.brokers,
+            "<div style=\"padding:8px 4px;min-width:350px;\" id=\"tooltipMarketBrokers\"><div class=\"icon\" style=\"float:left;margin-left:-8px;margin-top:-8px;{bg}\"></div><div class=\"name\">Stockbrokers <small>(you have {})</small></div><div class=\"line\"></div><div class=\"description\" style=\"font-size:11px;\">A nice broker to trade more cookies.<br>&bull; Buying goods normally incurs overhead costs of <b>20% extra</b>. Each broker you hire reduces that cost by <b>5%</b>.<br>&bull; Current overhead costs thanks to your brokers: <b>+{overhead:.2}%</b><br>&bull; Buying a broker costs <b class=\"{price_cls}\">20 minutes</b> of CpS (that's $1,200).<br>&bull; Maximum number of brokers you can own: <b class=\"{max_cls}\">{max_b}</b> (highest grandmas / 10 + grandma level)<q>Brokers are Wall Street-class grandmas versed in the ways of finance. Stockbroker grandmas work hard and play hard, and will fight telephone in hand to get your clients the best possible deals - with a sizeable profit margin for you, of course.</q><div class=\"line\"></div><div style=\"text-align:center;\">Hiring a new broker will cost you <b class=\"{price_cls}\">{} cookies</b>.</div></div></div>",
+            beautify(self.market.brokers as f64, 0, self.prefs.format),
             beautify(price, 0, self.prefs.format)
         )
     }
@@ -519,31 +556,96 @@ impl GameState {
     pub fn market_trade_tooltip(&self, id: usize, n: i32) -> String {
         let def = &MARKET_GOODS[id];
         let g = &self.market.goods[id];
+        let name = def.name.replace("%1", &self.bakery_name);
         let price = self.market_get_good_price(id);
         let max_s = self.market_get_good_max_stock(id);
-        if n > 0 {
-            let count = (n as u32).min(max_s.saturating_sub(g.stock));
-            let overhead = 1.0 + 0.01 * (20.0 * 0.95_f64.powi(self.market.brokers as i32));
-            let cost_sec = price * overhead * count as f64;
-            let cost_cookies = cost_sec * self.cookies_ps_raw_highest.max(1.0);
+        let buy_or_sell = n > 0;
+        let overhead_pct = 20.0 * 0.95_f64.powi(self.market.brokers as i32);
+        let overhead = if buy_or_sell { 1.0 + 0.01 * overhead_pct } else { 1.0 };
+        let unit_cost = self.cookies_ps_raw_highest * price * overhead;
+        let raw_count: u32 = if n == 10000 {
+            if unit_cost > 0.0 {
+                (self.cookies / unit_cost).floor().max(0.0).min(u32::MAX as f64) as u32
+            } else {
+                0
+            }
+        } else if n == -10000 {
+            g.stock
+        } else {
+            n.unsigned_abs()
+        };
+        let count = if buy_or_sell {
+            raw_count.min(max_s.saturating_sub(g.stock))
+        } else {
+            raw_count.min(g.stock)
+        };
+        let total_sec = price * overhead * count as f64;
+        let total_cookies = unit_cost * count as f64;
+        let stock_cls = if !buy_or_sell && g.stock == 0 { " class=\"red\"" } else { "" };
+        let max_cls = if buy_or_sell && g.stock >= max_s { " class=\"red\"" } else { "" };
+        let prev_html = if g.prev > 0.0 {
+            format!("<div class=\"line\"></div><div>last bought at <b>${}</b> each</div>", beautify(g.prev, 2, self.prefs.format))
+        } else {
+            String::new()
+        };
+        let overhead_html = if overhead > 1.0 {
+            format!("<div>(+<b>{overhead_pct:.2}%</b> overhead)</div>")
+        } else {
+            String::new()
+        };
+        let amt_cls = if count == 0 {
+            "gray"
+        } else if !buy_or_sell || self.cookies >= total_cookies {
+            "green"
+        } else {
+            "red"
+        };
+        let extra_buy = if count > 0 {
+            let cps_time = say_time(total_sec * self.fps, -1, self.fps, &self.loc, self.prefs.format);
             format!(
-                "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">Buy {} {}</div><div class=\"line\"></div><div>Cost: <b>${}</b> ({} cookies)</div></div>",
-                count,
-                def.symbol,
-                beautify(cost_sec, 2, self.prefs.format),
-                beautify(cost_cookies, 0, self.prefs.format)
+                "<div>(${})</div><div>({cps_time} of CpS)</div>",
+                beautify(total_sec, 2, self.prefs.format)
             )
         } else {
-            let count = ((-n) as u32).min(g.stock);
-            let gain_sec = price * count as f64;
-            let gain_cookies = gain_sec * self.cookies_ps_raw_highest.max(1.0);
-            format!(
-                "<div style=\"padding:8px 4px;min-width:300px;\"><div class=\"name\">Sell {} {}</div><div class=\"line\"></div><div>Value: <b>${}</b> ({} cookies)</div></div>",
-                count,
-                def.symbol,
-                beautify(gain_sec, 2, self.prefs.format),
-                beautify(gain_cookies, 0, self.prefs.format)
-            )
-        }
+            String::new()
+        };
+        let lock_html = if (g.last == 1 && !buy_or_sell) || (g.last == 2 && buy_or_sell) {
+            "<div class=\"line\"></div><div class=\"red\">You cannot buy and sell this stock in the same tick.</div>"
+        } else {
+            ""
+        };
+        format!(
+            "<div style=\"padding:8px 4px;min-width:220px;text-align:center;font-size:11px;\" id=\"tooltipMarketTrade\"><div>Stock: <b{stock_cls}>{}</b>/<b{max_cls}>{max_s}</b></div>{prev_html}<div class=\"line\"></div><div>{} <b>{count}</b>x {name}</div><div>for ${} each</div>{overhead_html}<div class=\"line\"></div><div>{}</div><div><b class=\"{amt_cls}\">{} cookies</b></div>{extra_buy}{lock_html}</div>",
+            g.stock,
+            if buy_or_sell { "Buy" } else { "Sell" },
+            beautify(price, 2, self.prefs.format),
+            if buy_or_sell { "you spend:" } else { "you earn:" },
+            beautify(total_cookies, 0, self.prefs.format),
+        )
+    }
+}
+
+/// Exact Steam v2.053 loan names, durations (minutes), payback durations (minutes), and quotes
+/// (`minigameMarket.js:348-353`).
+fn loan_steam_spec(id: u8) -> (&'static str, f64, f64, &'static str) {
+    match id {
+        1 => (
+            "a modest loan",
+            120.0,
+            240.0,
+            "Buy that vintage car you've always wanted. Just pay us back.",
+        ),
+        2 => (
+            "a pawnshop loan",
+            0.67,
+            40.0,
+            "Bad credit? No problem. It's your money, and you need it now.",
+        ),
+        _ => (
+            "a retirement loan",
+            60.0 * 24.0 * 2.0,
+            60.0 * 24.0 * 5.0,
+            "Finance your next house, boat, spouse, etc. You've earned it.",
+        ),
     }
 }

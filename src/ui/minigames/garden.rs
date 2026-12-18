@@ -1,5 +1,4 @@
 use cookie_engine::data::{GARDEN_PLANTS, GARDEN_SOILS};
-use cookie_engine::state::now_ms;
 use cookie_engine::GameState;
 
 use crate::tui::screen::{
@@ -8,7 +7,7 @@ use crate::tui::screen::{
 };
 use crate::tui::sprites::SpriteAtlas;
 use crate::ui::helpers::{fmt, fmt_seconds};
-use crate::ui::menu_style::{button, ButtonOpts};
+use crate::ui::menu_style::{button, caption, hairline, label_left, ButtonOpts};
 use crate::ui::state::{PanelRect, UiState};
 
 // The narrow plot only fits a single letter beside the growth stage.
@@ -54,6 +53,519 @@ fn plant_short(key: &str, compact: bool) -> (&'static str, i32) {
     (if compact { tag } else { short }, color)
 }
 
+fn render_garden_pixel(
+    screen: &mut ScreenBuffer,
+    state: &mut UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+) {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    let m = &g.garden;
+    let farm = &g.buildings[2];
+    let mouse = state.mouse;
+    let now = g.current_time_ms();
+    let ratio = screen.cell_aspect();
+
+    screen.fill_rect(x, y, w, h, ' ', THEME.text, Some(0x1a140d), 0);
+    screen.push_clip(x, y, w, h);
+
+    // `#gardenBG`: `shadedBorders.png` over `BGgarden.jpg` (`minigameGarden.js:1596`)
+    screen.draw_tiled_bg(sprites, "BGgarden.jpg", x, y, w, h, 0, 0, 0.16, Some("shadedBorders.png"));
+
+    // `.gardenFrozen` inner frost glow (`minigameGarden.js:1598`)
+    if m.freeze {
+        screen.paint_rgba_surface(x, y, w, h, "gardenFrostGlow", &BlitOpts::default(), |i, j, ww, hh| {
+            let d = i.min(ww - 1 - i).min(j).min(hh - 1 - j) as f64;
+            let edge_px = (ww.min(hh) as f64 * 0.15).clamp(12.0, 48.0);
+            let rim_px = (edge_px * 0.28).max(3.0);
+            let t_rim = (1.0 - d / rim_px).clamp(0.0, 1.0).powi(2);
+            let t_glow = (1.0 - d / edge_px).clamp(0.0, 1.0).powi(2);
+            let a = (t_rim * 185.0 + t_glow * 105.0 * (1.0 - t_rim)).clamp(0.0, 220.0) as u8;
+            let r = (255.0 * t_rim + 200.0 * (1.0 - t_rim)).round().clamp(0.0, 255.0) as u8;
+            let b = (255.0 * t_rim + 225.0 * (1.0 - t_rim)).round().clamp(0.0, 255.0) as u8;
+            [r, 255, b, a]
+        });
+    }
+
+    // LEFT `.framed` `#gardenPanel` (~39%) + RIGHT `#gardenField` (~60%)
+    let panel_w = ((w as f64 * 0.39).round() as i32).clamp(16, (w - 25).max(16));
+    let panel_x = x;
+    let panel_y = y;
+    let panel_h = h;
+    let field_x = panel_x + panel_w + 1;
+    let field_w = (x + w - field_x).max(24);
+
+    // Keep Expand/Split & Close cleanly tucked at top-right (`minigameGarden.js:1647` plot size fits left of them)
+    let edge = super::header_controls(screen, state, rect);
+    if farm.level < 9 {
+        let lvl = farm.level.clamp(1, 9);
+        let size_txt = if edge - field_x >= 38 {
+            format!("Plot size: {lvl}/9 (Upgrades with farm level)")
+        } else {
+            format!("Plot size: {lvl}/9")
+        };
+        caption(
+            screen,
+            field_x as f64,
+            y as f64,
+            (edge - field_x).max(1) as f64,
+            &size_txt,
+            0xdddddd,
+            0.80,
+            0.75,
+            false,
+        );
+    }
+
+    // =========================================================================
+    // LEFT `.framed` `#gardenPanel`: Tools + Seeds (`minigameGarden.js:1275-1333, 1640-1645`)
+    // =========================================================================
+    screen.draw_framed_box(sprites, panel_x, panel_y, panel_w, panel_h);
+    screen.push_clip(panel_x, panel_y, panel_w, panel_h);
+    let ix = panel_x + 1;
+    let iw = (panel_w - 2).max(1);
+    let top_pad = i32::from(panel_h >= 19);
+    let py = panel_y + top_pad;
+
+    caption(screen, ix as f64, py as f64 + 0.1, iw as f64, "Tools", 0xffffff, 0.95, 1.0, true);
+    hairline(screen, ix, py + 1, iw);
+
+    let unlocked_seeds: Vec<usize> = (0..GARDEN_PLANTS.len())
+        .filter(|&id| m.unlocked_seeds[id])
+        .collect();
+    let unlocked_count = unlocked_seeds.len();
+    let has_sac = unlocked_count >= GARDEN_PLANTS.len() || m.plants_unlocked_n as usize >= GARDEN_PLANTS.len();
+
+    let tools_list = [
+        (0usize, 3usize, false, HitAction::Noop, TooltipSource::GardenTool(0)),
+        (2usize, 0usize, false, HitAction::GardenHarvestAll, TooltipSource::GardenTool(1)),
+        (1usize, 1usize, m.freeze, HitAction::GardenToggleFreeze, TooltipSource::GardenTool(2)),
+        (4usize, 2usize, false, HitAction::GardenAskConvert, TooltipSource::GardenTool(3)),
+    ];
+    let t_count = if has_sac { 4 } else { 3 };
+    let tool_h = 2;
+    let ideal_tw = ((tool_h as f64 / ratio).round() as i32).max(2);
+    let tool_w = ideal_tw.min((iw / t_count).max(2));
+    let tool_gap = if iw >= t_count * tool_w + (t_count - 1) { 1 } else { 0 };
+    let tools_row_w = t_count * tool_w + (t_count - 1) * tool_gap;
+    let tools_x = ix + (iw - tools_row_w).max(0) / 2;
+    let tools_y = py + 2;
+    let (tool_sp_w, tool_sp_h) = super::icon_size(screen, tool_w, tool_h);
+
+    for (idx, (btn_id, icon_col, is_on, action, tip)) in tools_list.into_iter().take(t_count as usize).enumerate() {
+        let tx = tools_x + idx as i32 * (tool_w + tool_gap);
+        let hover = mouse.x >= tx && mouse.x < tx + tool_w && mouse.y >= tools_y && mouse.y < tools_y + tool_h;
+        if is_on {
+            let tw = tool_sp_w * 1.25;
+            let th = tool_sp_h * 1.25;
+            screen.draw_stretched_tex(
+                sprites,
+                "selectTarget.png",
+                tx as f64 + (tool_w as f64 - tw) * 0.5,
+                tools_y as f64 + (tool_h as f64 - th) * 0.5,
+                tw,
+                th,
+                &BlitOpts {
+                    alpha_scale: 0.95,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(sp) = sprites.get_garden_plant(35, icon_col, tool_sp_w, tool_sp_h) {
+            screen.blit_sprite(
+                &sp,
+                tx as f64 + (tool_w as f64 - tool_sp_w) * 0.5,
+                tools_y as f64 + (tool_h as f64 - tool_sp_h) * 0.5,
+                &BlitOpts {
+                    brightness: if hover { 1.28 } else { 1.0 },
+                    ..Default::default()
+                },
+            );
+        }
+        let mut hit = HitRegion::new(format!("gardenToolBtn-{btn_id}"), tx, tools_y, tool_w, tool_h, 22);
+        hit.on_click = Some(action);
+        hit.tooltip = Some(tip);
+        screen.add_hit(hit);
+    }
+
+    let seeds_hdr_y = tools_y + tool_h;
+    let seeds_title = format!("Seeds ({}/{})", unlocked_count, GARDEN_PLANTS.len());
+    caption(screen, ix as f64, seeds_hdr_y as f64 + 0.1, iw as f64, &seeds_title, 0xffffff, 0.95, 1.0, true);
+    hairline(screen, ix, seeds_hdr_y + 1, iw);
+
+    let grid_y = seeds_hdr_y + 2;
+    let grid_h = (panel_y + panel_h - grid_y - top_pad).max(2);
+    let seed_h = 2;
+    let seed_w = ((seed_h as f64 / ratio).round() as i32).clamp(2, iw);
+    let vis_rows = (grid_h / seed_h).max(1) as usize;
+    let cols_full = (iw / seed_w).max(1) as usize;
+    let rows_full = unlocked_seeds.len().div_ceil(cols_full);
+    let need_scroll = rows_full > vis_rows && iw > seed_w;
+    let usable_w = if need_scroll { (iw - 1).max(seed_w) } else { iw };
+    let cols = (usable_w / seed_w).max(1) as usize;
+    let total_rows = unlocked_seeds.len().div_ceil(cols);
+    let cur_scroll = super::list_scroll(
+        screen,
+        state,
+        PanelRect { x: ix, y: grid_y, w: iw, h: grid_h },
+        "gardenSeeds",
+        "gardenSeedScroll",
+        total_rows,
+        vis_rows,
+        1,
+    );
+    let grid_row_w = cols as i32 * seed_w;
+    let grid_start_x = ix + (usable_w - grid_row_w).max(0) / 2;
+    let (seed_sp_w, seed_sp_h) = super::icon_size(screen, seed_w, seed_h);
+
+    for r in 0..vis_rows {
+        let row_idx = cur_scroll + r;
+        if row_idx >= total_rows {
+            break;
+        }
+        let sy = grid_y + r as i32 * seed_h;
+        for c in 0..cols {
+            let idx = row_idx * cols + c;
+            if idx >= unlocked_seeds.len() {
+                break;
+            }
+            let pid = unlocked_seeds[idx];
+            let pl = &GARDEN_PLANTS[pid];
+            let sx = grid_start_x + c as i32 * seed_w;
+            let hover = mouse.x >= sx && mouse.x < sx + seed_w && mouse.y >= sy && mouse.y < sy + seed_h;
+            let is_sel = m.seed_selected == pid as i32;
+            let can_plant = g.garden_can_plant(pid);
+
+            if is_sel {
+                let tw = seed_sp_w * 1.25;
+                let th = seed_sp_h * 1.25;
+                screen.draw_stretched_tex(
+                    sprites,
+                    "selectTarget.png",
+                    sx as f64 + (seed_w as f64 - tw) * 0.5,
+                    sy as f64 + (seed_h as f64 - th) * 0.5,
+                    tw,
+                    th,
+                    &BlitOpts {
+                        alpha_scale: 0.95,
+                        ..Default::default()
+                    },
+                );
+            }
+            if let Some(sp) = sprites.get_garden_plant(pl.icon as usize, 0, seed_sp_w, seed_sp_h) {
+                screen.blit_sprite(
+                    &sp,
+                    sx as f64 + (seed_w as f64 - seed_sp_w) * 0.5,
+                    sy as f64 + (seed_h as f64 - seed_sp_h) * 0.5,
+                    &BlitOpts {
+                        brightness: if !can_plant {
+                            0.35
+                        } else if hover {
+                            1.30
+                        } else {
+                            1.0
+                        },
+                        alpha_scale: if !can_plant { 0.60 } else { 1.0 },
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut sbtn = HitRegion::new(format!("gardenSeedBtn-{pid}"), sx, sy, seed_w, seed_h, 22);
+            sbtn.on_click = Some(HitAction::GardenClickSeed(pid));
+            sbtn.tooltip = Some(TooltipSource::GardenSeed(pid));
+            screen.add_hit(sbtn);
+        }
+    }
+    screen.pop_clip(); // `#gardenPanel`
+
+    // =========================================================================
+    // RIGHT `#gardenField`: 6x6 `#gardenPlot` + `#gardenSoils` + `#gardenInfo`
+    // =========================================================================
+    let soil_h = if h >= 17 { 2 } else { 1 };
+    let info_h = 2;
+    let top_reserve = 1;
+    let gap_after_plot = if h >= 22 { 1 } else { 0 };
+    let gap_after_soils = if h >= 20 { 1 } else { 0 };
+    let avail_plot_h = (h - top_reserve - soil_h - info_h - gap_after_plot - gap_after_soils).max(6);
+    let max_th = (avail_plot_h / 6).clamp(1, 5);
+    let max_tw = (field_w / 6).clamp(2, 10);
+
+    let mut tile_h = 1;
+    let mut tile_w = ((1.0 / ratio).round() as i32).clamp(2, max_tw);
+    for cand_h in 2..=max_th {
+        let cand_w = (cand_h as f64 / ratio).round() as i32;
+        if cand_w <= max_tw {
+            tile_h = cand_h;
+            tile_w = cand_w.max(2);
+        }
+    }
+    let plot_w = 6 * tile_w;
+    let plot_h = 6 * tile_h;
+    let total_field_h = plot_h + gap_after_plot + soil_h + gap_after_soils + info_h;
+    let field_top = y + top_reserve + ((h - top_reserve - total_field_h).max(0) / 2);
+    let plot_x = field_x + (field_w - plot_w).max(0) / 2;
+    let plot_y = field_top;
+
+    let (base_sp_w, base_sp_h) = super::icon_size(screen, tile_w, tile_h);
+    let plant_sp_w = base_sp_w * 1.15;
+    let plant_sp_h = base_sp_h * 1.15;
+
+    for py_i in 0..6usize {
+        let ry = plot_y + py_i as i32 * tile_h;
+        for px_i in 0..6usize {
+            if !g.garden_is_tile_unlocked(px_i, py_i) {
+                continue;
+            }
+            let rx = plot_x + px_i as i32 * tile_w;
+            let hover = mouse.x >= rx && mouse.x < rx + tile_w && mouse.y >= ry && mouse.y < ry + tile_h;
+            let variant = ((py_i * 6 + px_i) % 4) as f64;
+            screen.draw_tex_rect(
+                sprites,
+                "gardenPlots.png",
+                variant * 40.0,
+                0.0,
+                40.0,
+                40.0,
+                rx as f64,
+                ry as f64,
+                tile_w as f64,
+                tile_h as f64,
+                &BlitOpts {
+                    alpha_scale: if hover { 1.0 } else { 0.72 },
+                    brightness: if hover { 1.12 } else { 1.0 },
+                    tint: if m.freeze {
+                        Some([145.0, 215.0, 255.0, 0.35])
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                },
+            );
+
+            let tile = g.garden_get_tile(px_i as isize, py_i as isize);
+            if tile[0] > 0 && ((tile[0] - 1) as usize) < GARDEN_PLANTS.len() {
+                let pl = &GARDEN_PLANTS[(tile[0] - 1) as usize];
+                let mature_age = g.garden_plant_mature(pl.id as usize);
+                let age = tile[1] as f64;
+                let stage_col = if age >= mature_age {
+                    4
+                } else if age >= mature_age * 0.666 {
+                    3
+                } else if age >= mature_age * 0.333 {
+                    2
+                } else {
+                    1
+                };
+                let dying = !pl.immortal && (age + (pl.age_tick + pl.age_tick_r).ceil()) >= 100.0;
+                if let Some(plant_sp) = sprites.get_garden_plant(pl.icon as usize, stage_col, plant_sp_w, plant_sp_h) {
+                    screen.blit_sprite(
+                        &plant_sp,
+                        rx as f64 + (tile_w as f64 - plant_sp_w) * 0.5,
+                        ry as f64 + (tile_h as f64 - plant_sp_h) * 0.5 - tile_h as f64 * 0.16,
+                        &BlitOpts {
+                            alpha_scale: if dying { 0.5 } else { 1.0 },
+                            brightness: if hover { 1.16 } else { 1.0 },
+                            tint: if m.freeze {
+                                Some([155.0, 220.0, 255.0, 0.32])
+                            } else {
+                                None
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else if hover && m.seed_selected >= 0 {
+                if let Some(sel_pl) = GARDEN_PLANTS.get(m.seed_selected as usize) {
+                    if let Some(seed_sp) = sprites.get_garden_plant(sel_pl.icon as usize, 0, base_sp_w, base_sp_h) {
+                        screen.blit_sprite(
+                            &seed_sp,
+                            rx as f64 + (tile_w as f64 - base_sp_w) * 0.5,
+                            ry as f64 + (tile_h as f64 - base_sp_h) * 0.5,
+                            &BlitOpts {
+                                alpha_scale: 0.65,
+                                brightness: if g.garden_can_plant(sel_pl.id as usize) { 1.15 } else { 0.5 },
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+
+            let mut thit = HitRegion::new(
+                format!("gardenTile-{px_i}-{py_i}"),
+                rx,
+                ry,
+                tile_w,
+                tile_h,
+                22,
+            );
+            thit.on_click = Some(HitAction::GardenClickTile(px_i, py_i));
+            thit.tooltip = Some(TooltipSource::GardenTile(px_i, py_i));
+            screen.add_hit(thit);
+        }
+    }
+
+    // `#gardenSoils`: centered row of 5 real `gardenPlants.png` row 34 icons
+    let soils_y = plot_y + plot_h + gap_after_plot;
+    let soil_slot_w = ((soil_h as f64 / ratio).round() as i32).clamp(2, (field_w / 5).max(2));
+    let soil_gap = if field_w >= 5 * soil_slot_w + 4 { 1 } else { 0 };
+    let soils_w = 5 * soil_slot_w + 4 * soil_gap;
+    let soils_x = field_x + (field_w - soils_w).max(0) / 2;
+    let (soil_sp_w, soil_sp_h) = super::icon_size(screen, soil_slot_w, soil_h);
+
+    for soil in GARDEN_SOILS {
+        let unlocked = farm.amount >= soil.req;
+        let is_cur = m.soil == soil.id as usize;
+        let sx = soils_x + soil.id as i32 * (soil_slot_w + soil_gap);
+        let hover = mouse.x >= sx && mouse.x < sx + soil_slot_w && mouse.y >= soils_y && mouse.y < soils_y + soil_h;
+
+        if is_cur {
+            let tw = soil_sp_w * 1.25;
+            let th = soil_sp_h * 1.25;
+            screen.draw_stretched_tex(
+                sprites,
+                "selectTarget.png",
+                sx as f64 + (soil_slot_w as f64 - tw) * 0.5,
+                soils_y as f64 + (soil_h as f64 - th) * 0.5,
+                tw,
+                th,
+                &BlitOpts {
+                    alpha_scale: 0.95,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(sp) = sprites.get_garden_plant(34, soil.icon as usize, soil_sp_w, soil_sp_h) {
+            screen.blit_sprite(
+                &sp,
+                sx as f64 + (soil_slot_w as f64 - soil_sp_w) * 0.5,
+                soils_y as f64 + (soil_h as f64 - soil_sp_h) * 0.5,
+                &BlitOpts {
+                    brightness: if !unlocked {
+                        0.15
+                    } else if hover {
+                        1.25
+                    } else {
+                        1.0
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let mut hit = HitRegion::new(format!("gardenSoilBtn-{}", soil.id), sx, soils_y, soil_slot_w, soil_h, 22);
+        if unlocked {
+            hit.on_click = Some(HitAction::GardenSwitchSoil(soil.id as usize));
+        }
+        hit.tooltip = Some(TooltipSource::GardenSoil(soil.id as usize));
+        screen.add_hit(hit);
+    }
+
+    // `#gardenInfo` pill (`rgba(0,0,0,0.75)`, rounded) + clickable Sugar Lump `icons.png [29, 14]`
+    let info_y = soils_y + soil_h + gap_after_soils;
+    let next_tick_sec = ((m.next_step - now) / 1000.0).ceil().max(0.0);
+    let soil_lock_sec = ((m.next_soil - now) / 1000.0).ceil().max(0.0);
+    let line1 = if m.freeze {
+        if field_w >= 38 {
+            "Garden is frozen. Unfreeze to resume.".to_string()
+        } else {
+            "Garden is frozen.".to_string()
+        }
+    } else {
+        format!("Next tick in {}.", fmt_seconds(next_tick_sec))
+    };
+    let line2 = if soil_lock_sec > 0.0 {
+        format!(
+            "Harvests: {} ({}) · Soil: {}",
+            fmt(g, m.harvests as f64, 0),
+            fmt(g, m.harvests_total as f64, 0),
+            fmt_seconds(soil_lock_sec)
+        )
+    } else if field_w >= 38 {
+        format!(
+            "Mature harvested: {} (total: {})",
+            fmt(g, m.harvests as f64, 0),
+            fmt(g, m.harvests_total as f64, 0)
+        )
+    } else {
+        format!(
+            "Harvests: {} ({})",
+            fmt(g, m.harvests as f64, 0),
+            fmt(g, m.harvests_total as f64, 0)
+        )
+    };
+    let max_chars = display_width(&line1).max(display_width(&line2)) as i32;
+    let pill_w = (max_chars + 6).clamp(22, field_w).min(field_w);
+    let pill_x = field_x + (field_w - pill_w).max(0) / 2;
+
+    screen.paint_rgba_surface(pill_x, info_y, pill_w, info_h, "gardenInfoPill", &BlitOpts::default(), |i, j, ww, hh| {
+        let r = (hh as f64 * 0.48).min(ww as f64 * 0.48);
+        let dx = (r - i as f64).max(r - (ww - 1 - i) as f64).max(0.0);
+        let dy = (r - j as f64).max(r - (hh - 1 - j) as f64).max(0.0);
+        let dist = dx.hypot(dy);
+        if dist <= r {
+            let aa = ((r - dist + 0.5).clamp(0.0, 1.0) * 191.0).round() as u8;
+            [0, 0, 0, aa]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
+    let (lw, lh) = super::icon_size(screen, 4, info_h);
+    let lump_hit_w = lw.ceil().max(2.0) as i32;
+    let lump_hover = mouse.x >= pill_x && mouse.x < pill_x + lump_hit_w && mouse.y >= info_y && mouse.y < info_y + info_h;
+    if let Some(lump_sp) = sprites.get_icon([29, 14], lw, lh) {
+        screen.blit_sprite(
+            &lump_sp,
+            pill_x as f64 + 0.25,
+            info_y as f64 + (info_h as f64 - lh) * 0.5,
+            &BlitOpts {
+                brightness: if lump_hover {
+                    1.3
+                } else if g.can_refill_lump() {
+                    1.05
+                } else {
+                    0.55
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let mut rhit = HitRegion::new("gardenToolBtn-3", pill_x, info_y, lump_hit_w, info_h, 24);
+    rhit.on_click = Some(HitAction::GardenRefillLump);
+    rhit.tooltip = Some(TooltipSource::GardenRefill);
+    screen.add_hit(rhit);
+
+    let text_x = pill_x as f64 + lw + 0.6;
+    let text_w = ((pill_x + pill_w) as f64 - text_x - 0.8).max(4.0);
+    label_left(
+        screen,
+        text_x,
+        info_y as f64 + 0.05,
+        text_w,
+        &line1,
+        if m.freeze { THEME.cyan } else { 0xd0d0d0 },
+        0.86,
+        1.0,
+        false,
+        false,
+    );
+    label_left(
+        screen,
+        text_x,
+        info_y as f64 + 1.0,
+        text_w,
+        &line2,
+        0xb8b8b8,
+        0.84,
+        1.0,
+        false,
+        false,
+    );
+
+    screen.pop_clip();
+}
+
 pub fn render_garden(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
@@ -65,10 +577,14 @@ pub fn render_garden(
     let m = &g.garden;
     let farm = &g.buildings[2];
     let mouse = state.mouse;
-    let now = now_ms();
+    let now = g.current_time_ms();
 
     let minimal = screen.minimal;
     let has_px = !minimal && screen.pixels.is_some();
+    if has_px && w >= 42 && h >= 16 {
+        render_garden_pixel(screen, state, g, sprites, rect);
+        return;
+    }
     let bg = if minimal { THEME.bg_deep } else { 0x1a140d };
     let header = if minimal { THEME.bg_panel_alt } else { 0x1a301e };
     let shelf = if minimal { THEME.bg_deep } else { 0x121e14 };
@@ -334,9 +850,9 @@ pub fn render_garden(
                 let mature = age >= mature_age;
                 let stage_col = if mature {
                     4
-                } else if age >= mature_age * 0.66 {
+                } else if age >= mature_age * 0.666 {
                     3
-                } else if age >= mature_age * 0.33 {
+                } else if age >= mature_age * 0.333 {
                     2
                 } else {
                     1

@@ -23,7 +23,10 @@ pub fn fmt_time(g: &GameState, frames: f64) -> String {
 }
 
 pub fn fmt_seconds(sec: f64) -> String {
-    let s = sec.max(0.0).ceil() as u64;
+    if !sec.is_finite() || sec <= 0.0 {
+        return "0s".to_string();
+    }
+    let s = sec.ceil() as u64;
     if s < 60 {
         return format!("{s}s");
     }
@@ -39,6 +42,18 @@ pub fn fmt_seconds(sec: f64) -> String {
 
 pub fn get_loc(g: &GameState, key: &str) -> String {
     strip_html(&g.loc.t(key))
+}
+
+pub fn bakery_title(g: &GameState) -> String {
+    if g.loc.is_en {
+        if g.bakery_name.ends_with(['s', 'S']) {
+            format!("{}' bakery", g.bakery_name)
+        } else {
+            format!("{}'s bakery", g.bakery_name)
+        }
+    } else {
+        strip_html(&g.loc.fmt("%1's bakery", &[&g.bakery_name]))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -11,10 +11,12 @@ use crate::tui::screen::{
 };
 use crate::tui::sprites::SpriteAtlas;
 use crate::ui::helpers::{
-    fmt, fmt_seconds, get_background_theme, get_milk_visual, BgTheme, MilkVisual,
+    bakery_title, fmt, fmt_seconds, get_background_theme, get_loc, get_milk_visual, BgTheme,
+    MilkVisual,
 };
 use crate::ui::menu_style::{
-    button, caption, crate_box_real, crate_size, dialog_framed, label_left, over, ButtonOpts,
+    button, caption, crate_box_real, crate_icon_size, crate_size, dialog_framed, label_left,
+    over, ButtonOpts,
 };
 use crate::ui::state::{PanelRect, UiState};
 
@@ -122,8 +124,13 @@ fn paint_cookie_shower(
         let col = x + ((i * 19 + 5) % (w - 3).max(1));
         let t = g.t as f64 / (4.0 + (i % 4) as f64) + (i * 7) as f64;
         let row = (y + 4) as f64 + (t % span_y);
+        let img = if g.season == "fools" {
+            "smallDollars.png"
+        } else {
+            "smallCookies.png"
+        };
         if let Some(crumb) =
-            sprites.get_sprite("smallCookies.png", (i as usize % 8) * 64, 0, 64, 64, 2.0, 1.0)
+            sprites.get_sprite(img, (i as usize % 8) * 64, 0, 64, 64, 2.0, 1.0)
         {
             let opts = BlitOpts {
                 alpha_scale: if i % 3 == 0 { 0.8 } else { 0.52 },
@@ -144,7 +151,7 @@ fn paint_dual_layer_milk(
 ) {
     // Keep a single raster size while the surface rises through fractional rows.
     let tile_size = (rect.h as f64 * 0.50 + 2.0).ceil().max(24.0);
-    let tw_cells = tile_size as i32 * 2;
+    let tw_cells = ((tile_size / screen.cell_aspect()).round() as i32).max(24);
     let Some(tile) = sprites.get_full_sprite(milk.pic, tw_cells as f64, tile_size) else {
         let rows = height.round() as i32;
         screen.fill_rect(
@@ -242,7 +249,7 @@ fn draw_hands(
     let hd = screen.pixels.is_some();
     let scale = diameter / 256.0;
     let side = if hd {
-        ((26.0 * scale * 2.0).round() / 2.0).max(1.5)
+        ((32.0 * scale * 2.0).round() / 2.0).max(1.5)
     } else {
         4.0
     };
@@ -255,7 +262,7 @@ fn draw_hands(
     // Tall panes can show the top and bottom arcs even when the sides are clipped.
     let radius = (w as f64 * 0.5).max((cy - area_top as f64).max(bottom as f64 - cy) / ratio);
     let max_rings = if hd {
-        (((radius / scale - 124.0) / 16.0).ceil() as usize).clamp(1, 10)
+        (((radius / scale - 124.0) / 16.0).ceil() as usize).clamp(1, 14)
     } else {
         2
     };
@@ -289,11 +296,6 @@ fn draw_hands(
             let opts = BlitOpts {
                 brightness: if hd { 1.0 } else { 1.35 },
                 alpha_scale: if has_dragon_buff { 0.25 } else { 1.0 },
-                tint: if pose.poke > 0.0 {
-                    Some([255.0, 198.0, 65.0, 0.42])
-                } else {
-                    None
-                },
                 ..Default::default()
             };
             screen.blit_sprite(&hand, px, py, &opts);
@@ -306,8 +308,8 @@ fn add_bakery_hit(screen: &mut ScreenBuffer, g: &GameState, x: i32, y: i32, w: i
     let mut hit = HitRegion::new("bakeryName", x, y, w, 1, 18);
     hit.on_click = Some(HitAction::OpenRenameBakery);
     hit.tooltip = Some(TooltipSource::Static(format!(
-        "<div class=\"name\">{}'s bakery</div><div class=\"line\"></div>Click to rename your bakery.",
-        g.bakery_name
+        "<div class=\"name\">{}</div><div class=\"line\"></div>Click to rename your bakery.",
+        bakery_title(g)
     )));
     screen.add_hit(hit);
 }
@@ -354,7 +356,11 @@ fn buff_name(buff: &Buff) -> &str {
 }
 
 fn harmful_buff(buff: &Buff) -> bool {
-    matches!(buff.name.as_str(), "Clot" | "Cursed finger" | "Ruin")
+    buff.aura == 2
+        || matches!(
+            buff.name.as_str(),
+            "Clot" | "Cursed finger" | "Ruin" | "Haggler's misery" | "Nasty goblins" | "Magic inept"
+        )
         || buff.mult_cps.is_some_and(|m| m < 1.0)
 }
 
@@ -414,11 +420,12 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
     let w = (rect.w - if rect.w > 2 { 2 } else { 0 }).max(1);
     let y = rect.y;
     let bottom = y + rect.h;
-    let name = truncate_text(&g.bakery_name, (w - 9).max(1) as usize);
+    let full_title = bakery_title(g);
+    let title_disp = truncate_text(&full_title, w.max(1) as usize);
     let hover = over(state, x, y, w, 1);
     let bg = if hover { THEME.bg_hover } else { THEME.bg_panel };
     screen.fill_rect(x, y, w, 1, ' ', THEME.text, Some(bg), 0);
-    screen.draw_centered(x, y, w, &format!("{name}'s bakery"), THEME.gold, None, ATTR_BOLD);
+    screen.draw_centered(x, y, w, &title_disp, THEME.gold, None, ATTR_BOLD);
     add_bakery_hit(screen, g, x, y, w);
 
     let counter_y = y + if rect.h >= 22 { 2 } else { 1 };
@@ -501,6 +508,111 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
     render_minimal_buffs(screen, state, g, PanelRect { x, y: start, w, h: end - start });
 }
 
+fn pad_million_cookies(mut s: String, cookies: f64, raw_format: bool) -> String {
+    if cookies >= 1_000_000.0 && !raw_format {
+        if let Some(space_pos) = s.find(' ') {
+            let add = match s.find('.') {
+                None => ".000",
+                Some(dot_pos) if space_pos.saturating_sub(dot_pos) == 2 => "00",
+                Some(dot_pos) if space_pos.saturating_sub(dot_pos) == 3 => "0",
+                _ => "",
+            };
+            if !add.is_empty() {
+                s.insert_str(space_pos, add);
+            }
+        }
+    }
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dragon_aura_slot(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    sprites: &mut SpriteAtlas,
+    x: i32,
+    y: i32,
+    w: i32,
+    aura: &cookie_engine::data::DragonAuraDef,
+    slot: usize,
+    fg_accent: i32,
+) {
+    let minimal = screen.minimal;
+    let id = if slot == 0 { "dragonAura1" } else { "dragonAura2" };
+    let tip = TooltipSource::Static(format!(
+        "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change {} Dragon Aura.</small>",
+        aura.name,
+        aura.desc,
+        if slot == 0 { "primary" } else { "secondary" }
+    ));
+    if !minimal && screen.pixels.is_some() && w >= 8 {
+        let hover = over(state, x, y, w, 2);
+        let cw_box = 4;
+        let ch_box = 2;
+        crate_box_real(screen, sprites, x, y, cw_box, ch_box, true, hover, false);
+        let (iw, ih) = crate_icon_size(screen, cw_box, ch_box);
+        if let Some(sp) = sprites.get_icon(aura.pic, iw, ih) {
+            screen.blit_sprite(
+                &sp,
+                x as f64 + (cw_box as f64 - iw) * 0.5,
+                y as f64 + (ch_box as f64 - ih) * 0.5,
+                &BlitOpts {
+                    brightness: if hover { 1.15 } else { 1.0 },
+                    ..Default::default()
+                },
+            );
+        }
+        let label_x = (x + cw_box) as f64 + 0.5;
+        let label_w = (w - cw_box) as f64 - 0.5;
+        let sub = if slot == 0 { "Primary aura" } else { "Secondary aura" };
+        label_left(
+            screen,
+            label_x,
+            y as f64,
+            label_w,
+            aura.name,
+            if hover { 0xffffff } else { fg_accent },
+            0.88,
+            1.0,
+            false,
+            true,
+        );
+        label_left(
+            screen,
+            label_x,
+            (y + 1) as f64,
+            label_w,
+            sub,
+            0x999999,
+            0.76,
+            0.85,
+            false,
+            false,
+        );
+        let mut hit = HitRegion::new(id, x, y, w, 2, 62);
+        hit.on_click = Some(HitAction::SelectDragonAura(slot));
+        hit.tooltip = Some(tip);
+        screen.add_hit(hit);
+    } else {
+        button(
+            screen,
+            state,
+            x,
+            y,
+            w,
+            &format!("{} {}", if minimal { if slot == 0 { "1:" } else { "2:" } } else { "*" }, aura.name),
+            ButtonOpts {
+                id: id.to_string(),
+                z: 62,
+                fg: Some(fg_accent),
+                on_click: Some(HitAction::SelectDragonAura(slot)),
+                tooltip: Some(tip),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn render_full_bakery(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
@@ -514,12 +626,12 @@ fn render_full_bakery(
 
     let bg_theme = get_background_theme(g);
     let milk_vis = get_milk_visual(g);
-    let has_clot = g.has_buff("Clot").is_some() || g.has_buff("Elder frenzy").is_some();
-    let has_frenzy = !has_clot
-        && (g.has_buff("Frenzy").is_some()
-            || g.has_buff("Click frenzy").is_some()
-            || g.has_buff("Dragonflight").is_some()
-            || g.has_buff("Dragon Harvest").is_some());
+    let good_buff = g.buffs.values().any(|b| b.aura == 1);
+    let bad_buff = !good_buff && g.buffs.values().any(|b| b.aura == 2);
+    let has_cps_buff = g.buffs.values().any(|b| b.mult_cps.is_some_and(|m| m > 1.0));
+    let has_cps_debuff = g.buffs.values().any(|b| b.mult_cps.is_some_and(|m| m < 1.0));
+    let has_click_frenzy =
+        g.has_buff("Click frenzy").is_some() || g.has_buff("Dragonflight").is_some();
     let intro = if g.reincarnate_timer > 0 && g.reincarnate_duration > 0 {
         g.reincarnate_timer as f64 / g.reincarnate_duration as f64
     } else {
@@ -534,10 +646,14 @@ fn render_full_bakery(
     let tall = h >= 36;
     let name_y = y + if tall { (h / 14).min(6) } else { 0 };
     let counter_y = name_y + if tall { 2 } else { 1 };
-    let value = fmt(g, g.cookies, 0);
-    let unit = if g.cookies == 1.0 { "cookie" } else { "cookies" };
-    let counter = format!("{value} {unit}");
-    let wrap_count = tall && display_width(&counter) > (w - 2) as usize * 3 / 4;
+    let value = pad_million_cookies(fmt(g, g.cookies, 0), g.cookies, g.prefs.format);
+    let unit = if (g.cookies - 1.0).abs() < 1e-9 { "cookie" } else { "cookies" };
+    let counter = if g.loc.is_en {
+        format!("{value} {unit}")
+    } else {
+        strip_html(&g.loc.plural("%1 cookie", g.cookies, &value))
+    };
+    let wrap_count = tall && display_width(&counter) > (w - 2).max(0) as usize * 3 / 4;
     let line_step = if tall && pixel_mode { 1.5 } else { 1.0 };
     let count_rows = (line_step * if wrap_count { 2.0_f64 } else { 1.0 }).ceil() as i32;
     let counter_end = counter_y + count_rows + 1;
@@ -582,9 +698,10 @@ fn render_full_bakery(
             &BlitOpts::default(),
         );
 
-        // 3. REAL falling cookie rain + Christmas snow + Valentine hearts (`main.js:15331-15368`)
+        // 3. REAL falling cookie rain + Christmas snow + Valentine hearts (`main.js:15331-15371`)
         if g.prefs.particles {
-            let show_rain = g.elder_wrath == 0 || g.prefs.not_scary;
+            let show_rain = (g.elder_wrath == 0 && (g.elder_wrath_d <= 1.5 || g.elder_wrath_d == 0.0))
+                || g.prefs.not_scary;
             let rain_pic = if !show_rain {
                 ""
             } else if g.cookies_ps >= 1000.0 {
@@ -597,21 +714,28 @@ fn render_full_bakery(
                 ""
             };
             if !rain_pic.is_empty() {
-                let scroll_y = ((g.t as i32) * 2) % 512;
-                screen.draw_tiled_overlay(
-                    sprites,
-                    rain_pic,
-                    x,
-                    y,
-                    w,
-                    h,
-                    0,
-                    scroll_y,
-                    &BlitOpts {
-                        alpha_scale: 0.9,
-                        ..Default::default()
-                    },
-                );
+                let fade = if !g.prefs.not_scary && g.elder_wrath_d >= 1.0 {
+                    (1.0 - (g.elder_wrath_d.min(1.5) - 1.0) / 0.5).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if fade > 0.02 {
+                    let scroll_y = ((g.t as i32) * 2) % 512;
+                    screen.draw_tiled_overlay(
+                        sprites,
+                        rain_pic,
+                        x,
+                        y,
+                        w,
+                        h,
+                        0,
+                        scroll_y,
+                        &BlitOpts {
+                            alpha_scale: fade,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
             if g.season == "christmas" {
                 let scroll_y = (((g.t as f64) * 2.5) as i32) % 512;
@@ -625,7 +749,7 @@ fn render_full_bakery(
                     0,
                     scroll_y,
                     &BlitOpts {
-                        alpha_scale: 0.48,
+                        alpha_scale: 0.75,
                         additive: true,
                         ..Default::default()
                     },
@@ -644,46 +768,109 @@ fn render_full_bakery(
                     &BlitOpts::default(),
                 );
             }
+
+            // Ambient falling z=0 cookies / Business Day falling dollars (`main.js:5976, 15371, 16307`)
+            if g.cookies_ps > 0.0 && w > 4 && h > 4 {
+                let interval = (g.fps / g.cookies_ps.min(10.0)).ceil().max(3.0) as u64;
+                let life_ticks = 60u64;
+                let first_spawn = g.t.saturating_sub(life_ticks);
+                let mut spawn_t = (first_spawn / interval) * interval;
+                if spawn_t < first_spawn {
+                    spawn_t += interval;
+                }
+                let is_fools = g.season == "fools";
+                let is_orteil = g.bakery_name.eq_ignore_ascii_case("ortiel");
+                let icon_pos = if is_orteil { [17usize, 5] } else { [10, 0] };
+                while spawn_t <= g.t {
+                    let age = (g.t - spawn_t) as f64;
+                    let opacity = (1.0 - age / life_ticks as f64).clamp(0.0, 1.0);
+                    if opacity > 0.04 {
+                        let hash = spawn_t.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let frac_x = ((hash >> 32) as f64) / (u32::MAX as f64);
+                        let px = x as f64 + 1.0 + frac_x * ((w - 2).max(1) as f64);
+                        let py = y as f64 - 1.5 + (0.125 * age * age) / ch * 2.5;
+                        if py < (y + h) as f64 {
+                            let sz_h = (48.0 / ch).clamp(1.2, 2.6);
+                            let sz_w = sz_h * (ch / cw);
+                            let rot = (((hash >> 16) & 0xff) as f64 / 255.0) * std::f64::consts::TAU;
+                            let sp = if is_fools {
+                                sprites.get_rotated_sprite(
+                                    "smallDollars.png",
+                                    ((hash >> 8) as usize % 8) * 64,
+                                    0,
+                                    64,
+                                    64,
+                                    sz_w,
+                                    sz_h,
+                                    rot,
+                                )
+                            } else {
+                                sprites.get_rotated_sprite(
+                                    "icons.png",
+                                    icon_pos[0] * 48,
+                                    icon_pos[1] * 48,
+                                    48,
+                                    48,
+                                    sz_w,
+                                    sz_h,
+                                    rot,
+                                )
+                            };
+                            if let Some(sp) = sp {
+                                screen.blit_sprite(
+                                    &sp,
+                                    px - sz_w * 0.5,
+                                    py - sz_h * 0.5,
+                                    &BlitOpts {
+                                        alpha_scale: opacity,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    spawn_t += interval;
+                }
+            }
         }
 
-        // 4. REAL dual counter-rotating `shine.png` / `shineGold.png` / `shineRed.png` (`main.js:15375-15397`)
-        let shine_pic = if has_frenzy {
-            "shineGold.png"
-        } else if has_clot {
-            "shineRed.png"
-        } else {
-            "shine.png"
-        };
+        // 4. REAL dual counter-rotating `shine.png` / `shineGold.png` / `shineRed.png` (`main.js:15375-15397, 15477-15484`)
         let shine_px = resting * 1.95;
         let shine_w = shine_px / cw;
         let shine_h = shine_px / ch;
-        let rot = ((g.t as f64 * 0.5) % 360.0).to_radians();
-        let alpha_mult = if !has_frenzy
-            && !has_clot
-            && g.ascension_mode != 1
-            && (g.bg_type == 2 || g.bg_type == 4)
-        {
-            0.5
-        } else {
-            1.0
-        };
-        let add_shine = has_frenzy && g.prefs.fancy;
-        let (a1, a2) = if add_shine { (0.36, 0.18) } else { (0.48, 0.24) };
-        screen.draw_rotated_tex(
-            sprites,
-            shine_pic,
-            cookie_cx - shine_w * 0.5,
-            cookie_cy - shine_h * 0.5,
-            shine_w,
-            shine_h,
-            if g.prefs.particles { rot } else { 0.0 },
-            &BlitOpts {
-                alpha_scale: a1 * alpha_mult,
-                additive: add_shine,
-                ..Default::default()
-            },
-        );
         if g.prefs.particles {
+            let shine_pic = if good_buff {
+                "shineGold.png"
+            } else if bad_buff {
+                "shineRed.png"
+            } else {
+                "shine.png"
+            };
+            let rot = ((g.t as f64 * 0.5) % 360.0).to_radians();
+            let alpha_mult = if !good_buff
+                && !bad_buff
+                && g.ascension_mode != 1
+                && (g.bg_type == 2 || g.bg_type == 4)
+            {
+                0.5
+            } else {
+                1.0
+            };
+            let add_shine = good_buff && g.prefs.fancy;
+            screen.draw_rotated_tex(
+                sprites,
+                shine_pic,
+                cookie_cx - shine_w * 0.5,
+                cookie_cy - shine_h * 0.5,
+                shine_w,
+                shine_h,
+                rot,
+                &BlitOpts {
+                    alpha_scale: 0.5 * alpha_mult,
+                    additive: add_shine,
+                    ..Default::default()
+                },
+            );
             screen.draw_rotated_tex(
                 sprites,
                 shine_pic,
@@ -693,8 +880,22 @@ fn render_full_bakery(
                 shine_h,
                 -rot,
                 &BlitOpts {
-                    alpha_scale: a2 * alpha_mult,
+                    alpha_scale: 0.25 * alpha_mult,
                     additive: add_shine,
+                    ..Default::default()
+                },
+            );
+        } else {
+            screen.draw_rotated_tex(
+                sprites,
+                "shine.png",
+                cookie_cx - shine_w * 0.5,
+                cookie_cy - shine_h * 0.5,
+                shine_w,
+                shine_h,
+                0.0,
+                &BlitOpts {
+                    alpha_scale: 0.5,
                     ..Default::default()
                 },
             );
@@ -702,13 +903,15 @@ fn render_full_bakery(
 
         // Dragonflight / Dragon Harvest background dragon (`main.js:15407-15414`)
         if g.has_buff("Dragonflight").is_some() || g.has_buff("Dragon Harvest").is_some() {
-            let dw = resting * 1.9 / cw;
-            let dh = resting * 1.9 / ch;
+            let ds = resting * (600.0 / 256.0) * (1.0 + (g.t as f64 * 0.013).sin() * 0.1);
+            let dw = ds / cw;
+            let dh = ds / ch;
+            let dy = cookie_cy - dh / (1.4 + 0.2 * (g.t as f64 * 0.01).sin());
             screen.draw_stretched_tex(
                 sprites,
                 "dragonBG.png",
                 cookie_cx - dw * 0.5,
-                cookie_cy - dh * 0.68,
+                dy,
                 dw,
                 dh,
                 &BlitOpts::default(),
@@ -726,8 +929,8 @@ fn render_full_bakery(
             cookie_cx,
             cookie_cy,
             g.prefs.fancy,
-            has_frenzy,
-            has_clot,
+            good_buff,
+            bad_buff,
             if g.prefs.not_scary { 0 } else { g.elder_wrath },
             now,
         );
@@ -766,7 +969,10 @@ fn render_full_bakery(
     } else {
         0.0
     };
-    if g.milk_progress > 0.1 && milk_height > 0.0 && (cookie_cy + half_h) > (y + h) as f64 - milk_height + 0.5 {
+    if g.milk_progress > 0.1
+        && milk_height > 0.0
+        && (cookie_cy + half_h) > (y + h) as f64 - milk_height + (16.0 / ch).min(half_h * 0.25).max(0.2)
+    {
         state.cookie_dunked = true;
     }
 
@@ -823,7 +1029,7 @@ fn render_full_bakery(
             screen.blit_sprite(
                 &shadow_sp,
                 cookie_left,
-                cookie_top + if pixel_mode { 0.4 } else { 1.0 },
+                cookie_top + if pixel_mode { desired * (20.0 / 256.0) / ch } else { 1.0 },
                 &opts,
             );
         }
@@ -831,13 +1037,13 @@ fn render_full_bakery(
 
     // Easter nest behind Big Cookie (`main.js:15450-15455`)
     if pixel_mode && g.season == "easter" {
-        let nest_w = desired * 1.15 / cw;
-        let nest_h = desired * 0.61 / ch;
+        let nest_w = desired * (304.0 * 0.98 / 256.0) / cw;
+        let nest_h = desired * (161.0 * 0.98 / 256.0) / ch;
         screen.draw_stretched_tex(
             sprites,
             "nest.png",
             cookie_cx - nest_w * 0.5,
-            cookie_cy + desired * 0.16 / ch,
+            cookie_cy + desired * (130.0 / 256.0) / ch - nest_h * 0.5,
             nest_w,
             nest_h,
             &BlitOpts::default(),
@@ -850,15 +1056,18 @@ fn render_full_bakery(
     if let Some(cookie_sp) =
         sprites.get_scaled_disc(cookie_file, diameter, frame, block_height)
     {
-        let tint = if has_clot {
+        let tint = if pixel_mode {
+            None
+        } else if bad_buff {
             Some([240.0, 20.0, 18.0, 0.30])
-        } else if has_frenzy {
+        } else if good_buff {
             Some([255.0, 210.0, 60.0, 0.14])
         } else {
             None
         };
         let opts = BlitOpts {
-            brightness: (if cookie_hover { 1.06 } else { 1.0 }) * (if has_frenzy { 1.12 } else { 1.0 }),
+            brightness: (if cookie_hover { 1.06 } else { 1.0 })
+                * (if !pixel_mode && good_buff { 1.12 } else { 1.0 }),
             alpha_scale: (intro * 3.0).min(1.0),
             tint,
             ..Default::default()
@@ -867,7 +1076,7 @@ fn render_full_bakery(
     }
 
     // REAL `glint.png` golden sparkles around Big Cookie during good buffs (`main.js:15459-15470`)
-    if pixel_mode && has_frenzy && g.prefs.fancy {
+    if pixel_mode && good_buff && g.prefs.particles {
         for i in 0..4usize {
             let phase = (g.t as f64 * 0.045 + i as f64 * 1.7) % 3.0;
             if phase < 1.2 {
@@ -876,7 +1085,7 @@ fn render_full_bakery(
                 let gx = cookie_cx + ang.cos() * dist / cw;
                 let gy = cookie_cy + ang.sin() * dist / ch;
                 let pulse = (phase / 1.2 * std::f64::consts::PI).sin();
-                let gs = (resting * 0.18 * pulse).max(4.0);
+                let gs = (resting * 0.16 * pulse).max(4.0);
                 screen.draw_stretched_tex(
                     sprites,
                     "glint.png",
@@ -894,52 +1103,53 @@ fn render_full_bakery(
         }
     }
 
-    // Shimmering veil aura + sparkles (`main.js:15836-15860`)
-    if pixel_mode && g.has("Shimmering veil [off]") {
-        let veil_s = desired * 1.18;
-        let vw = veil_s / cw;
-        let vh = veil_s / ch;
-        screen.draw_rotated_tex(
-            sprites,
-            "shimmeringVeil.png",
-            cookie_cx - vw * 0.5,
-            cookie_cy - vh * 0.5,
-            vw,
-            vh,
-            -(g.t as f64 * 0.01),
-            &BlitOpts {
-                alpha_scale: 0.85,
-                additive: true,
-                ..Default::default()
-            },
-        );
-    }
-
     add_cookie_hit(screen, base_left, base_top, base_w, base_diam_h);
 
-    // REAL Wrinklers (`main.js:14551-14615`): radially rotated toward cookie center,
-    // scaled proportionally to the cookie, with `wrinklerShadow.png` and `wrinklerGooglies.png`!
+    if milk_height > 0.0 {
+        paint_dual_layer_milk(screen, g, sprites, rect, milk_vis, milk_height);
+    }
+
+    // REAL Wrinklers (`main.js:14407-14415, 14551-14642`): mouths latch radially onto cookie rim,
+    // rotated toward cookie center, with `wrinklerShadow.png` and `wrinklerGooglies.png`/`wrinklerBlink.png` overlay!
     let max_w = g.get_wrinklers_max().max(1) as f64;
     let is_winter = g.season == "christmas";
-    let mut hovered_wrinkler_sucked: Option<f64> = None;
+    let mut hovered_wrinkler: Option<(f64, f64, f64)> = None;
     for wr in &g.wrinklers {
         if wr.phase == 0 {
             continue;
         }
-        let wiggle = if g.prefs.fancy {
-            (now / 260.0 + wr.id as f64 * 1.4).sin() * 0.07
+        let id_f = wr.id as f64;
+        let t_f = g.t as f64;
+        let d_bob = if g.prefs.fancy {
+            (t_f * 0.05 + id_f).cos() * 4.0 * (resting / 256.0)
         } else {
             0.0
         };
-        let ang = (wr.id as f64 / max_w) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2
-            + wiggle;
-        let wr_h_f = (resting / ch * 0.48).clamp(2.2, 5.2);
-        let wr_w_f = (wr_h_f * (ch / cw) * 0.52).max(2.0);
-        // Place wrinkler radially around the outer rim of the Big Cookie (never inside its center)
-        let rad_x = resting / (2.0 * cw) + wr_h_f * 0.24 * (ch / cw) + (1.0 - wr.close) * 3.0;
-        let rad_y = resting / (2.0 * ch) + wr_h_f * 0.24 + (1.0 - wr.close) * 1.5;
-        let wcx = cookie_cx + ang.cos() * rad_x;
-        let wcy = cookie_cy + ang.sin() * rad_y;
+        let r_bob1 = if g.prefs.fancy {
+            ((t_f * 0.05 + id_f).sin() * 4.0).to_radians()
+        } else {
+            0.0
+        };
+        let r_bob2 = if g.prefs.fancy {
+            ((t_f * 0.09 + id_f).sin() * 4.0).to_radians()
+        } else {
+            0.0
+        };
+        let hurt_wobble = if wr.hurt > 0.0 {
+            ((t_f * 1.0).sin() * wr.hurt * 18.0).to_radians()
+        } else {
+            0.0
+        };
+        let r_pos = (id_f / max_w) * std::f64::consts::TAU + r_bob1;
+        let r_rot = r_pos + r_bob2 + hurt_wobble;
+        let wr_h_f = (resting / ch * 0.56).clamp(2.2, 5.6);
+        let wr_w_f = (wr_h_f * (ch / cw) * 0.50).max(2.0);
+        // `main.js:14407`: `d = 128 * (2 - close)` is mouth position on rim; center is 0.42*H outward.
+        let d_px = (resting * 0.5) * (2.0 - wr.close) + d_bob;
+        let mouth_x = cookie_cx + r_pos.sin() * d_px / cw;
+        let mouth_y = cookie_cy + r_pos.cos() * d_px / ch;
+        let wcx = mouth_x + r_rot.sin() * (0.42 * wr_h_f * (ch / cw));
+        let wcy = mouth_y + r_rot.cos() * (0.42 * wr_h_f);
         let wx_f = wcx - wr_w_f * 0.5;
         let wy_f = wcy - wr_h_f * 0.5;
         let wx = wx_f.round() as i32;
@@ -952,33 +1162,32 @@ fn render_full_bakery(
             "shinyWrinkler.png"
         } else if is_winter {
             "winterWrinkler.png"
-        } else if g.prefs.not_scary {
-            "wrinklerGooglies.png"
         } else {
             "wrinkler.png"
         };
         let w_hover = mouse.x >= wx && mouse.x < wx + wr_w && mouse.y >= wy && mouse.y < wy + wr_h;
         if w_hover {
-            hovered_wrinkler_sucked = Some(wr.sucked);
+            hovered_wrinkler = Some((wr.sucked, wcx, wcy));
         }
-        let rot_rad = ang + std::f64::consts::FRAC_PI_2;
+        let rot_rad = -r_rot;
+        let wr_alpha = wr.close.clamp(0.0, 1.0);
         if pixel_mode && g.prefs.fancy {
             if let Some(sh_sp) = sprites.get_rotated_sprite(
                 "wrinklerShadow.png",
                 0,
                 0,
-                100,
-                200,
+                0,
+                0,
                 wr_w_f,
                 wr_h_f,
                 rot_rad,
             ) {
                 screen.blit_sprite(
                     &sh_sp,
-                    wx_f + 0.15,
-                    wy_f + 0.25,
+                    wx_f,
+                    wy_f + (0.12 * wr_h_f).max(0.25),
                     &BlitOpts {
-                        alpha_scale: 0.55,
+                        alpha_scale: 0.55 * wr_alpha,
                         ..Default::default()
                     },
                 );
@@ -987,16 +1196,50 @@ fn render_full_bakery(
         if let Some(wr_sp) = sprites.get_rotated_sprite(w_file, 0, 0, 100, 200, wr_w_f, wr_h_f, rot_rad) {
             let opts = BlitOpts {
                 brightness: if w_hover { 1.25 } else { 1.0 },
+                alpha_scale: wr_alpha,
                 tint: if wr.hurt > 0.15 {
                     Some([255.0, 60.0, 60.0, 0.55])
-                } else if is_shiny {
-                    Some([255.0, 225.0, 110.0, 0.20])
                 } else {
                     None
                 },
                 ..Default::default()
             };
             screen.blit_sprite(&wr_sp, wx_f, wy_f, &opts);
+            if pixel_mode && g.prefs.not_scary {
+                let blink = (t_f * 0.003 + id_f * 11.0 + 137.0 + (t_f * 0.017 + id_f * 13.0).sin()).sin() > 0.9997;
+                let eye_file = if blink { "wrinklerBlink.png" } else { "wrinklerGooglies.png" };
+                if let Some(eye_sp) = sprites.get_rotated_sprite(eye_file, 0, 0, 100, 200, wr_w_f, wr_h_f, rot_rad) {
+                    screen.blit_sprite(
+                        &eye_sp,
+                        wx_f,
+                        wy_f,
+                        &BlitOpts {
+                            alpha_scale: wr_alpha,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            if pixel_mode && is_shiny && g.prefs.particles {
+                let phase = (t_f * 0.08 + id_f * 1.9) % 2.4;
+                if phase < 1.0 {
+                    let pulse = (phase * std::f64::consts::PI).sin();
+                    let gs = (wr_h_f * 0.35 * pulse).max(0.8);
+                    screen.draw_stretched_tex(
+                        sprites,
+                        "glint.png",
+                        wcx - gs * (ch / cw) * 0.5,
+                        wcy - gs * 0.5,
+                        gs * (ch / cw),
+                        gs,
+                        &BlitOpts {
+                            additive: true,
+                            alpha_scale: 0.75 * pulse * wr_alpha,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
         } else {
             screen.draw_text(
                 wx,
@@ -1029,28 +1272,86 @@ fn render_full_bakery(
         add_wrinkler_hit(screen, g, wr, PanelRect { x: wx, y: wy, w: wr_w, h: wr_h });
     }
 
-    // REAL `Eye of the wrinkler` centered readout over Big Cookie on hover (`main.js:14601-14610`)
-    if let Some(sucked) = hovered_wrinkler_sucked {
+    // REAL Shimmering Veil aura + 6 orbiting `glint.png` sparkles (`main.js:15836-15862`)
+    if pixel_mode && g.has("Shimmering veil [off]") {
+        let veil_s = (300.0 + (g.t as f64 * 0.037).sin() * 20.0) * (desired / 256.0);
+        let vw = veil_s / cw;
+        let vh = veil_s / ch;
+        screen.draw_rotated_tex(
+            sprites,
+            "shimmeringVeil.png",
+            cookie_cx - vw * 0.5,
+            cookie_cy - vh * 0.5,
+            vw,
+            vh,
+            -(g.t as f64 * 0.01),
+            &BlitOpts {
+                alpha_scale: 1.0,
+                additive: true,
+                ..Default::default()
+            },
+        );
+        if g.prefs.particles {
+            let scale_f = resting / 256.0;
+            for i in 0..6usize {
+                let t = g.t as f64 + i as f64 * 15.0;
+                let r = (t % 30.0) / 30.0;
+                let a = ((t / 30.0).floor() * 30.0 * 6.0 - i as f64 * 30.0) * 0.01;
+                let size = 32.0 * (1.0 - (r * 2.0 - 1.0).powi(2)) * scale_f;
+                if size > 1.0 {
+                    let rad = (110.0 + r * 16.0) * scale_f;
+                    let xx = cookie_cx + a.sin() * rad / cw;
+                    let yy = cookie_cy + a.cos() * rad / ch;
+                    screen.draw_stretched_tex(
+                        sprites,
+                        "glint.png",
+                        xx - size / (2.0 * cw),
+                        yy - size / (2.0 * ch),
+                        size / cw,
+                        size / ch,
+                        &BlitOpts {
+                            additive: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // REAL `Eye of the wrinkler` centered readout over Big Cookie on hover (`main.js:14601-14642`)
+    if let Some((sucked, _wcx, _wcy)) = hovered_wrinkler {
         if g.has("Eye of the wrinkler") || g.sesame {
             let label = format!("Swallowed: {}", fmt(g, sucked, 0));
             let rw = (w - 2).max(8);
             let ry = cookie_cy.round() as i32;
+            let rh = if pixel_mode && h >= 20 { 2 } else { 1 };
+            let box_y = ry - rh / 2;
             if pixel_mode {
-                screen.paint_rgba_surface(x + 1, ry, rw, 1, "eyeWrinkPill", &BlitOpts::default(), |_, _, _, _| [0, 0, 0, 170]);
+                screen.paint_rgba_surface(x + 1, box_y, rw, rh, "eyeWrinkBox", &BlitOpts::default(), |i, j, ww, hh| {
+                    let border = i == 1 || j == 1 || i + 2 == ww || j + 2 == hh;
+                    if border { [255, 255, 255, 166] } else { [0, 0, 0, 166] }
+                });
+                if rh >= 2 && rw >= 12 {
+                    if let Some(eye_ic) = sprites.get_icon([27, 26], 2.4, 1.2) {
+                        screen.blit_sprite(&eye_ic, (x + 2) as f64, box_y as f64 + 0.4, &BlitOpts::default());
+                    }
+                    caption(screen, (x + 4) as f64, box_y as f64 + 0.1, (rw - 4) as f64, "Swallowed:", 0xffffff, 0.86, 1.0, true);
+                    caption(screen, (x + 4) as f64, (box_y + 1) as f64 - 0.1, (rw - 4) as f64, &fmt(g, sucked, 0), 0xffffff, 0.92, 1.0, true);
+                } else {
+                    caption(screen, (x + 1) as f64, box_y as f64, rw as f64, &label, 0xffffff, 0.92, 1.0, true);
+                }
+            } else {
+                caption(screen, (x + 1) as f64, box_y as f64, rw as f64, &label, 0xffffff, 0.92, 1.0, true);
             }
-            caption(screen, (x + 1) as f64, ry as f64, rw as f64, &label, 0xffffff, 0.92, 1.0, true);
         }
-    }
-
-    if milk_height > 0.0 {
-        paint_dual_layer_milk(screen, g, sprites, rect, milk_vis, milk_height);
     }
 
     // REAL Cookie Clicker inner vignette / golden Frenzy glow / red Clot border (`main.js:15869-15875`)
     if pixel_mode {
-        let border_tex = if has_frenzy {
+        let border_tex = if good_buff {
             "shadedBordersGold.png"
-        } else if has_clot {
+        } else if bad_buff {
             "shadedBordersRed.png"
         } else {
             "shadedBordersSoft.png"
@@ -1063,7 +1364,7 @@ fn render_full_bakery(
             w as f64,
             h as f64,
             &BlitOpts {
-                additive: has_frenzy && g.prefs.fancy,
+                additive: good_buff && g.prefs.fancy,
                 ..Default::default()
             },
         );
@@ -1072,12 +1373,12 @@ fn render_full_bakery(
     // `#bakeryName`, `#cookies`, `#buffs` float ON TOP of `#backgroundLeftCanvas` (`index.html:103-106`)
     // so orbiting cursors & top wrinklers pass cleanly BEHIND the translucent dark counter strip!
     let cur_y = name_y;
-    let bakery_label = format!("{}'s bakery", g.bakery_name);
+    let bakery_label = bakery_title(g);
     let rib_w = ((w as f64 * 0.78).round() as i32).clamp(1, (w - 2).max(1));
     let rib_x = x + (w - rib_w) / 2;
     let name_hover = mouse.y == cur_y && mouse.x >= rib_x && mouse.x < rib_x + rib_w;
     if pixel_mode {
-        let alpha = if name_hover { 148u8 } else { 124u8 };
+        let alpha = if name_hover { 136u8 } else { 102u8 };
         let key = format!("bakeryPill/{alpha}");
         screen.paint_rgba_surface(rib_x, cur_y, rib_w, 1, &key, &BlitOpts::default(), |i, j, ww, hh| {
             let rad = (hh as f64 * 0.45).min(12.0);
@@ -1108,8 +1409,9 @@ fn render_full_bakery(
     add_bakery_hit(screen, g, rib_x, cur_y, rib_w);
 
     let cps = fmt(g, g.cookies_ps * (1.0 - g.cps_sucked), 1);
-    let cps_str = if display_width(&cps) + 12 <= (w - 2).max(1) as usize {
-        format!("per second: {cps}")
+    let per_sec_lbl = get_loc(g, "per second:");
+    let cps_str = if display_width(&cps) + display_width(&per_sec_lbl) + 1 <= (w - 2).max(1) as usize {
+        format!("{per_sec_lbl} {cps}")
     } else {
         format!("{cps}/s")
     };
@@ -1117,19 +1419,19 @@ fn render_full_bakery(
     if g.cps_sucked > 0.0 {
         cps_color = 0xff3333;
     }
-    if has_frenzy {
+    if has_cps_buff {
         cps_color = 0xffe484;
-    } else if has_clot {
+    } else if has_cps_debuff {
         cps_color = 0xff5555;
     }
-    if g.has_buff("Click frenzy").is_some() {
+    if has_click_frenzy {
         cps_color = 0x66ddff;
     }
 
     if pixel_mode {
         let band_h = (counter_end - counter_y).max(1);
         screen.paint_rgba_surface(x, counter_y, w, band_h, "cookiesBand", &BlitOpts::default(), |_, _, _, _| {
-            [0, 0, 0, 128]
+            [0, 0, 0, 102]
         });
     } else {
         let counter_bg = lerp_color(bg_theme.vignette, 0x000000, 0.55);
@@ -1164,8 +1466,11 @@ fn render_full_bakery(
     );
 
     if !g.buffs.is_empty() {
+        let ratio = screen.cell_aspect();
+        let ch_cells = 2;
+        let cw_cells = (ch_cells as f64 / ratio).round().clamp(3.0, 6.0) as i32;
         let mut bx = x + w - 1;
-        let by = buff_y;
+        let mut by = buff_y;
         for buff in g.buffs.values() {
             if !buff.visible {
                 continue;
@@ -1173,32 +1478,47 @@ fn render_full_bakery(
             let is_bad = harmful_buff(buff);
             let time_txt = fmt_seconds(buff.time / g.fps);
             if pixel_mode {
-                let cw_cells = 5;
-                let ch_cells = 3;
-                bx -= cw_cells;
-                if bx < x + 1 {
+                // REAL `#buffs` (`index.html:106`, `style.css:2682-2694`, `main.js:13782-13808`):
+                // 1:1 square `.crate.enabled.buff` at 0.75x scale, stacked vertically down the
+                // top-right edge with ONLY the `pieFill.png` clock sweep (no text timer overlay).
+                let slot_x = (x + w - cw_cells - 1).max(x);
+                if by + ch_cells > y + h - 2 || slot_x + cw_cells > x + w {
                     break;
                 }
-                let b_hover = mouse.y >= by && mouse.y < by + ch_cells && mouse.x >= bx && mouse.x < bx + cw_cells;
-                crate_box_real(screen, sprites, bx, by, cw_cells, ch_cells, true, b_hover, is_bad);
-                if let Some(icon_sp) = sprites.get_icon(buff.icon, 4.0, 2.0) {
-                    screen.blit_sprite(&icon_sp, bx as f64 + 0.5, by as f64 + 0.35, &BlitOpts::default());
+                let b_hover = mouse.y >= by && mouse.y < by + ch_cells && mouse.x >= slot_x && mouse.x < slot_x + cw_cells;
+                crate_box_real(screen, sprites, slot_x, by, cw_cells, ch_cells, true, b_hover, false);
+                let (iw, ih) = crate_icon_size(screen, cw_cells, ch_cells);
+                let ix = slot_x as f64 + (cw_cells as f64 - iw) * 0.5;
+                let iy = by as f64 + (ch_cells as f64 - ih) * 0.5;
+                if let Some(icon_sp) = sprites.get_icon(buff.icon, iw, ih) {
+                    screen.blit_sprite(&icon_sp, ix, iy, &BlitOpts::default());
                 }
-                caption(
-                    screen,
-                    bx as f64,
-                    (by + ch_cells - 1) as f64 + 0.15,
-                    cw_cells as f64,
-                    &time_txt,
-                    if is_bad { 0xff8888 } else { 0xffffff },
-                    0.72,
-                    1.0,
-                    false,
-                );
-                let mut bhit = HitRegion::new(format!("buff-{}", buff.name), bx, by, cw_cells, ch_cells, 19);
+                if buff.time >= 0.0 && buff.max_time > 0.0 {
+                    let frac = (1.0 - buff.time / buff.max_time).clamp(0.0, 0.9999);
+                    let frame = ((frac * 144.0) as usize).min(143);
+                    let col = frame % 18;
+                    let row = frame / 18;
+                    screen.draw_tex_rect(
+                        sprites,
+                        "pieFill.png",
+                        (col * 48) as f64,
+                        (row * 48) as f64,
+                        48.0,
+                        48.0,
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        &BlitOpts {
+                            alpha_scale: 0.5,
+                            ..Default::default()
+                        },
+                    );
+                }
+                let mut bhit = HitRegion::new(format!("buff-{}", buff.name), slot_x, by, cw_cells, ch_cells, 19);
                 bhit.tooltip = Some(TooltipSource::Static(buff_details(buff, &time_txt)));
                 screen.add_hit(bhit);
-                bx -= 1;
+                by += ch_cells + 1;
             } else {
                 let pill_w = (time_txt.len() as i32 + 5).max(9).min((w - 2).max(1));
                 bx -= pill_w;
@@ -1352,10 +1672,15 @@ fn render_full_bakery(
                 sprites.get_santa_frame(g.santa_level, portrait_w, portrait_h)
             };
             if let Some(sp) = sp {
-                let bob_y = if g.prefs.fancy && !is_selected {
-                    -((g.t as f64 * 0.14 + ti as f64).cos().abs() * 0.22)
+                let (bob_x, bob_y) = if is_selected {
+                    (0.0, -0.22)
+                } else if g.prefs.fancy {
+                    (
+                        (g.t as f64 * 0.14 + ti as f64).sin() * 0.12,
+                        -((g.t as f64 * 0.14 + ti as f64).cos().abs() * 0.22),
+                    )
                 } else {
-                    0.0
+                    (0.0, 0.0)
                 };
                 let opts = BlitOpts {
                     brightness: if hover || is_selected { 1.15 } else { 1.0 },
@@ -1363,7 +1688,7 @@ fn render_full_bakery(
                 };
                 screen.blit_sprite(
                     &sp,
-                    sx as f64 + (tab_w as f64 - portrait_w) / 2.0,
+                    sx as f64 + (tab_w as f64 - portrait_w) / 2.0 + bob_x,
                     sy as f64 + bob_y,
                     &opts,
                 );
@@ -1417,7 +1742,7 @@ pub fn render_left_panel(
     }
 
     let cursors = &g.buildings[0];
-    if g.can_lumps() && cursors.amount > 0 {
+    if g.can_lumps() && cursors.amount > 0 && w >= 14 {
         let title = format!("{}lvl {}", if w >= 28 { "Cursor " } else { "" }, cursors.level);
         let bw = (title.len() as i32 + 2).min((w - 11).max(4));
         let left = x + w - bw - 1;
@@ -1452,6 +1777,9 @@ fn render_special_popup(
     sprites: &mut SpriteAtlas,
     rect: PanelRect,
 ) {
+    if rect.w < 8 || rect.h < 8 {
+        return;
+    }
     let minimal = screen.minimal;
     let is_dragon = g.special_tab == "dragon";
     let has_aura1 = is_dragon && g.dragon_level >= 5;
@@ -1527,7 +1855,11 @@ fn render_special_popup(
     bg_hit.barrier = true;
     screen.add_hit(bg_hit);
 
-    let (port_y, port_w, port_h) = if minimal { (py + 2, body_w, 1) } else { (py + 1, 8, 4) };
+    let (port_y, port_w, port_h) = if minimal {
+        (py + 2, body_w, 1)
+    } else {
+        (py + 1, (pop_w / 3).clamp(4, 8), 4)
+    };
     if !minimal {
         let port_sp = if is_dragon {
             sprites.get_dragon_frame(d_lv.pic as usize, port_w as f64, port_h as f64)
@@ -1553,7 +1885,7 @@ fn render_special_popup(
     let (info_x, info_w) = if minimal {
         (body_x, body_w)
     } else {
-        (px + port_w + 3, (pop_w - port_w - 5).max(10))
+        (px + port_w + 3, (pop_w - port_w - 5).max(4))
     };
 
     if is_dragon {
@@ -1589,25 +1921,7 @@ fn render_special_popup(
         if has_aura1 {
             let a1 = &DRAGON_AURAS[g.dragon_aura.min(DRAGON_AURAS.len() - 1)];
             let a1_w = if has_aura2 && !minimal { (body_w - 1) / 2 } else { body_w };
-            button(
-                screen,
-                state,
-                body_x,
-                row_y,
-                a1_w,
-                &format!("{} {}", if minimal { "1:" } else { "*" }, a1.name),
-                ButtonOpts {
-                    id: "dragonAura1".to_string(),
-                    z: 62,
-                    fg: Some(THEME.cyan),
-                    on_click: Some(HitAction::SelectDragonAura(0)),
-                    tooltip: Some(TooltipSource::Static(format!(
-                        "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change primary Dragon Aura.</small>",
-                        a1.name, a1.desc
-                    ))),
-                    ..Default::default()
-                },
-            );
+            draw_dragon_aura_slot(screen, state, sprites, body_x, row_y, a1_w, a1, 0, THEME.cyan);
             if has_aura2 {
                 let a2 = &DRAGON_AURAS[g.dragon_aura2.min(DRAGON_AURAS.len() - 1)];
                 let (a2_x, a2_w) = if minimal {
@@ -1616,25 +1930,7 @@ fn render_special_popup(
                 } else {
                     (body_x + a1_w + 1, (body_w - a1_w - 1).max(4))
                 };
-                button(
-                    screen,
-                    state,
-                    a2_x,
-                    row_y,
-                    a2_w,
-                    &format!("{} {}", if minimal { "2:" } else { "*" }, a2.name),
-                    ButtonOpts {
-                        id: "dragonAura2".to_string(),
-                        z: 62,
-                        fg: Some(THEME.purple),
-                        on_click: Some(HitAction::SelectDragonAura(1)),
-                        tooltip: Some(TooltipSource::Static(format!(
-                            "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change secondary Dragon Aura.</small>",
-                            a2.name, a2.desc
-                        ))),
-                        ..Default::default()
-                    },
-                );
+                draw_dragon_aura_slot(screen, state, sprites, a2_x, row_y, a2_w, a2, 1, THEME.purple);
             }
             row_y += if minimal { 1 } else { 2 };
         }

@@ -1,12 +1,10 @@
 //! Center column: navigation, news, building rows, minigames and menus.
 
-use std::collections::HashSet;
-
 use cookie_engine::data::{
     AchievPool, Pool, ACHIEVEMENTS, BUILDINGS, DRAGON_AURAS, DRAGON_LEVELS, GARDEN_PLANTS, MILKS,
     PANTHEON_GODS, SANTA_LEVELS, SEASONS, UPDATE_LOG, UPGRADES,
 };
-use cookie_engine::state::{now_ms, upgrade_id_by_name};
+use cookie_engine::state::upgrade_id_by_name;
 use cookie_engine::GameState;
 
 use crate::tui::richtext::{draw_rich_lines, parse_rich_html, strip_html};
@@ -17,6 +15,7 @@ use crate::tui::screen::{
 use crate::tui::sprites::SpriteAtlas;
 use crate::ui::helpers::{
     building_name, fmt, fmt_time, get_milk_visual, get_pending_prestige, milk_color, ASCENSION_MODES,
+    LANGS,
 };
 use crate::ui::menu_style::{
     banner, button, caption, crate_box_real, crate_icon_size, crate_size, divider_real, label_left,
@@ -57,6 +56,47 @@ pub fn lump_frames(g: &GameState, now: f64) -> LumpFrames {
     }
 }
 
+fn romanize(mut n: usize) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    const TABLE: &[(usize, &str)] = &[
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut out = String::new();
+    for &(val, sym) in TABLE {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    out
+}
+
+fn parse_quote_ticker(raw: &str) -> Option<(String, String)> {
+    let q_start = raw.find("<q>")?;
+    let q_end = raw[q_start + 3..].find("</q>")? + q_start + 3;
+    let quote = strip_html(&raw[q_start + 3..q_end])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sig = if let Some(s_start) = raw.find("<sig>") {
+        let s_end = raw[s_start + 5..]
+            .find("</sig>")
+            .map(|p| s_start + 5 + p)
+            .unwrap_or(raw.len());
+        strip_html(&raw[s_start + 5..s_end])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        String::new()
+    };
+    Some((quote, sig))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_panel_menu_button(
     screen: &mut ScreenBuffer,
@@ -74,7 +114,7 @@ fn draw_panel_menu_button(
     on_click: HitAction,
 ) {
     let lit = hover || active;
-    if screen.pixels.is_some() {
+    if !screen.minimal && screen.pixels.is_some() {
         // Real `panelMenu3.png` (200x192): rows 0/1 normal, rows 2/3 lit (`style.css:1424-1456`)
         let row = if lit { base_row + 2 } else { base_row };
         screen.draw_panel_menu_plank(sprites, x, y, w, h, col, row);
@@ -84,7 +124,7 @@ fn draw_panel_menu_button(
             y as f64 + 0.5,
             w as f64,
             label,
-            if lit { 0xffffff } else { 0xb5b5b5 },
+            if lit { 0xffffff } else { 0x999999 },
             if w >= 9 { 1.12 } else { 0.96 },
             1.0,
             true,
@@ -138,11 +178,12 @@ fn render_navigation(
             (options, "navPrefs", "prefs"), ("Stats", "navStats", "stats"),
             ("Info", "navLog", "log"), (legacy.as_str(), "navLegacy", ""),
         ];
-        let mut spare = w - 3 - actions.iter().map(|(s, _, _)| s.len() as i32).sum::<i32>();
+        let mut spare = (w - 3 - actions.iter().map(|(s, _, _)| s.len() as i32).sum::<i32>()).max(0);
         let mut left = x;
         for (i, (label, id, menu)) in actions.into_iter().enumerate() {
+            let rem_w = (x + w - left).max(1);
             let pad = spare / (4 - i as i32);
-            let width = label.len() as i32 + pad;
+            let width = (label.len() as i32 + pad).min(rem_w).max(1);
             let ascend = menu.is_empty();
             button(screen, state, left, cur_y, width, label, ButtonOpts {
                 id: id.into(),
@@ -317,21 +358,29 @@ pub fn render_middle_panel<F>(
     let right_x = tick_x + tick_w + 1;
 
     // Center News Ticker (`#commentsText` sits cleanly over `darkNoise.jpg` + `shadedBorders.png`,
-    // in `Merriweather-Black` white or `#ade000` Fortune green — exact `style.css:118, 1738-1795`)
+    // in `Merriweather-Black` white or `#ade000` Fortune green + inline `[29, 8]` sparkle — `style.css:118, 1738-1795`)
     let is_fortune = g
         .ticker_effect
         .as_ref()
-        .map(|(t, _)| t == "fortune")
+        .map(|(t, _)| t == "fortune" || t == "fortuneGC" || t == "fortuneCPS")
         .unwrap_or(false);
     let raw_ticker = if g.ticker.is_empty() {
         "You feel like making cookies. But nobody wants to eat your cookies."
     } else {
         g.ticker.as_str()
     };
-    let ticker_text: String = strip_html(raw_ticker)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let ticker_text: String = if let Some((quote, sig)) = parse_quote_ticker(raw_ticker) {
+        if sig.is_empty() {
+            format!("\"{quote}\"")
+        } else {
+            format!("\"{quote}\" — {sig}")
+        }
+    } else {
+        strip_html(raw_ticker)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let ticker_hover = mouse.x >= tick_x && mouse.x < tick_x + tick_w && mouse.y >= cur_y && mouse.y < cur_y + header_h;
     let tick_bg = if is_fortune {
         if ticker_hover { 0x1c5927 } else { 0x103818 }
@@ -350,23 +399,16 @@ pub fn render_middle_panel<F>(
 
     if screen.minimal || !has_px {
         screen.fill_rect(tick_x, cur_y, tick_w, header_h, ' ', tick_fg, Some(tick_bg), 0);
-    } else if is_fortune {
-        screen.paint_rgba_surface(
-            tick_x,
-            cur_y,
-            tick_w,
-            header_h,
-            "fortuneTint",
-            &BlitOpts::default(),
-            |_, _, _, _| [24, 96, 20, 75],
-        );
     }
 
-    let disp_text = if is_fortune {
+    let disp_text = if is_fortune && (screen.minimal || !has_px) {
         format!("* FORTUNE: {ticker_text} *")
     } else {
         ticker_text.clone()
     };
+    let fortune_icon_cells = if is_fortune && has_px && !screen.minimal && tick_w >= 8 { 2 } else { 0 };
+    let text_x = tick_x + fortune_icon_cells;
+    let text_w = (tick_w - fortune_icon_cells).max(1);
     let has_heralds = g.has("Heralds");
     let has_ticker_footer = pending > 0.0 || has_heralds;
     let max_tick_lines = if has_ticker_footer { header_h - 1 } else { header_h } as usize;
@@ -384,11 +426,11 @@ pub fn render_middle_panel<F>(
     } else {
         disp_text.as_str()
     };
-    let scale = if tick_w < 16 { 0.72 } else if tick_w < 28 { 0.80 } else { 1.0 };
+    let scale = if text_w < 16 { 0.72 } else if text_w < 28 { 0.80 } else { 1.0 };
     let serif_scale = scale * 0.94;
     // Wrap proportional Merriweather-Black text by actual measured pixel width so portrait mode never clips!
     let all_lines = if let Some(ref mut p) = screen.pixels {
-        let max_px = ((tick_w as f64 - 0.5) * p.cw as f64).max(p.cw as f64 * 4.0) as usize;
+        let max_px = ((text_w as f64 - 0.5) * p.cw as f64).max(p.cw as f64 * 4.0) as usize;
         let mut out: Vec<String> = Vec::new();
         let mut cur = String::new();
         for word in shown.split_whitespace() {
@@ -409,12 +451,12 @@ pub fn render_middle_panel<F>(
             out.push(cur);
         }
         if out.is_empty() {
-            wrap_text_lines(shown, (tick_w as usize).max(4), 64)
+            wrap_text_lines(shown, (text_w as usize).max(4), 64)
         } else {
             out
         }
     } else {
-        wrap_text_lines(shown, (tick_w as usize).max(4), 64)
+        wrap_text_lines(shown, (text_w as usize).max(4), 64)
     };
     let pages = all_lines.len().div_ceil(max_tick_lines.max(1)).max(1);
     let page = ((g.t.saturating_sub(state.ticker_start_t) as f64 / (3.0 * g.fps)).floor() as usize) % pages;
@@ -424,14 +466,31 @@ pub fn render_middle_panel<F>(
     let start_row = cur_y as f64 + (max_tick_lines as f64 - wrapped.len() as f64) / 2.0;
     let fade = (anim * 2.0 - 1.0).abs();
     screen.push_clip(tick_x, cur_y, tick_w, max_tick_lines as i32);
+    if fortune_icon_cells > 0 {
+        let icon_h = 1.0;
+        let icon_w = (icon_h / screen.cell_aspect().max(0.25)).clamp(1.2, 2.2);
+        if let Some(sp) = sprites.get_icon([29, 8], icon_w, icon_h) {
+            let iy = cur_y as f64 + (max_tick_lines as f64 - icon_h) * 0.5;
+            screen.blit_sprite(
+                &sp,
+                tick_x as f64,
+                iy,
+                &BlitOpts {
+                    brightness: if ticker_hover { 1.25 } else { 1.0 },
+                    alpha_scale: fade,
+                    ..Default::default()
+                },
+            );
+        }
+    }
     for (i, line) in wrapped.iter().enumerate() {
         let shift = if anim < 0.5 { -anim } else { 1.0 - anim };
         if has_px {
             caption(
                 screen,
-                tick_x as f64,
+                text_x as f64,
                 start_row + i as f64 + shift,
-                tick_w as f64,
+                text_w as f64,
                 line,
                 tick_fg,
                 scale * 0.94,
@@ -440,9 +499,9 @@ pub fn render_middle_panel<F>(
             );
         } else {
             screen.draw_centered(
-                tick_x,
+                text_x,
                 start_row.floor() as i32 + i as i32,
-                tick_w,
+                text_w,
                 line,
                 lerp_color(tick_bg, tick_fg, fade),
                 Some(tick_bg),
@@ -456,41 +515,54 @@ pub fn render_middle_panel<F>(
     let footer_y = cur_y + header_h - 1;
     let mut footer_x = tick_x;
     if has_heralds {
-        let h_val = g.heralds.round() as i64;
+        let h_val = g.heralds.floor() as i64;
         let h_lbl = h_val.to_string();
         let flag_w = if pending > 0.0 && tick_w < 13 { 1 } else { 3 };
-        let hw = (flag_w + h_lbl.len() as i32).min(tick_w - if pending > 0.0 { 3 } else { 0 });
+        let hw = (flag_w + h_lbl.len() as i32)
+            .min(tick_w - if pending > 0.0 { 3 } else { 0 })
+            .max(1);
         if screen.minimal {
             screen.draw_text(footer_x, footer_y, "H: ", THEME.pink, None, ATTR_BOLD, flag_w as usize);
         } else if let Some(flag) = sprites.get_full_sprite("heraldFlag.png", flag_w as f64, 1.0) {
             screen.blit_sprite(&flag, footer_x as f64, footer_y as f64, &BlitOpts::default());
         }
-        screen.draw_overlay_text((footer_x + flag_w) as f64, footer_y as f64, &h_lbl, THEME.pink, (hw - flag_w) as usize, 1.0);
+        if hw > flag_w {
+            screen.draw_overlay_text((footer_x + flag_w) as f64, footer_y as f64, &h_lbl, THEME.pink, (hw - flag_w) as usize, 1.0);
+        }
         let mut hhit = HitRegion::new("navHeralds", footer_x, footer_y, hw, 1, 19);
+        let born_note = if g.ascension_mode == 1 {
+            "<br><span class=\"warning\">You are in a <b>Born again</b> run, and are not currently benefiting from heralds.</span>"
+        } else {
+            ""
+        };
+        let eff_pct = if g.ascension_mode == 1 { 0 } else { h_val };
         hhit.tooltip = Some(TooltipSource::Static(format!(
-            "<div class=\"name\">Heralds ({h_val})</div><div class=\"line\"></div>Boosting CpS by <b>+{h_val}%</b>."
+            "<div class=\"name\">Heralds ({h_val})</div><div class=\"line\"></div><b>{h_val} herald{}</b> selflessly inspiring a boost in production for everyone: <b>+{eff_pct}% cookies per second</b>.{born_note}<div class=\"line\"></div><small>Every 100 current players on Steam generates <b>1 herald</b>, up to 100 heralds.</small>",
+            if h_val == 1 { "" } else { "s" }
         )));
         screen.add_hit(hhit);
         footer_x += hw;
     }
     if pending > 0.0 {
         let space = right_x - 1 - footer_x;
-        let full = fmt(g, pending, 0);
-        let number = if display_width(&full) as i32 + 1 <= space { full } else { format_compact_prestige(pending) };
-        let num_txt = format!("+{number}");
-        let nw = (display_width(&num_txt) as i32 + 3).min(space);
-        let nx = right_x - 1 - nw;
-        if has_px {
-            // REAL `.roundedPanel` (`bracketPanelLeftS.png` + `roundedPanelBGS.png` + `bracketPanelRightS.png`)
-            screen.draw_real_rounded_panel(sprites, nx as f64, footer_y as f64 - 0.1, nw as f64, 1.15);
-            caption(screen, (nx + 1) as f64, footer_y as f64, (nw - 2).max(1) as f64, &num_txt, 0xffffff, 0.88, 1.0, true);
-        } else {
-            screen.draw_centered(nx, footer_y, nw, &num_txt, THEME.text_bright, Some(0x163854), ATTR_BOLD);
+        if space >= 3 {
+            let full = fmt(g, pending, 0);
+            let number = if display_width(&full) as i32 + 1 <= space { full } else { format_compact_prestige(pending) };
+            let num_txt = format!("+{number}");
+            let nw = (display_width(&num_txt) as i32 + 3).min(space).max(3);
+            let nx = right_x - 1 - nw;
+            if has_px {
+                // REAL `.roundedPanel` (`bracketPanelLeftS.png` + `roundedPanelBGS.png` + `bracketPanelRightS.png`)
+                screen.draw_real_rounded_panel(sprites, nx as f64, footer_y as f64 - 0.1, nw as f64, 1.15);
+                caption(screen, (nx + 1) as f64, footer_y as f64, (nw - 2).max(1) as f64, &num_txt, 0xffffff, 0.88, 1.0, true);
+            } else {
+                screen.draw_centered(nx, footer_y, nw, &num_txt, THEME.text_bright, Some(0x163854), ATTR_BOLD);
+            }
+            let mut ahit = HitRegion::new("ascendNumberBadge", nx, footer_y, nw, 1, 19);
+            ahit.on_click = Some(HitAction::OpenAscendPrompt);
+            ahit.tooltip = Some(TooltipSource::Ascend);
+            screen.add_hit(ahit);
         }
-        let mut ahit = HitRegion::new("ascendNumberBadge", nx, footer_y, nw, 1, 19);
-        ahit.on_click = Some(HitAction::OpenAscendPrompt);
-        ahit.tooltip = Some(TooltipSource::Ascend);
-        screen.add_hit(ahit);
     }
 
     let mut thit = HitRegion::new("newsTicker", tick_x, cur_y, tick_w, max_tick_lines as i32, 18);
@@ -506,9 +578,9 @@ pub fn render_middle_panel<F>(
 
     // REAL `separatorBottom`: `panelHorizontal.png` + `panelGradientLeft.png` + `panelGradientRight.png`
     divider_real(screen, sprites, x, cur_y, w);
-    if g.can_lumps() {
+    if g.can_lumps() && g.ascension_mode != 1 {
         // REAL `#lumps` hangs right over the left end of the horizontal wood beam (`style.css:1589-1624`)
-        let now = now_ms();
+        let now = g.current_time_ms();
         let age = now - g.lump_t;
         let is_ripe = age >= g.lump_ripe_age;
         let is_mature = age >= g.lump_mature_age;
@@ -519,14 +591,17 @@ pub fn render_middle_panel<F>(
         } else {
             0x66ccff
         };
-        let lump_str = format!(
-            "{}{}",
-            fmt(g, g.lumps, 0),
-            if is_ripe { " RIPE!" } else { "" }
-        );
-        let label = if screen.minimal { format!(" Lumps: {lump_str} ") } else { lump_str };
+        let lump_num = fmt(g, g.lumps, 0);
+        let label = if screen.minimal {
+            format!(" Lumps: {lump_num}{} ", if is_ripe { " RIPE!" } else { "" })
+        } else {
+            lump_num
+        };
         let pad = if screen.minimal { 0 } else { 5 };
-        let lw = (display_width(&label) as i32 + pad).max(side_w).min(w - 2);
+        let lw = (display_width(&label) as i32 + pad)
+            .max(side_w)
+            .min((w - 2).max(1))
+            .max(1);
         let l_hover = over(state, x, cur_y, lw, 1);
         if screen.minimal {
             let bg = if l_hover { THEME.bg_hover } else { THEME.bg_button };
@@ -565,11 +640,22 @@ pub fn render_middle_panel<F>(
         }
         if !screen.minimal {
             let frames = lump_frames(g, now);
-            let brightness = if is_ripe || l_hover { 1.25 } else { 1.0 };
+            let pulse = if is_ripe && g.prefs.fancy {
+                1.18 + 0.12 * (g.t as f64 * 0.2).sin()
+            } else if is_ripe || l_hover {
+                1.25
+            } else {
+                1.0
+            };
+            let lump_ih = 1.1;
+            let lump_iw = (lump_ih / screen.cell_aspect().max(0.25)).clamp(1.4, 2.8);
+            let hover_shift = if l_hover { -0.10 } else { -0.05 };
             for (icon, alpha_scale) in [(frames.base, 1.0), (frames.next, frames.alpha)] {
-                if let Some(sp) = sprites.get_icon(icon, 2.2, 1.1) {
-                    screen.blit_sprite(&sp, (x + 1) as f64 - 0.2, cur_y as f64 - 0.05, &BlitOpts {
-                        brightness, alpha_scale, ..Default::default()
+                if let Some(sp) = sprites.get_icon(icon, lump_iw, lump_ih) {
+                    screen.blit_sprite(&sp, (x + 1) as f64 - 0.2, cur_y as f64 + hover_shift, &BlitOpts {
+                        brightness: pulse,
+                        alpha_scale,
+                        ..Default::default()
                     });
                 }
             }
@@ -760,6 +846,54 @@ fn ensure_diorama_pics(state: &mut UiState, g: &GameState, bid: usize, canvas_w:
     state.diorama_key[bid] = (g.seed.clone(), max_i, variant_mask);
 }
 
+const GRANDMA_NAMES: &[&str] = &[
+    "Granny", "Gusher", "Ethel", "Edna", "Doris", "Maud", "Hilda", "Gladys", "Michelle", "Michele",
+    "Phyllis", "Millicent", "Muriel", "Myrtle", "Mildred", "Mavis", "Helen", "Gloria", "Sheila",
+    "Betty", "Gertrude", "Agatha", "Beryl", "Agnes", "Pearl", "Precious", "Ruby", "Vera", "Bonnie",
+    "Ada", "Bunny", "Cookie", "Darling", "Gaga", "GamGam", "Memaw", "Mimsy", "Peanut", "Nana",
+    "Nan", "Tootsie", "Warty", "Stinky", "Heinous",
+];
+
+const CLONE_TITLES: &[&str] = &[
+    "Lil' $", "Mini-$", "$ the sequel", "Also $", "The Other $", "Revenge of $",
+    "The Return of $", "$ reborn", "$ in the flesh", "Attempt", "Experiment",
+];
+
+fn clone_label(g: &GameState, pic_id: usize) -> String {
+    let seed_base = if g.seed.is_empty() { "bakery" } else { g.seed.as_str() };
+    let mut th = seeded_hash(&format!("{seed_base} cloneTitle"));
+    let mode = (seeded_next(&mut th) * 3.0).floor() as usize % 3;
+    let mut ph = seeded_hash(&format!("{seed_base} clone {pic_id}"));
+    let r1 = seeded_next(&mut ph);
+    let r2 = seeded_next(&mut ph);
+    match mode {
+        0 => format!("Clone #{}", (r1 * 500.0).floor() as usize + pic_id * 500 + 1),
+        1 => format!("{} {}", g.bakery_name, romanize(pic_id + 2)),
+        _ => {
+            let tpl = CLONE_TITLES[(r2 * CLONE_TITLES.len() as f64).floor() as usize % CLONE_TITLES.len()];
+            if tpl.contains('$') {
+                tpl.replace('$', &g.bakery_name)
+            } else {
+                format!("{tpl} {}", pic_id + 1)
+            }
+        }
+    }
+}
+
+fn grandma_label(g: &GameState, obj_level: u32, pic_id: usize) -> (String, bool) {
+    let seed_base = if g.seed.is_empty() { "bakery" } else { g.seed.as_str() };
+    let mut gh = seeded_hash(&format!("{seed_base} {pic_id}"));
+    let years = ((g.current_time_ms() - 1_375_920_000_000.0) / (1000.0 * 60.0 * 60.0 * 24.0 * 365.0)).max(0.0);
+    let r_age = seeded_next(&mut gh);
+    let r_name = seeded_next(&mut gh);
+    let r_custom = seeded_next(&mut gh);
+    let r_num = seeded_next(&mut gh);
+    let name = GRANDMA_NAMES[(r_name * GRANDMA_NAMES.len() as f64).floor() as usize % GRANDMA_NAMES.len()];
+    let custom = g.prefs.custom_grandmas && r_custom < 0.2;
+    let age = (70.0 + (r_num * 30.0).floor() + years + r_age + obj_level as f64).floor() as u32;
+    (format!("{name}, age {age}"), custom)
+}
+
 fn render_building_diorama(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
@@ -772,8 +906,9 @@ fn render_building_diorama(
     let mouse = state.mouse;
     let obj = &g.buildings[bid];
     let spec = &BUILDING_ART[bid];
+    let inv_aspect = 1.0 / screen.cell_aspect().max(0.25);
 
-    let tile_w = diorama_h * 7 / 2;
+    let tile_w = (diorama_h as f64 * inv_aspect).round().max(1.0) as i32;
     if !spec.bg.is_empty() {
         if let Some(bg_sp) = sprites.get_full_sprite(spec.bg, tile_w as f64, diorama_h as f64) {
             let opts = BlitOpts {
@@ -794,22 +929,23 @@ fn render_building_diorama(
 
     if obj.amount > 0 {
         let scale = diorama_h as f64 / 128.0;
-        let canvas_w = (w as f64 / (2.0 * scale)).round();
+        let canvas_w = (w as f64 / (inv_aspect * scale)).round();
         ensure_diorama_pics(state, g, bid, canvas_w);
         let clone_sp = if bid == 19 {
-            sprites.get_clone(g, diorama_h as f64, (diorama_h as f64 / 2.0).ceil())
+            sprites.get_clone(g, (64.0 * scale * inv_aspect).round().max(2.0), (64.0 * scale).round().max(1.0))
         } else {
             None
         };
+        let mut hovered_info: Option<(usize, f64, f64, f64, usize)> = None;
         for pic in &state.diorama_pics[bid] {
             let (art_opt, sw, sh) = if let Some(ref csp) = clone_sp {
-                let sw = (64.0 * scale * 2.0).round().max(2.0);
+                let sw = (64.0 * scale * inv_aspect).round().max(2.0);
                 let sh = (64.0 * scale).round().max(1.0);
                 (Some(csp.clone()), sw, sh)
             } else if let Some(img) = sprites.load_image(&pic.pic) {
                 let fw = img.width / spec.frames.max(1);
                 let ih = img.height;
-                let sw = (fw as f64 * scale * 2.0).round().max(2.0);
+                let sw = (fw as f64 * scale * inv_aspect).round().max(2.0);
                 let sh = (ih as f64 * scale).round().max(1.0);
                 let sp = sprites.get_sprite(
                     &pic.pic,
@@ -825,21 +961,27 @@ fn render_building_diorama(
                 (None, 2.0, 1.0)
             };
             let Some(art) = art_opt else { continue };
-            let dx = x as f64 + pic.x * scale * 2.0;
+            let dx = x as f64 + pic.x * scale * inv_aspect;
             let dy = y as f64 + pic.y * scale;
             let hover = (mouse.x as f64) >= dx
                 && (mouse.x as f64) < dx + sw
                 && (mouse.y as f64) >= dy
                 && (mouse.y as f64) < dy + sh;
-            let bob = if hover && g.prefs.fancy && (bid == 1 || bid == 19) {
-                (g.t as f64 * 0.5).sin() * 0.15
+            if hover && (bid == 1 || bid == 19) {
+                hovered_info = Some((pic.id, pic.x, dx, sw, state.diorama_pics[bid].len()));
+            }
+            let (jx, jy) = if hover && g.prefs.fancy && bid == 1 {
+                let ph = g.t as f64 * 1.7 + pic.id as f64;
+                (ph.sin() * 0.14, (ph * 1.3).cos() * 0.10)
+            } else if hover && g.prefs.fancy && bid == 19 {
+                (0.0, (g.t as f64 * 0.5).sin() * 0.15)
             } else {
-                0.0
+                (0.0, 0.0)
             };
             screen.blit_sprite(
                 &art,
-                dx,
-                dy + bob,
+                dx + jx,
+                dy + jy,
                 &BlitOpts {
                     brightness: if hover { 1.22 } else { 1.0 },
                     ..Default::default()
@@ -850,16 +992,49 @@ fn render_building_diorama(
                     format!("elf-{}", pic.id),
                     dx.round() as i32,
                     dy.round() as i32,
-                    sw as i32,
-                    sh as i32,
+                    (sw as i32).max(1),
+                    (sh as i32).max(1),
                     13,
                 );
                 ehit.on_click = Some(HitAction::WinElfGrandma);
                 screen.add_hit(ehit);
             }
         }
+        if let Some((pic_id, raw_px, dx, sw, _)) = hovered_info {
+            if bid == 19 {
+                // REAL `youLight.png` (42x128) spotlight beam on hovered clone (`main.js:8419`)
+                let light_w = (42.0 * scale * inv_aspect).round().max(2.0);
+                let lx = x as f64 + (raw_px + 11.0) * scale * inv_aspect;
+                if let Some(lsp) = sprites.get_full_sprite("youLight.png", light_w, diorama_h as f64) {
+                    screen.blit_sprite(&lsp, lx, y as f64, &BlitOpts::default());
+                }
+                if screen.pixels.is_some() {
+                    let lbl = clone_label(g, pic_id);
+                    let lw = (display_width(&lbl) as f64 + 2.0).clamp(10.0, w as f64);
+                    let tx = (dx + sw * 0.5 - lw * 0.5).clamp(x as f64, (x + w) as f64 - lw);
+                    caption(screen, tx, y as f64 + 0.05, lw, &lbl, 0xffffff, 0.78, 1.0, true);
+                }
+            } else if bid == 1 && screen.pixels.is_some() {
+                let (lbl, is_custom) = grandma_label(g, obj.level, pic_id);
+                let lw = (display_width(&lbl) as i32 + 2).clamp(10, w.max(10));
+                let tx = (dx + sw * 0.5 - lw as f64 * 0.5)
+                    .round()
+                    .clamp(x as f64, (x + w - lw).max(x) as f64) as i32;
+                screen.paint_rgba_surface(tx, y, lw.min(w), 1, "grandmaTag", &BlitOpts::default(), |_, _, _, _| [0, 0, 0, 175]);
+                caption(
+                    screen,
+                    tx as f64,
+                    y as f64,
+                    lw.min(w) as f64,
+                    &lbl,
+                    if is_custom { 0xffffff } else { 0xcfcfcf },
+                    0.78,
+                    1.0,
+                    true,
+                );
+            }
+        }
     }
-
 }
 
 fn render_building_summary(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, bid: usize, rect: PanelRect) {
@@ -909,60 +1084,62 @@ fn render_building_row(
     let controls_y = y + h - 1;
     let bar_bg = 0x101010;
     let mut rbx = x + w - 1;
-    let customize = bid == 19 && obj.amount > 0;
-    let controls_x = x + 1 + if customize { 12 } else { 0 };
+    let customize = bid == 19 && obj.amount > 0 && (!screen.minimal || h >= 2);
+    let controls_x = x + 1 + if customize { 12.min((w - 2).max(1)) } else { 0 };
     let mute_space = if g.prefs.extra_buttons { 4 } else { 0 };
 
-    if g.can_lumps() {
+    if g.can_lumps() && g.ascension_mode != 1 {
         let cost = (obj.level + 1) as f64;
         let can_lv = g.lumps >= cost;
         let space = rbx - controls_x - mute_space;
-        let has_px_arrow = !screen.minimal && screen.pixels.is_some() && space >= 9;
-        let lv_label = if space < 7 {
-            format!("Lv{}", obj.level)
-        } else if has_px_arrow {
-            format!("lvl {}   ", obj.level)
-        } else {
-            format!("lvl {}", obj.level)
-        };
-        let lw = (lv_label.len() as i32 + 2).min(space);
-        rbx -= lw;
-        let lv_hover = mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + lw;
-        screen.draw_overlay_button(
-            rbx,
-            controls_y,
-            lw,
-            &lv_label,
-            if can_lv { THEME.lump } else { 0xc5bdb6 },
-            bar_bg,
-            lv_hover,
-            !can_lv,
-            format!("lvlBld-{bid}"),
-            18,
-            Some(HitAction::LevelUpBuilding(bid)),
-            Some(TooltipSource::BuildingLevel(bid)),
-        );
-        // REAL `levelUp.png` (33x19) arrow icon on the right side of `.productLevel` (`style.css:2609-2624`)
-        if has_px_arrow {
-            screen.draw_stretched_tex(
-                sprites,
-                "levelUp.png",
-                (rbx + lw - 4) as f64 + 0.5,
-                controls_y as f64 + 0.08,
-                3.2,
-                0.92,
-                &BlitOpts {
-                    alpha_scale: if lv_hover { 1.0 } else if can_lv { 0.85 } else { 0.45 },
-                    ..Default::default()
-                },
+        if space >= 3 {
+            let has_px_arrow = !screen.minimal && screen.pixels.is_some() && space >= 9;
+            let lv_label = if space < 7 {
+                format!("Lv{}", obj.level)
+            } else if has_px_arrow {
+                format!("lvl {}   ", obj.level)
+            } else {
+                format!("lvl {}", obj.level)
+            };
+            let lw = (lv_label.len() as i32 + 2).min(space).max(3);
+            rbx -= lw;
+            let lv_hover = mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + lw;
+            screen.draw_overlay_button(
+                rbx,
+                controls_y,
+                lw,
+                &lv_label,
+                if can_lv { THEME.lump } else { 0xc5bdb6 },
+                bar_bg,
+                lv_hover,
+                !can_lv,
+                format!("lvlBld-{bid}"),
+                18,
+                Some(HitAction::LevelUpBuilding(bid)),
+                Some(TooltipSource::BuildingLevel(bid)),
             );
+            // REAL `levelUp.png` (33x19) arrow icon on the right side of `.productLevel` (`style.css:2609-2624`)
+            if has_px_arrow {
+                screen.draw_stretched_tex(
+                    sprites,
+                    "levelUp.png",
+                    (rbx + lw - 4) as f64 + 0.5,
+                    controls_y as f64 + 0.08,
+                    3.2,
+                    0.92,
+                    &BlitOpts {
+                        alpha_scale: if lv_hover { 1.0 } else if can_lv { 0.85 } else { 0.45 },
+                        ..Default::default()
+                    },
+                );
+            }
+            rbx -= 1;
         }
-        rbx -= 1;
     }
 
     if !def.minigame_name.is_empty() && g.is_minigame_ready(bid) && g.ascension_mode != 1 {
         let is_open = state.open_minigame.as_deref() == Some(def.name);
-        let short_mg = if def.name == "Bank" {
+        let short_mg = if def.name == "Bank" && w < 48 {
             "Market"
         } else {
             def.minigame_name
@@ -974,26 +1151,29 @@ fn render_building_row(
         } else {
             format!("View {short_mg}")
         };
-        let mw = (display_width(&m_label) as i32 + 2).min(rbx - controls_x - mute_space);
-        rbx -= mw;
-        screen.draw_overlay_button(
-            rbx,
-            controls_y,
-            mw,
-            &m_label,
-            THEME.cyan,
-            if is_open { 0x1e3d52 } else { bar_bg },
-            mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + mw,
-            false,
-            format!("openMg-{bid}"),
-            18,
-            Some(HitAction::ToggleMinigame(def.name.to_string())),
-            None,
-        );
-        rbx -= 1;
+        let space = rbx - controls_x - mute_space;
+        if space >= 3 {
+            let mw = (display_width(&m_label) as i32 + 2).min(space).max(3);
+            rbx -= mw;
+            screen.draw_overlay_button(
+                rbx,
+                controls_y,
+                mw,
+                &m_label,
+                THEME.cyan,
+                if is_open { 0x1e3d52 } else { bar_bg },
+                mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + mw,
+                false,
+                format!("openMg-{bid}"),
+                18,
+                Some(HitAction::ToggleMinigame(def.name.to_string())),
+                None,
+            );
+            rbx -= 1;
+        }
     }
 
-    if g.prefs.extra_buttons {
+    if g.prefs.extra_buttons && rbx - controls_x >= 3 {
         let mw = if rbx - controls_x < 6 { 3 } else { 6 };
         rbx -= mw;
         screen.draw_overlay_button(
@@ -1008,12 +1188,68 @@ fn render_building_row(
             format!("muteBld-{bid}"),
             18,
             Some(HitAction::MuteBuilding(bid, true)),
-            Some(TooltipSource::Static("Mute this building".to_string())),
+            Some(TooltipSource::Static("<b>Mute</b><br>(Minimize this building)".to_string())),
         );
+        rbx -= 1;
+    }
+
+    // REAL `productDragonBoost` (`[30, 12]` icon) when `Supreme Intellect` dragon aura is active (`main.js:8189-8212`)
+    if !def.minigame_name.is_empty()
+        && g.is_minigame_ready(bid)
+        && g.ascension_mode != 1
+        && g.has_aura("Supreme Intellect")
+        && rbx - controls_x >= 3
+    {
+        let dw = 3;
+        rbx -= dw;
+        let d_hover = mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + dw;
+        let si_mult = g.aura_mult("Supreme Intellect");
+        let boost_desc = match bid {
+            2 => format!("Garden plants age and mutate <b>{}%</b> faster.", (5.0 * si_mult).round() as i32),
+            5 => "The stock market is more chaotic.".to_string(),
+            6 => "The jade slot behaves as a ruby slot and the ruby slot behaves as a diamond slot.".to_string(),
+            7 => {
+                let p = (10.0 * si_mult).round() as i32;
+                format!("Grimoire spells are <b>{p}%</b> cheaper but fail <b>{p}%</b> more.")
+            }
+            _ => String::new(),
+        };
+        if !boost_desc.is_empty() {
+            screen.draw_overlay_button(
+                rbx,
+                controls_y,
+                dw,
+                if screen.minimal { "D" } else { " " },
+                THEME.amber,
+                bar_bg,
+                d_hover,
+                false,
+                format!("dragonBoost-{bid}"),
+                18,
+                None,
+                Some(TooltipSource::Static(format!(
+                    "<div class=\"name\">Supreme Intellect</div><div class=\"line\"></div>{boost_desc}"
+                ))),
+            );
+            if !screen.minimal {
+                let iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                if let Some(sp) = sprites.get_icon([30, 12], iw, 1.0) {
+                    screen.blit_sprite(
+                        &sp,
+                        rbx as f64 + (dw as f64 - iw) * 0.5,
+                        controls_y as f64,
+                        &BlitOpts {
+                            brightness: if d_hover { 1.25 } else { 1.0 },
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
     }
 
     if customize {
-        let cw = 11;
+        let cw = 11.min((w - 2).max(1));
         screen.draw_overlay_button(
             x + 1,
             controls_y,
@@ -1074,12 +1310,13 @@ fn render_buildings_and_minigames<F>(
         screen.fill_rect(x, cur_y, w, rows_needed, ' ', THEME.text_muted, Some(m_bg), 0);
         if !screen.minimal && screen.pixels.is_some() {
             screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, cur_y, w, rows_needed, 0, 0, 0.0, None);
-            label_left(screen, (x + 1) as f64, cur_y as f64, 6.0, "Muted", 0xaaaaaa, 0.82, 1.0, false, true);
+            label_left(screen, (x + 1) as f64, cur_y as f64, 6.0, "Muted:", 0xaaaaaa, 0.82, 1.0, false, true);
         } else {
-            screen.draw_text(x + 1, cur_y, "Muted", THEME.text_muted, Some(m_bg), 0, 6);
+            screen.draw_text(x + 1, cur_y, "Muted:", THEME.text_muted, Some(m_bg), 0, 6);
         }
         let mouse = state.mouse;
         let business = g.season == "fools";
+        let mute_iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.4, 2.6);
         for (i, &bid) in muted.iter().enumerate() {
             let mx = x + 7 + (i % cols) as i32 * 3;
             let my = cur_y + (i / cols) as i32;
@@ -1091,10 +1328,10 @@ fn render_buildings_and_minigames<F>(
                 let short: String = name.chars().take(2).collect();
                 let bg = if hover { THEME.bg_hover } else { m_bg };
                 screen.draw_text(mx, my, &short, THEME.cyan, Some(bg), ATTR_BOLD, 2);
-            } else if let Some(icon) = sprites.get_building_icon(icon_row, false, 2.0, 1.0, business) {
+            } else if let Some(icon) = sprites.get_building_icon(icon_row, false, mute_iw, 1.0, business) {
                 screen.blit_sprite(
                     &icon,
-                    mx as f64,
+                    mx as f64 + (3.0 - mute_iw) * 0.5,
                     my as f64,
                     &BlitOpts {
                         brightness: if hover { 1.6 } else { 1.0 },
@@ -1108,6 +1345,10 @@ fn render_buildings_and_minigames<F>(
             screen.add_hit(mhit);
         }
         cur_y += rows_needed;
+        if !screen.minimal && y + h - cur_y >= 5 {
+            divider_real(screen, sprites, x, cur_y, w);
+            cur_y += 1;
+        }
     }
 
     let avail_h = y + h - cur_y;
@@ -1330,10 +1571,25 @@ fn render_options_menu(
     }
     add_buttons(&mut rows, file_btns);
 
+    let cur_lang_name = LANGS
+        .iter()
+        .find(|(code, _)| *code == state.lang_code)
+        .map(|(_, name)| *name)
+        .unwrap_or("English");
     add_buttons(
         &mut rows,
         vec![
-            OptBtn { label: "Change language".into(), fg: MENU.ink, disabled: false, primary: false, danger: false, action: HitAction::ShowLangSelection, tooltip: None },
+            OptBtn {
+                label: format!("Language: {cur_lang_name}"),
+                fg: MENU.ink,
+                disabled: false,
+                primary: false,
+                danger: false,
+                action: HitAction::ShowLangSelection,
+                tooltip: Some(TooltipSource::Static(format!(
+                    "<div class=\"name\">Change language</div><div class=\"line\"></div>Current: <b>{cur_lang_name}</b>"
+                ))),
+            },
             OptBtn { label: "Check mod data".into(), fg: MENU.ink, disabled: false, primary: false, danger: false, action: HitAction::CheckModData, tooltip: None },
             OptBtn { label: "Hotkeys (?)".into(), fg: MENU.ink, disabled: false, primary: false, danger: false, action: HitAction::ToggleHelp, tooltip: None },
         ],
@@ -1343,30 +1599,30 @@ fn render_options_menu(
     rows.push(OptRow::Header { text: "Audio".into(), anchor: Some("audio") });
     rows.push(OptRow::Volume);
     rows.push(OptRow::VolumeMusic);
-    rows.push(OptRow::Toggle { pref_key: "bgMusic", label: "Background Music", desc: "C418 Cookie Clicker soundtrack", invert: false, on: g.prefs.bg_music });
-    rows.push(OptRow::Toggle { pref_key: "cookiesound", label: "Alt cookie sound", desc: "Alternate click sound style", invert: false, on: g.prefs.cookiesound });
+    rows.push(OptRow::Toggle { pref_key: "bgMusic", label: "Music in background", desc: "Music keeps playing when unfocused", invert: false, on: g.prefs.bg_music });
+    rows.push(OptRow::Toggle { pref_key: "cookiesound", label: "Alt cookie sound", desc: "How your cookie sounds when clicked", invert: false, on: g.prefs.cookiesound });
 
     rows.push(OptRow::Header { text: "Display".into(), anchor: Some("view") });
     rows.push(OptRow::Display);
     rows.push(OptRow::Resolution);
-    rows.push(OptRow::Toggle { pref_key: "fancy", label: "Fancy graphics", desc: "Sunburst rays, cookie shadow & animations", invert: false, on: g.prefs.fancy });
-    rows.push(OptRow::Toggle { pref_key: "particles", label: "Particles", desc: "Cookie rain & click crumbs", invert: false, on: g.prefs.particles });
-    rows.push(OptRow::Toggle { pref_key: "numbers", label: "Numbers", desc: "Floating +N numbers on cookie clicks", invert: false, on: g.prefs.numbers });
-    rows.push(OptRow::Toggle { pref_key: "milk", label: "Milk", desc: "Rising milk waves at bottom of cookie pane", invert: false, on: g.prefs.milk });
-    rows.push(OptRow::Toggle { pref_key: "cursors", label: "Cursors", desc: "Orbiting ring of cursors around cookie", invert: false, on: g.prefs.cursors });
-    rows.push(OptRow::Toggle { pref_key: "wobbly", label: "Wobbly cookie", desc: "Spring-physics cookie squish & bounce", invert: false, on: g.prefs.wobbly });
-    rows.push(OptRow::Toggle { pref_key: "crates", label: "Icon crates", desc: "Framed icon boxes in Stats", invert: false, on: g.prefs.crates });
-    rows.push(OptRow::Toggle { pref_key: "monospace", label: "Native counter", desc: "Use the terminal font for the High mode counter", invert: false, on: g.prefs.monospace });
+    rows.push(OptRow::Toggle { pref_key: "fancy", label: "Fancy graphics", desc: "Visual improvements; disable for speed", invert: false, on: g.prefs.fancy });
+    rows.push(OptRow::Toggle { pref_key: "particles", label: "Particles", desc: "Cookies falling down, click crumbs", invert: false, on: g.prefs.particles });
+    rows.push(OptRow::Toggle { pref_key: "numbers", label: "Numbers", desc: "Numbers that pop up on cookie clicks", invert: false, on: g.prefs.numbers });
+    rows.push(OptRow::Toggle { pref_key: "milk", label: "Milk", desc: "Only appears with enough achievements", invert: false, on: g.prefs.milk });
+    rows.push(OptRow::Toggle { pref_key: "cursors", label: "Cursors", desc: "Visual display of your cursors", invert: false, on: g.prefs.cursors });
+    rows.push(OptRow::Toggle { pref_key: "wobbly", label: "Wobbly cookie", desc: "Your cookie reacts when you click it", invert: false, on: g.prefs.wobbly });
+    rows.push(OptRow::Toggle { pref_key: "crates", label: "Icon crates", desc: "Boxes around icons in Stats", invert: false, on: g.prefs.crates });
+    rows.push(OptRow::Toggle { pref_key: "monospace", label: "Alt font", desc: "Display cookies in monospace/alt font", invert: false, on: g.prefs.monospace });
     rows.push(OptRow::Toggle { pref_key: "format", label: "Short numbers", desc: "Shorten big numbers (million, billion...)", invert: true, on: !g.prefs.format });
 
     rows.push(OptRow::Header { text: "Gameplay".into(), anchor: Some("play") });
-    rows.push(OptRow::Toggle { pref_key: "notifs", label: "Fast notes", desc: "Notifications disappear faster", invert: false, on: g.prefs.notifs });
-    rows.push(OptRow::Toggle { pref_key: "warn", label: "Confirm quit", desc: "Ask before saving and quitting with Q", invert: false, on: g.prefs.warn });
-    rows.push(OptRow::Toggle { pref_key: "extraButtons", label: "Extra buttons", desc: "Show Mute buttons on building dioramas", invert: false, on: g.prefs.extra_buttons });
+    rows.push(OptRow::Toggle { pref_key: "notifs", label: "Fast notes", desc: "Notifications disappear much faster", invert: false, on: g.prefs.notifs });
+    rows.push(OptRow::Toggle { pref_key: "warn", label: "Closing warning", desc: "Ask to confirm before quitting", invert: false, on: g.prefs.warn });
+    rows.push(OptRow::Toggle { pref_key: "extraButtons", label: "Extra buttons", desc: "Add options on buildings like Mute", invert: false, on: g.prefs.extra_buttons });
     rows.push(OptRow::Toggle { pref_key: "askLumps", label: "Lump confirmation", desc: "Confirm before spending sugar lumps", invert: false, on: g.prefs.ask_lumps });
     rows.push(OptRow::Toggle { pref_key: "customGrandmas", label: "Custom grandmas", desc: "Patreon supporter grandma names", invert: false, on: g.prefs.custom_grandmas });
     rows.push(OptRow::Toggle { pref_key: "notScary", label: "Scary stuff", desc: "Toggle scary grandmapocalypse visuals", invert: true, on: !g.prefs.not_scary });
-    rows.push(OptRow::Toggle { pref_key: "timeout", label: "Sleep mode timeout", desc: "Sleep mode offline production when inactive", invert: false, on: g.prefs.timeout });
+    rows.push(OptRow::Toggle { pref_key: "timeout", label: "Sleep mode timeout", desc: "Offline CpS kicks in when inactive", invert: false, on: g.prefs.timeout });
     rows.push(OptRow::Toggle { pref_key: "autosave", label: "Autosave", desc: "Save automatically every 60 seconds", invert: false, on: g.prefs.autosave });
     rows.push(OptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "Show the backup reminder when due", invert: false, on: g.prefs.show_backup_warning });
 
@@ -1400,12 +1656,26 @@ fn render_options_menu(
 
     if g.has("Wrapping paper") && g.ascension_mode == 0 {
         rows.push(OptRow::Header { text: "Gifts".into(), anchor: None });
-        let can_gift = g.cookies >= 1e9 && g.has_buff("Gifted out").is_none();
+        let gifted_out = g.has_buff("Gifted out").is_some();
+        let can_gift = g.cookies >= 1e9 && !gifted_out;
+        let gift_tip = |title: &str| {
+            let mut s = format!("<b>{title}</b>");
+            if gifted_out {
+                s.push_str("<br>You've already sent or redeemed a gift recently.");
+            }
+            if g.cookies < 1e9 {
+                s.push_str(&format!(
+                    "<br>You need at least {} cookies in bank to send and receive gifts.",
+                    fmt(g, 1e9, 0)
+                ));
+            }
+            Some(TooltipSource::Static(s))
+        };
         add_buttons(
             &mut rows,
             vec![
-                OptBtn { label: "Send a gift".into(), fg: if can_gift { THEME.pink } else { THEME.text_dim }, disabled: !can_gift, primary: false, danger: false, action: HitAction::OpenGiftSend, tooltip: None },
-                OptBtn { label: "Redeem a gift".into(), fg: if can_gift { MENU.green } else { THEME.text_dim }, disabled: !can_gift, primary: false, danger: false, action: HitAction::OpenGiftRedeem, tooltip: None },
+                OptBtn { label: "Send a gift".into(), fg: if can_gift { THEME.pink } else { THEME.text_dim }, disabled: !can_gift, primary: false, danger: false, action: HitAction::OpenGiftSend, tooltip: gift_tip("Send a gift") },
+                OptBtn { label: "Redeem a gift".into(), fg: if can_gift { MENU.green } else { THEME.text_dim }, disabled: !can_gift, primary: false, danger: false, action: HitAction::OpenGiftRedeem, tooltip: gift_tip("Redeem a gift") },
             ],
         );
     }
@@ -1748,7 +2018,7 @@ fn render_stats_menu(
     ];
     tabs(screen, state, x, y + 2, w, &choices, &sub_tab, "statsTab-", false);
 
-    let body = PanelRect { x, y: y + 3, w, h: (h - 3).max(4) };
+    let body = PanelRect { x, y: y + 3, w, h: (h - 3).max(1) };
     match sub_tab.as_str() {
         "upgrades" => render_stats_crate_grid(screen, state, g, sprites, body, true),
         "achievs" => render_stats_crate_grid(screen, state, g, sprites, body, false),
@@ -1801,41 +2071,57 @@ fn render_stats_overview(
         }
     };
 
-    let now = now_ms();
+    let now = g.current_time_ms();
     let time_in_secs = ((now - g.start_date) / 1000.0).max(0.0);
     let full_secs = ((now - g.full_date) / 1000.0).max(0.0);
     let drop_mult = g.drop_rate_mult();
     let heavenly_mult = g.get_heavenly_multiplier();
 
-    lines.push(StatLine::Sec("Bakery"));
+    lines.push(StatLine::Sec("General"));
     add_stat(
         &mut lines,
-        "In bank",
+        "Cookies in bank",
         fmt(g, g.cookies, 0),
         if !g.has_achiev("Tiny cookie") { Some("tinyCookie") } else { None },
         MENU.ink,
     );
-    add_stat(&mut lines, "Baked this run", fmt(g, g.cookies_earned, 0), None, MENU.ink);
-    add_stat(&mut lines, "Baked all time", fmt(g, g.cookies_earned + g.cookies_reset, 0), None, MENU.ink);
+    add_stat(&mut lines, "Baked (this ascension)", fmt(g, g.cookies_earned, 0), None, MENU.ink);
+    add_stat(&mut lines, "Baked (all time)", fmt(g, g.cookies_earned + g.cookies_reset, 0), None, MENU.ink);
     if g.cookies_reset > 0.0 {
-        add_stat(&mut lines, "Forfeited", fmt(g, g.cookies_reset, 0), None, MENU.ink);
+        add_stat(&mut lines, "Forfeited by ascending", fmt(g, g.cookies_reset, 0), None, MENU.ink);
     }
-    add_stat(&mut lines, "Run started:", format!("{} ago", fmt_time(g, time_in_secs * g.fps)), None, MENU.ink);
-    add_stat(&mut lines, "Legacy started:", format!("{} ago ({} ascensions)", fmt_time(g, full_secs * g.fps), g.resets), None, MENU.ink);
+    if g.resets > 0 {
+        let full_str = if g.full_date == 0.0 {
+            "a long while ago".to_string()
+        } else if full_secs < 1.0 {
+            "just now".to_string()
+        } else {
+            format!("{} ago", fmt_time(g, full_secs * g.fps))
+        };
+        add_stat(
+            &mut lines,
+            "Legacy started:",
+            format!("{full_str}, with {} ascension{}", fmt(g, g.resets as f64, 0), if g.resets == 1 { "" } else { "s" }),
+            None,
+            MENU.ink,
+        );
+    }
+    let start_str = if time_in_secs < 1.0 {
+        "just now".to_string()
+    } else {
+        format!("{} ago", fmt_time(g, time_in_secs * g.fps))
+    };
+    add_stat(&mut lines, "Run started:", start_str, None, MENU.ink);
     add_stat(&mut lines, "Buildings owned:", fmt(g, g.buildings_owned as f64, 0), None, MENU.ink);
     let cps_extra = if g.cps_sucked > 0.0 {
-        let wpct = g.cps_sucked * 100.0;
-        if (wpct - wpct.round()).abs() >= 0.05 {
-            format!(" (withered: {wpct:.1}%)")
-        } else {
-            format!(" (withered: {}%)", wpct.round() as i32)
-        }
+        let wpct = (g.cps_sucked * 100.0).round();
+        format!(" (withered: {}%)", fmt(g, wpct, 0))
     } else {
         String::new()
     };
     add_stat(
         &mut lines,
-        "Per second",
+        "Cookies per second",
         format!("{} (mult: {}%){cps_extra}", fmt(g, g.cookies_ps, 1), fmt(g, (g.global_cps_mult * 100.0).round(), 0)),
         None,
         if g.cps_sucked > 0.0 { THEME.red } else { THEME.text_bright },
@@ -1847,21 +2133,18 @@ fn render_stats_overview(
         None,
         MENU.ink,
     );
-    add_stat(&mut lines, "Per click", fmt(g, g.computed_mouse_cps, 1), None, MENU.ink);
+    add_stat(&mut lines, "Cookies per click", fmt(g, g.computed_mouse_cps, 1), None, MENU.ink);
     add_stat(&mut lines, "Cookie clicks:", fmt(g, g.cookie_clicks as f64, 0), None, MENU.ink);
-    add_stat(&mut lines, "Handmade", fmt(g, g.handmade_cookies, 0), None, MENU.ink);
+    add_stat(&mut lines, "Hand-made cookies:", fmt(g, g.handmade_cookies, 0), None, MENU.ink);
     add_stat(
         &mut lines,
-        "Golden clicks",
+        "Golden cookie clicks",
         format!("{} (all time: {})", fmt(g, g.golden_clicks_local as f64, 0), fmt(g, g.golden_clicks as f64, 0)),
         None,
         MENU.ink,
     );
-    if g.missed_golden_clicks > 0 {
-        add_stat(&mut lines, "Missed golden cookies:", fmt(g, g.missed_golden_clicks as f64, 0), None, MENU.ink);
-    }
     if (drop_mult - 1.0).abs() > 1e-6 {
-        add_stat(&mut lines, "Random drops", format!("x{}", fmt(g, drop_mult, 2)), None, MENU.ink);
+        add_stat(&mut lines, "Random drop mult:", format!("x{}", fmt(g, drop_mult, 2)), None, MENU.ink);
     }
     if g.cookies_sent > 0 || g.cookies_received > 0 {
         add_stat(
@@ -1872,52 +2155,203 @@ fn render_stats_overview(
             MENU.ink,
         );
     }
+    add_stat(&mut lines, "Running version:", format!("v. {}", g.version), None, MENU.ink);
 
-    lines.push(StatLine::Sec("Prestige"));
-    add_stat(
-        &mut lines,
-        "Prestige level:",
-        format!(
-            "{} ({}% potential, +{}% CpS)",
-            fmt(g, g.prestige, 0),
-            fmt(g, heavenly_mult * 100.0, 1),
-            fmt(g, g.prestige * g.heavenly_power * heavenly_mult, 1)
-        ),
-        None,
-        THEME.heavenly,
-    );
-    add_stat(
-        &mut lines,
-        "Heavenly chips:",
-        format!("{} (spent: {})", fmt(g, g.heavenly_chips, 0), fmt(g, g.heavenly_chips_spent, 0)),
-        None,
-        MENU.ink,
-    );
-    if totals.prestige_owned > 0 || g.prestige > 0.0 {
+    let per_strip = ((w - 12) / 3).max(1) as usize;
+    let wrath_label = match g.elder_wrath {
+        1 => "awoken",
+        2 => "displeased",
+        3 => "angered",
+        _ if g.pledges > 0 => "appeased",
+        _ => "",
+    };
+    let has_special = g.resets > 0
+        || !g.season.is_empty()
+        || g.research_t > 0.0
+        || !wrath_label.is_empty()
+        || g.pledge_t > 0.0
+        || g.wrinklers_popped > 0
+        || g.reindeer_clicked > 0
+        || (g.can_lumps() && g.lumps_total > -1.0)
+        || g.has("A festive hat")
+        || g.has("A crumbly egg")
+        || g.is_minigame_ready(2)
+        || g.is_minigame_ready(5)
+        || g.is_minigame_ready(6)
+        || g.is_minigame_ready(7);
+
+    if has_special {
+        lines.push(StatLine::Sec("Special"));
+        if g.resets > 0 {
+            if let Some((mname, _)) = ASCENSION_MODES.get(g.ascension_mode as usize) {
+                add_stat(&mut lines, "Challenge mode:", (*mname).to_string(), None, MENU.ink);
+            }
+        }
+        if !g.season.is_empty() {
+            let s_name = SEASONS
+                .iter()
+                .find(|s| s.key == g.season)
+                .map(|s| s.name)
+                .unwrap_or(g.season.as_str());
+            let s_rem = if g.season_t > 0.0 {
+                format!(" ({} remaining)", fmt_time(g, g.season_t))
+            } else {
+                String::new()
+            };
+            add_stat(&mut lines, "Seasonal event:", format!("{s_name}{s_rem}"), None, MENU.ink);
+            if g.season == "fools" {
+                add_stat(&mut lines, "Money made from cookies:", format!("{} cookie dollars", fmt(g, g.cookies_earned * 0.08, 2)), None, MENU.ink);
+                if g.buildings[10].highest > 0 {
+                    let tv = ((time_in_secs / 3600.0) * (g.buildings[10].highest as f64 * 0.13) + 1.0).floor();
+                    add_stat(&mut lines, "TV show seasons produced:", fmt(g, tv, 0), None, MENU.ink);
+                }
+            }
+        }
+        if g.research_t > 0.0 {
+            add_stat(&mut lines, "Research:", format!("{} remaining", fmt_time(g, g.research_t)), None, THEME.cyan);
+        }
+        if !wrath_label.is_empty() {
+            add_stat(
+                &mut lines,
+                "Grandmatriarchs status:",
+                wrath_label.to_string(),
+                None,
+                if g.elder_wrath >= 2 { THEME.red } else { THEME.amber },
+            );
+        }
+        if g.pledge_t > 0.0 {
+            add_stat(&mut lines, "Pledge:", format!("{} remaining", fmt_time(g, g.pledge_t)), None, THEME.cyan);
+        }
+        if g.wrinklers_popped > 0 {
+            add_stat(&mut lines, "Wrinklers popped:", fmt(g, g.wrinklers_popped as f64, 0), None, MENU.ink);
+        }
+        if g.reindeer_clicked > 0 {
+            add_stat(&mut lines, "Reindeer found:", fmt(g, g.reindeer_clicked as f64, 0), None, MENU.ink);
+        }
+        if g.can_lumps() && g.lumps_total > -1.0 {
+            add_stat(
+                &mut lines,
+                "Sugar lumps harvested:",
+                format!("{} (in bank: {})", fmt(g, g.lumps_total, 0), fmt(g, g.lumps, 0)),
+                None,
+                THEME.lump,
+            );
+        }
+        if g.has("A festive hat") {
+            let slv = g.santa_level.min(14);
+            add_stat(&mut lines, "Santa stages unlocked:", format!("Lv.{slv} / 14 ({})", SANTA_LEVELS[slv]), None, MENU.ink);
+            let mut off = 0;
+            while off <= slv {
+                lines.push(StatLine::SantaStrip { offset: off, level: slv });
+                off += per_strip;
+            }
+        }
+        if g.has("A crumbly egg") {
+            let a1 = DRAGON_AURAS.get(g.dragon_aura).map(|a| a.name).unwrap_or("None");
+            let a2 = if g.dragon_level >= 27 {
+                DRAGON_AURAS.get(g.dragon_aura2).map(|a| format!(", {}", a.name)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            add_stat(&mut lines, "Dragon training:", format!("Lv.{} ({a1}{a2})", g.dragon_level), None, MENU.ink);
+            let main_levels = [0usize, 4, 8, DRAGON_LEVELS.len() - 3, DRAGON_LEVELS.len() - 2, DRAGON_LEVELS.len() - 1];
+            let shown_n = main_levels.iter().filter(|&&lv| g.dragon_level >= lv).count();
+            let mut off = 0;
+            while off < shown_n {
+                lines.push(StatLine::DragonStrip { offset: off, level: g.dragon_level });
+                off += per_strip;
+            }
+        }
+        if g.is_minigame_ready(2) {
+            add_stat(&mut lines, "Garden seeds:", format!("{} / {}", g.garden.plants_unlocked_n, GARDEN_PLANTS.len()), None, MENU.ink);
+        }
+        if g.is_minigame_ready(5) {
+            add_stat(&mut lines, "Stock Market profits:", format!("${} (brokers: {})", fmt(g, g.market.profit, 2), g.market.brokers), None, MENU.ink);
+        }
+        if g.is_minigame_ready(7) {
+            add_stat(&mut lines, "Spells cast", format!("{} (all time: {})", fmt(g, g.grimoire.spells_cast as f64, 0), fmt(g, g.grimoire.spells_cast_total as f64, 0)), None, MENU.ink);
+        }
+        if g.is_minigame_ready(6) {
+            const SLOT_NAMES: [&str; 3] = ["Diamond", "Ruby", "Jade"];
+            let slotted: Vec<String> = g
+                .pantheon
+                .slot
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &gid)| {
+                    if gid >= 0 && (gid as usize) < PANTHEON_GODS.len() {
+                        let gname = PANTHEON_GODS[gid as usize].name.split(',').next().unwrap_or("");
+                        Some(format!("{}:{gname}", SLOT_NAMES[i]))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            add_stat(&mut lines, "Pantheon:", if slotted.is_empty() { "Empty".into() } else { slotted.join(", ") }, None, MENU.ink);
+        }
+    }
+
+    if g.prestige > 0.0 || totals.prestige_owned > 0 {
+        lines.push(StatLine::Sec("Prestige"));
         add_stat(
             &mut lines,
-            "Prestige upgrades",
+            "Prestige level:",
             format!(
-                "{} / {} ({}%)",
-                totals.prestige_owned,
-                totals.prestige_total,
-                (totals.prestige_owned * 100) / totals.prestige_total.max(1)
+                "{} ({}% potential, +{}% CpS)",
+                fmt(g, g.prestige, 0),
+                fmt(g, heavenly_mult * 100.0, 1),
+                fmt(g, g.prestige * g.heavenly_power * heavenly_mult, 1)
             ),
+            None,
+            THEME.heavenly,
+        );
+        add_stat(
+            &mut lines,
+            "Heavenly chips:",
+            format!("{} (spent: {})", fmt(g, g.heavenly_chips, 0), fmt(g, g.heavenly_chips_spent, 0)),
             None,
             MENU.ink,
         );
-    }
-    if let Some((mname, _)) = ASCENSION_MODES.get(g.ascension_mode as usize) {
-        add_stat(&mut lines, "Challenge mode:", (*mname).to_string(), None, MENU.ink);
+        if totals.prestige_total > 0 {
+            add_stat(
+                &mut lines,
+                "Prestige upgrades",
+                format!(
+                    "{} / {} ({}%)",
+                    totals.prestige_owned,
+                    totals.prestige_total,
+                    (totals.prestige_owned * 100) / totals.prestige_total.max(1)
+                ),
+                None,
+                MENU.ink,
+            );
+        }
     }
 
-    lines.push(StatLine::Sec("Milk & collections"));
+    lines.push(StatLine::Sec("Upgrades & Achievements"));
     let milk_vis = get_milk_visual(g);
     add_stat(
         &mut lines,
-        "Achievements",
+        "Upgrades unlocked:",
         format!(
             "{} / {} ({}%)",
+            g.upgrades_owned,
+            totals.normal_upgrades,
+            (g.upgrades_owned as usize * 100) / totals.normal_upgrades.max(1)
+        ),
+        Some("jumpUpgrades"),
+        MENU.ink,
+    );
+    let shadow_suffix = if totals.shadow_owned > 0 {
+        format!(" (+{})", totals.shadow_owned)
+    } else {
+        String::new()
+    };
+    add_stat(
+        &mut lines,
+        "Achievements unlocked:",
+        format!(
+            "{} / {} ({}%){shadow_suffix}",
             g.achievements_owned,
             totals.normal_achievs,
             (g.achievements_owned as usize * 100) / totals.normal_achievs.max(1)
@@ -1928,23 +2362,10 @@ fn render_stats_overview(
     if totals.shadow_owned > 0 {
         add_stat(&mut lines, "Shadow achievements:", totals.shadow_owned.to_string(), None, THEME.purple);
     }
-    add_stat(
-        &mut lines,
-        "Upgrades",
-        format!(
-            "{} / {} ({}%)",
-            g.upgrades_owned,
-            totals.normal_upgrades,
-            (g.upgrades_owned as usize * 100) / totals.normal_upgrades.max(1)
-        ),
-        Some("jumpUpgrades"),
-        MENU.ink,
-    );
     if g.kitten_mult > 1.0 {
         add_stat(&mut lines, "Kitten multiplier:", format!("{}%", fmt(g, (g.kitten_mult * 100.0).round(), 0)), None, THEME.gold);
     }
     add_stat(&mut lines, "Milk:", format!("{}% ({})", (g.milk_progress * 100.0).round() as i32, milk_vis.name), None, MENU.ink);
-    let per_strip = ((w - 12) / 3).max(1) as usize;
     let max_rank = (g.milk_progress.floor().max(0.0) as usize).min(MILKS.len() - 1);
     let milk_count = max_rank + 1;
     let mut off = 0;
@@ -1952,124 +2373,6 @@ fn render_stats_overview(
         lines.push(StatLine::MilkStrip { offset: off, max_rank });
         off += per_strip;
     }
-
-    lines.push(StatLine::Sec("Special & minigames"));
-    if !g.season.is_empty() {
-        let s_name = SEASONS
-            .iter()
-            .find(|s| s.key == g.season)
-            .map(|s| s.name)
-            .unwrap_or(g.season.as_str());
-        let s_rem = if g.season_t > 0.0 {
-            format!(" ({} remaining)", fmt_time(g, g.season_t))
-        } else {
-            String::new()
-        };
-        add_stat(&mut lines, "Seasonal event:", format!("{s_name}{s_rem}"), None, MENU.ink);
-        if g.season == "fools" {
-            add_stat(&mut lines, "Money made from cookies:", format!("{} cookie dollars", fmt(g, g.cookies_earned * 0.08, 2)), None, MENU.ink);
-            if g.buildings[10].highest > 0 {
-                let tv = ((time_in_secs / 3600.0) * (g.buildings[10].highest as f64 * 0.13) + 1.0).floor();
-                add_stat(&mut lines, "TV show seasons produced:", fmt(g, tv, 0), None, MENU.ink);
-            }
-        }
-    } else {
-        add_stat(&mut lines, "Seasonal event:", "None".to_string(), None, MENU.ink);
-    }
-    if g.research_t > 0.0 {
-        add_stat(&mut lines, "Research:", format!("{} remaining", fmt_time(g, g.research_t)), None, THEME.cyan);
-    }
-    let wrath_label = match g.elder_wrath {
-        1 => "Awoken",
-        2 => "Displeased",
-        3 => "Angered",
-        _ if g.pledges > 0 => "Appeased",
-        _ => "",
-    };
-    if !wrath_label.is_empty() {
-        add_stat(
-            &mut lines,
-            "Grandmatriarchs",
-            wrath_label.to_string(),
-            None,
-            if g.elder_wrath >= 2 { THEME.red } else { THEME.amber },
-        );
-    }
-    if g.pledge_t > 0.0 {
-        add_stat(&mut lines, "Pledge:", format!("{} remaining", fmt_time(g, g.pledge_t)), None, THEME.cyan);
-    }
-    if g.wrinklers_popped > 0 {
-        add_stat(&mut lines, "Wrinklers popped:", fmt(g, g.wrinklers_popped as f64, 0), None, MENU.ink);
-    }
-    if g.reindeer_clicked > 0 {
-        add_stat(&mut lines, "Reindeer found:", fmt(g, g.reindeer_clicked as f64, 0), None, MENU.ink);
-    }
-    if g.can_lumps() {
-        add_stat(
-            &mut lines,
-            "Sugar lumps:",
-            format!("{} (total harvested: {})", fmt(g, g.lumps, 0), fmt(g, g.lumps_total, 0)),
-            None,
-            THEME.lump,
-        );
-    }
-
-    if g.has("A festive hat") {
-        let slv = g.santa_level.min(14);
-        add_stat(&mut lines, "Santa stages unlocked:", format!("Lv.{slv} / 14 ({})", SANTA_LEVELS[slv]), None, MENU.ink);
-        let mut off = 0;
-        while off <= slv {
-            lines.push(StatLine::SantaStrip { offset: off, level: slv });
-            off += per_strip;
-        }
-    }
-    if g.has("A crumbly egg") {
-        let a1 = DRAGON_AURAS.get(g.dragon_aura).map(|a| a.name).unwrap_or("None");
-        let a2 = if g.dragon_level >= 27 {
-            DRAGON_AURAS.get(g.dragon_aura2).map(|a| format!(", {}", a.name)).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        add_stat(&mut lines, "Krumblor (Dragon):", format!("Lv.{} ({a1}{a2})", g.dragon_level), None, MENU.ink);
-        let mut seen = HashSet::new();
-        for dl in DRAGON_LEVELS.iter().take(g.dragon_level + 1) {
-            seen.insert(dl.pic);
-        }
-        let mut off = 0;
-        while off < seen.len() {
-            lines.push(StatLine::DragonStrip { offset: off, level: g.dragon_level });
-            off += per_strip;
-        }
-    }
-
-    if g.is_minigame_ready(2) {
-        add_stat(&mut lines, "Garden seeds:", format!("{} / {}", g.garden.plants_unlocked_n, GARDEN_PLANTS.len()), None, MENU.ink);
-    }
-    if g.is_minigame_ready(5) {
-        add_stat(&mut lines, "Stock Market profits:", format!("${} (brokers: {})", fmt(g, g.market.profit, 2), g.market.brokers), None, MENU.ink);
-    }
-    if g.is_minigame_ready(7) {
-        add_stat(&mut lines, "Spells cast", format!("{} (all time: {})", fmt(g, g.grimoire.spells_cast as f64, 0), fmt(g, g.grimoire.spells_cast_total as f64, 0)), None, MENU.ink);
-    }
-    if g.is_minigame_ready(6) {
-        const SLOT_NAMES: [&str; 3] = ["Diamond", "Ruby", "Jade"];
-        let slotted: Vec<String> = g
-            .pantheon
-            .slot
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &gid)| {
-                if gid >= 0 && (gid as usize) < PANTHEON_GODS.len() {
-                    let gname = PANTHEON_GODS[gid as usize].name.split(',').next().unwrap_or("");
-                    Some(format!("{}:{gname}", SLOT_NAMES[i]))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        add_stat(&mut lines, "Pantheon:", if slotted.is_empty() { "Empty".into() } else { slotted.join(", ") }, None, MENU.ink);
-    }
-    add_stat(&mut lines, "Running version:", format!("v. {}", g.version), None, MENU.ink);
 
     let vis_h = h.max(1) as usize;
     let max_scroll = lines.len().saturating_sub(vis_h);
@@ -2119,11 +2422,15 @@ fn render_stats_overview(
                         screen.fill_rect(mx, ry, 2, 1, '█', swatch, Some(bg), 0);
                     }
                     let mut mhit = HitRegion::new(format!("milkSwatch-{rank}"), mx, ry, 2, 1, 18);
+                    let rank_roman = romanize(rank + 1);
+                    let req_desc = if rank == 0 {
+                        "starter milk".to_string()
+                    } else {
+                        format!("for {} achievements", fmt(g, (rank * 25) as f64, 0))
+                    };
                     mhit.tooltip = Some(TooltipSource::Static(format!(
-                        "<div class=\"name\">{}</div><div class=\"line\"></div>Milk rank {} (unlocked at {} achievements).",
-                        m.name,
-                        rank + 1,
-                        rank * 25
+                        "<div class=\"name\">Rank {rank_roman} - {}</div><div class=\"line\"></div><small>({req_desc})</small>",
+                        m.name
                     )));
                     screen.add_hit(mhit);
                     mx += 3;
@@ -2137,7 +2444,8 @@ fn render_stats_overview(
                     if sx + 3 > x + avail_w {
                         break;
                     }
-                    if let Some(sp) = (!screen.minimal).then(|| sprites.get_santa_frame(lv, 2.0, 1.0)).flatten() {
+                    let t_iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                    if let Some(sp) = (!screen.minimal).then(|| sprites.get_santa_frame(lv, t_iw, 1.0)).flatten() {
                         screen.blit_sprite(&sp, sx as f64, ry as f64, &BlitOpts { fallback_bg: Some(bg), ..Default::default() });
                     } else {
                         screen.draw_text(sx, ry, &lv.to_string(), THEME.red, Some(bg), 0, 2);
@@ -2155,18 +2463,15 @@ fn render_stats_overview(
                 let sbg = if !screen.minimal && screen.pixels.is_some() { None } else { Some(bg) };
                 screen.draw_text(x + 2, ry, "Stages: ", THEME.text_dim, sbg, 0, 9);
                 let mut dx = x + 11;
-                let mut seen_pics = HashSet::new();
-                for (lv, dl) in DRAGON_LEVELS.iter().enumerate().take(*level + 1) {
-                    if !seen_pics.insert(dl.pic) {
-                        continue;
-                    }
-                    if seen_pics.len() <= *offset {
-                        continue;
-                    }
-                    if seen_pics.len() > *offset + per_strip || dx + 3 > x + avail_w {
+                let main_levels = [0usize, 4, 8, DRAGON_LEVELS.len() - 3, DRAGON_LEVELS.len() - 2, DRAGON_LEVELS.len() - 1];
+                let unlocked: Vec<usize> = main_levels.into_iter().filter(|&lv| lv <= *level).collect();
+                for &lv in unlocked.iter().skip(*offset).take(per_strip) {
+                    if dx + 3 > x + avail_w {
                         break;
                     }
-                    if let Some(sp) = (!screen.minimal).then(|| sprites.get_dragon_frame(dl.pic as usize, 2.0, 1.0)).flatten() {
+                    let dl = &DRAGON_LEVELS[lv];
+                    let t_iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                    if let Some(sp) = (!screen.minimal).then(|| sprites.get_dragon_frame(dl.pic as usize, t_iw, 1.0)).flatten() {
                         screen.blit_sprite(&sp, dx as f64, ry as f64, &BlitOpts { fallback_bg: Some(bg), ..Default::default() });
                     } else {
                         screen.draw_text(dx, ry, &lv.to_string(), THEME.amber, Some(bg), 0, 2);
@@ -2219,10 +2524,11 @@ fn render_stats_overview(
                 if *extra == Some("tinyCookie") {
                     let tcx = last - 2;
                     let tc_hover = mouse.y == ry && mouse.x >= tcx && mouse.x < tcx + 2;
-                    if let Some(tc_sp) = (!screen.minimal).then(|| sprites.get_full_sprite("perfectCookie.png", 2.0, 1.0)).flatten() {
+                    let tc_iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.2);
+                    if let Some(tc_sp) = (!screen.minimal).then(|| sprites.get_full_sprite("perfectCookie.png", tc_iw, 1.0)).flatten() {
                         screen.blit_sprite(
                             &tc_sp,
-                            tcx as f64,
+                            tcx as f64 + (2.0 - tc_iw) * 0.5,
                             ry as f64,
                             &BlitOpts {
                                 fallback_bg: Some(if tc_hover { THEME.bg_hover } else { row_bg }),
@@ -2241,7 +2547,8 @@ fn render_stats_overview(
                     screen.add_hit(tch);
                 } else if *extra == Some("jumpAchievs") || *extra == Some("jumpUpgrades") {
                     let target = if *extra == Some("jumpAchievs") { "achievs" } else { "upgrades" };
-                    screen.draw_text(last - 2, ry, " >", MENU.gold, Some(row_bg), ATTR_BOLD, 2);
+                    let jbg = if !screen.minimal && screen.pixels.is_some() { None } else { Some(row_bg) };
+                    screen.draw_text(last - 2, ry, " >", MENU.gold, jbg, ATTR_BOLD, 2);
                     let mut jh = HitRegion::new(format!("statsJump-{target}"), x + 1, ry, avail_w - 2, 1, 18);
                     jh.on_click = Some(HitAction::StatsTab(target.to_string()));
                     screen.add_hit(jh);
@@ -2320,7 +2627,7 @@ fn render_stats_crate_grid(
                 let u = &UPGRADES[id];
                 let bought = g.upgrades[id].bought;
                 match cur_filter.as_str() {
-                    "owned" => bought && u.pool != Pool::Prestige && u.pool != Pool::Debug,
+                    "owned" => bought && u.pool != Pool::Prestige && u.pool != Pool::Debug && u.pool != Pool::Toggle,
                     "cookie" => bought && u.pool == Pool::Cookie,
                     "prestige" => bought && u.pool == Pool::Prestige,
                     _ => true,
@@ -2350,12 +2657,19 @@ fn render_stats_crate_grid(
     } else {
         (g.achievements_owned as usize, totals.normal_achievs)
     };
+    let header_title = if is_upg {
+        format!("Upgrades {count} / {total}")
+    } else if totals.shadow_owned > 0 {
+        format!("Awards {count} / {total} (+{})", totals.shadow_owned)
+    } else {
+        format!("Awards {count} / {total}")
+    };
     section(
         screen,
         x,
         cur_y,
         w,
-        &format!("{}{count} / {total}", if is_upg { "Upgrades " } else { "Awards " }),
+        &header_title,
         None,
     );
     cur_y += 1;
@@ -2368,7 +2682,7 @@ fn render_stats_crate_grid(
         crate_size(screen)
     };
     let (icon_w, icon_h) = crate_icon_size(screen, crate_w, crate_h);
-    let list_h = y + h - cur_y - inspect_h;
+    let list_h = (y + h - cur_y - inspect_h).max(1);
     let cols = ((w - 2) / crate_w).max(1) as usize;
     let vis_rows = (list_h / crate_h).max(1) as usize;
     let total_rows = items.len().div_ceil(cols);
@@ -2384,14 +2698,17 @@ fn render_stats_crate_grid(
     });
     screen.add_hit(scroll_hit);
 
-    if items.is_empty() {
-        screen.draw_centered(x, cur_y + list_h / 2, w, "Nothing here yet.", THEME.text_dim, Some(bg), 0);
-        return;
-    }
-
     let mouse = state.mouse;
     let pixel_mode = screen.pixels.is_some();
     let mut hovered_id: Option<usize> = None;
+
+    if items.is_empty() {
+        if !screen.minimal && pixel_mode {
+            caption(screen, x as f64, (cur_y + list_h / 2) as f64, w as f64, "Nothing here yet.", MENU.muted, 0.92, 0.85, false);
+        } else {
+            screen.draw_centered(x, cur_y + list_h / 2, w, "Nothing here yet.", THEME.text_dim, Some(bg), 0);
+        }
+    }
 
     for r in 0..vis_rows {
         let row_idx = cur_scroll + r;
@@ -2451,8 +2768,20 @@ fn render_stats_crate_grid(
                 screen.fill_rect(cx, ry, crate_w, crate_h, ' ', border_col, Some(tile_bg), 0);
             }
 
-            if !screen.minimal && revealed {
-                let icon = if is_upg { UPGRADES[id].icon } else { ACHIEVEMENTS[id].icon };
+            if !screen.minimal {
+                // Locked achievements use real `[0, 7]` mystery icon (`main.js:3764`)
+                let icon = if !revealed {
+                    [0, 7]
+                } else if is_upg {
+                    UPGRADES[id].icon
+                } else {
+                    ACHIEVEMENTS[id].icon
+                };
+                let no_frame_alpha = if !g.prefs.crates && pixel_mode && !owned && !hover && !is_selected {
+                    0.35
+                } else {
+                    1.0
+                };
                 if let Some(sp) = sprites.get_icon(icon, icon_w, icon_h) {
                     screen.blit_sprite(
                         &sp,
@@ -2461,27 +2790,30 @@ fn render_stats_crate_grid(
                         &BlitOpts {
                             brightness: if owned {
                                 if hover { 1.18 } else { 1.05 }
-                            } else {
+                            } else if revealed {
                                 0.55
+                            } else {
+                                0.75
                             },
+                            alpha_scale: no_frame_alpha,
                             ..Default::default()
                         },
                     );
                 } else {
                     screen.draw_centered(cx, ry + crate_h / 2, crate_w, if owned { "*" } else { "?" }, if owned { THEME.gold } else { THEME.text_dim }, Some(tile_bg), 0);
                 }
-            } else if !screen.minimal {
-                caption(
-                    screen,
-                    cx as f64,
-                    ry as f64 + (crate_h - 1) as f64 / 2.0,
-                    crate_w as f64,
-                    "?",
-                    0x897566,
-                    1.4,
-                    1.0,
-                    false,
-                );
+                if is_upg
+                    && matches!(
+                        UPGRADES[id].name,
+                        "Milk selector" | "Background selector" | "Golden cookie sound selector" | "Jukebox"
+                    )
+                {
+                    let sw = (crate_w as f64 * 0.24).max(0.8);
+                    let sh = (crate_h as f64 * 0.24).max(0.4);
+                    if let Some(sel) = sprites.get_full_sprite("upgradeSelector.png", sw, sh) {
+                        screen.blit_sprite(&sel, cx as f64, ry as f64 + crate_h as f64 - sh, &BlitOpts::default());
+                    }
+                }
             }
 
             let mut chit = HitRegion::new(format!("crate-{mode}-{id}"), cx, ry, crate_w, crate_h, 16);
@@ -2671,7 +3003,7 @@ fn render_info_menu(
     );
     let list_y = y + 3;
     let list_h = (h - 3).max(1) as usize;
-    let avail_w = (w - 5).max(12) as usize;
+    let avail_w = (w - 5).max(4).min(w.max(4)) as usize;
 
     if state.info_cache.as_ref().map(|c| c.width) != Some(avail_w) {
         state.info_cache = Some(parse_info_cache(avail_w));
@@ -2717,7 +3049,8 @@ fn render_info_menu(
         match &cache.lines[idx] {
             InfoRow::Heading(heading) => {
                 if is_update_date_heading(heading) {
-                    section(screen, x, list_y + i as i32, w - 1, heading, Some(0x6699cc));
+                    let is_small = UPDATE_LOG.contains(&format!("update small\"><div class=\"title\">{heading}"));
+                    section(screen, x, list_y + i as i32, w - 1, heading, Some(if is_small { 0xcccccc } else { 0x6699cc }));
                 } else {
                     subsection_title(screen, x, list_y + i as i32, w - 1, heading);
                 }
@@ -2733,25 +3066,51 @@ fn render_info_menu(
         let mad_line_idx = lines_len + 1;
         if mad_line_idx >= start && mad_line_idx < start + list_h {
             let my = list_y + (mad_line_idx - start) as i32;
-            let mx = x + avail_w as i32 - 18;
-            button(
-                screen,
-                state,
-                mx,
-                my,
-                18,
-                "* Madeleine...",
-                ButtonOpts {
-                    id: "oldenDaysEgg".into(),
-                    z: 18,
-                    fg: Some(THEME.amber),
-                    on_click: Some(HitAction::WinOldenDays),
-                    tooltip: Some(TooltipSource::Static(
-                        "<div class=\"name\">Forgotten Madeleine</div><div class=\"line\"></div>DashNet Farms remembers. Click it!".to_string(),
-                    )),
-                    ..Default::default()
-                },
-            );
+            if screen.minimal || screen.pixels.is_none() {
+                let bw = 18.min((w - 2).max(4));
+                let mx = (x + avail_w as i32 - bw).max(x + 1);
+                button(
+                    screen,
+                    state,
+                    mx,
+                    my,
+                    bw,
+                    "* Madeleine...",
+                    ButtonOpts {
+                        id: "oldenDaysEgg".into(),
+                        z: 18,
+                        fg: Some(THEME.amber),
+                        on_click: Some(HitAction::WinOldenDays),
+                        tooltip: Some(TooltipSource::Static(
+                            "<div class=\"name\">Forgotten Madeleine</div><div class=\"line\"></div>DashNet Farms remembers. Click it!".to_string(),
+                        )),
+                        ..Default::default()
+                    },
+                );
+            } else {
+                // REAL hidden `[12, 3]` madeleine icon in bottom-right of Info (`main.js:6687`)
+                let mw = 2.min((w - 2).max(1)).max(1);
+                let mx = (x + avail_w as i32 - mw).max(x + 1);
+                let m_hover = over(state, mx, my, mw, 1);
+                let iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                if let Some(sp) = sprites.get_icon([12, 3], iw, 1.0) {
+                    screen.blit_sprite(
+                        &sp,
+                        mx as f64,
+                        my as f64,
+                        &BlitOpts {
+                            brightness: if m_hover { 1.35 } else { 0.88 },
+                            ..Default::default()
+                        },
+                    );
+                }
+                let mut mhit = HitRegion::new("oldenDaysEgg", mx, my, mw, 1, 18);
+                mhit.on_click = Some(HitAction::WinOldenDays);
+                mhit.tooltip = Some(TooltipSource::Static(
+                    "<div class=\"name\">Forgotten Madeleine</div><div class=\"line\"></div>DashNet Farms remembers.".to_string(),
+                ));
+                screen.add_hit(mhit);
+            }
         }
     }
 

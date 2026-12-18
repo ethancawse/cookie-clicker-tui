@@ -281,7 +281,9 @@ impl GameState {
             opacity: 0.0,
         };
         self.shimmers.push(sh);
-        self.recalculate_gains = true;
+        if !no_count {
+            self.recalculate_gains = true;
+        }
         id
     }
 

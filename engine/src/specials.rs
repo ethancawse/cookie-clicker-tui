@@ -131,8 +131,8 @@ impl GameState {
                 let bid = lvl - 5;
                 format!("100 {}", BUILDINGS[bid].plural)
             }
-            25 => "50 of every building".to_string(),
-            26 => "200 of every building".to_string(),
+            25 => self.loc.fmt("%1 of every building", &["50"]),
+            26 => self.loc.fmt("%1 of every building", &["200"]),
             _ => String::new(),
         }
     }
@@ -173,6 +173,9 @@ impl GameState {
     }
 
     pub fn set_dragon_aura(&mut self, aura: usize, slot: usize) -> bool {
+        if slot > 1 || (slot == 1 && self.dragon_level < 27) {
+            return false;
+        }
         if aura > 21 || (aura > 0 && self.dragon_level < aura + 4) {
             return false;
         }
@@ -217,11 +220,15 @@ impl GameState {
             if self.dragon_level >= 8 && self.rng.next_f64() < 1.0 / 20.0 {
                 let mut rng = SeedRng::from_seed(&format!("{}/dragonTime", self.seed));
                 let mut drops: Vec<&'static str> = DRAGON_DROPS.to_vec();
-                // Fisher-Yates shuffle matching Cookie Clicker's shuffle()
+                // Fisher-Yates/Sattolo shuffle matching Cookie Clicker's `shuffle()` (`main.js:56-71`)
                 let mut cur = drops.len();
                 while cur > 0 {
-                    let r = (rng.next_f64() * cur as f64).floor() as usize % cur;
                     cur -= 1;
+                    let r = if cur > 0 {
+                        (rng.next_f64() * cur as f64).floor() as usize % cur
+                    } else {
+                        0
+                    };
                     drops.swap(cur, r);
                 }
                 let mins = ((now / 60_000.0) as u64 % 60) as f64;
@@ -363,7 +370,11 @@ impl GameState {
     pub fn get_new_ticker(&mut self, manual: bool) {
         self.ticker_effect = None;
         // Fortune check (when player owns "Fortune cookies" prestige upgrade)
-        if !manual && self.has("Fortune cookies") && self.ascension_mode != 1 {
+        if !manual
+            && self.t > (self.fps * 10.0) as u64
+            && self.has("Fortune cookies")
+            && self.ascension_mode != 1
+        {
             let mut chance = 0.02;
             if self.has_achiev("O Fortuna") {
                 chance = 0.04;
@@ -372,15 +383,8 @@ impl GameState {
                 let mut pool: Vec<(&str, &str)> = Vec::new();
                 for &f in FORTUNES {
                     if let Some(uid) = upgrade_id_by_name(f) {
-                        if !self.upgrades[uid].unlocked && !self.upgrades[uid].bought {
-                            // Building fortune requires owning >= 1 of that building
-                            let ok = match UPGRADES[uid].building_tie {
-                                Some(bid) => self.buildings[bid as usize].amount > 0,
-                                None => true,
-                            };
-                            if ok {
-                                pool.push(("fortune", f));
-                            }
+                        if !self.upgrades[uid].unlocked {
+                            pool.push(("fortune", f));
                         }
                     }
                 }
@@ -395,9 +399,34 @@ impl GameState {
                         % pool.len()];
                     self.ticker_effect = Some((kind.to_string(), sub.to_string()));
                     self.ticker = match kind {
-                        "fortuneGC" => "You are feeling lucky today! Click to claim your fortune!".to_string(),
-                        "fortuneCPS" => "Your bakery is blessed with prosperity! Click to claim your fortune!".to_string(),
-                        _ => format!("{sub} : Click here to claim your fortune!"),
+                        "fortuneGC" => self.loc.t("Today is your lucky day!"),
+                        "fortuneCPS" => {
+                            let mut frng = SeedRng::from_seed(&format!("{}-fortune", self.seed));
+                            let n1 = (frng.next_f64() * 100.0).floor() as u32;
+                            let n2 = (frng.next_f64() * 100.0).floor() as u32;
+                            let n3 = (frng.next_f64() * 100.0).floor() as u32;
+                            let n4 = (frng.next_f64() * 100.0).floor() as u32;
+                            format!(
+                                "{} {} {} {} {}",
+                                self.loc.t("Your lucky numbers are:"),
+                                n1,
+                                n2,
+                                n3,
+                                n4
+                            )
+                        }
+                        _ => {
+                            let num_part = sub.find('#').map(|idx| &sub[idx..]).unwrap_or(sub);
+                            let quote = upgrade_id_by_name(sub)
+                                .and_then(|uid| {
+                                    let desc = UPGRADES[uid].base_desc;
+                                    let start = desc.find("<q>")? + 3;
+                                    let end = desc[start..].find("</q>")?;
+                                    Some(&desc[start..start + end])
+                                })
+                                .unwrap_or("Click here to claim your fortune!");
+                            format!("{num_part} : {quote}")
+                        }
                     };
                     self.ticker_age = self.fps * 10.0;
                     self.ticker_n += 1;
@@ -459,10 +488,9 @@ impl GameState {
 
     pub fn click_ticker(&mut self) {
         self.ticker_clicks += 1;
-        if self.window_w <= 850.0 {
+        if self.window_w < 900.0 {
             self.win("Stifling the press");
-        }
-        if self.ticker_clicks >= 50 {
+        } else if self.ticker_clicks >= 50 {
             self.win("Tabloid addiction");
         }
         if let Some((kind, sub)) = self.ticker_effect.take() {
@@ -477,21 +505,27 @@ impl GameState {
                     let icon = upgrade_id_by_name(&sub)
                         .map(|id| UPGRADES[id].icon)
                         .unwrap_or([29, 32]);
-                    self.notify(&sub, "You found a fortune!", icon, 6.0);
+                    let msg = self.loc.t("You've unlocked a new upgrade.");
+                    self.notify(&sub, &msg, icon, 0.0);
                     self.play_sound("snd/fortune.mp3", 1.0);
                 }
                 "fortuneGC" => {
                     self.fortune_gc = true;
+                    let title = self.loc.t("Fortune!");
+                    let desc = self.loc.t("A golden cookie has appeared.");
+                    self.notify(&title, &desc, [10, 32], 0.0);
                     self.spawn_shimmer("golden", "", Some(false), false, false);
                     self.play_sound("snd/fortune.mp3", 1.0);
                 }
                 "fortuneCPS" => {
                     self.fortune_cps = true;
-                    let gain = (self.cookies_ps * 60.0 * 60.0).max(100.0);
+                    let gain = (self.cookies_ps * 60.0 * 60.0).min(self.cookies);
                     self.earn(gain);
-                    let s = beautify(gain, 0, self.prefs.format);
-                    let pl = self.loc.plural("%1 cookie", gain, &s);
-                    self.notify("Fortune!", &format!("+{pl}!"), [29, 32], 6.0);
+                    let title = self.loc.t("Fortune!");
+                    let desc = self
+                        .loc
+                        .t("You gain <b>one hour</b> of your CpS (capped at double your bank).");
+                    self.notify(&title, &desc, [10, 32], 0.0);
                     self.play_sound("snd/fortune.mp3", 1.0);
                 }
                 _ => {}

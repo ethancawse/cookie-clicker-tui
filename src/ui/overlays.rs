@@ -3,21 +3,22 @@
 use std::sync::Arc;
 
 use cookie_engine::data::{
-    Pool, ALL_BGS, ALL_MILKS, DRAGON_AURAS, GIFT_BOX_DESIGNS, GOLDEN_COOKIE_CHOICES,
-    JUKEBOX_SOUNDS, UPGRADES,
+    Pool, ALL_BGS, ALL_MILKS, BUILDINGS, DRAGON_AURAS, GIFT_BOX_DESIGNS, GOLDEN_COOKIE_CHOICES,
+    JUKEBOX_SOUNDS, TIERS, UPGRADES,
 };
 use cookie_engine::state::{achiev_id_by_name, now_ms, Shimmer};
 use cookie_engine::GameState;
 
 use crate::tui::richtext::{draw_rich_lines, parse_rich_html, strip_html, RichLine, RichSpan};
 use crate::tui::screen::{
-    display_width, truncate_text, BlitOpts, HitAction, HitRegion, ScreenBuffer, TooltipSource,
-    WheelAction, ATTR_BOLD, ATTR_ITALIC, THEME,
+    display_width, truncate_text, wrap_text_lines, BlitOpts, HitAction, HitRegion, ScreenBuffer,
+    TooltipSource, WheelAction, ATTR_BOLD, ATTR_ITALIC, THEME,
 };
 use crate::tui::sprites::{Sprite, SpriteAtlas, YOU_GENE_LENS};
 use crate::ui::helpers::{ASCENSION_MODES, LANGS, MUSIC_TRACKS};
 use crate::ui::menu_style::{
-    button, caption, dialog_framed, hairline, label_left, over, section, ButtonOpts, MENU,
+    button, caption, dialog_framed, hairline, input_well, label_left, over, section, ButtonOpts,
+    MENU,
 };
 use crate::ui::right_panel::draw_price;
 use crate::ui::state::{PanelRect, UiState};
@@ -83,14 +84,26 @@ pub fn render_shimmers(
         let sp_w = if screen.minimal {
             label.len() as f64
         } else if is_reindeer {
-            10.0
+            9.0
         } else if is_storm {
             6.0
         } else {
             8.0
         };
-        let sp_h = if screen.minimal { 1.0 } else { sp_w * aspect };
-        let alpha = s.opacity.clamp(0.0, 1.0);
+        // `frostedReindeer.png` is 167x212 (`main.js:5753-5755`), golden/seasonal cookies are 96x96.
+        let img_ratio = if is_reindeer { 212.0 / 167.0 } else { 1.0 };
+        let sp_h = if screen.minimal { 1.0 } else { sp_w * img_ratio * aspect };
+        let dur_frames = (s.dur * g.fps).max(1.0);
+        let alpha = if is_reindeer {
+            let r_curve = (1.0 - ((s.life / dur_frames) * 2.0 - 1.0).powi(12)).clamp(0.0, 1.0);
+            if (s.life - dur_frames).abs() < 2.0 {
+                s.opacity.clamp(0.0, 1.0)
+            } else {
+                (s.opacity * r_curve.max(0.25)).clamp(0.0, 1.0)
+            }
+        } else {
+            s.opacity.clamp(0.0, 1.0)
+        };
         if alpha < screen.min_sprite_opacity() {
             continue;
         }
@@ -98,11 +111,12 @@ pub fn render_shimmers(
             // REAL `main.js:5775`: reindeer leaps in from off-left (`-sp_w`) and ALL THE WAY OFF
             // the right edge (`w`) before despawning!
             let progress = if s.dur > 0.0 {
-                1.0 - (s.life / (g.fps * s.dur)).clamp(0.0, 1.0)
+                1.0 - (s.life / dur_frames).clamp(0.0, 1.0)
             } else {
                 0.5
             };
-            let bounce = (s.life * 0.1).sin().abs() * 4.0;
+            let bounce_amp = (h * 0.18).clamp(2.0, 5.5);
+            let bounce = (s.life * 0.1).sin().abs() * bounce_amp;
             (
                 -sp_w * 0.85 + progress * (w + sp_w * 0.85),
                 (s.y / win_h) * (h - sp_h - 3.0) - bounce + 2.0,
@@ -139,21 +153,37 @@ pub fn render_shimmers(
             continue;
         }
 
-        let dur_frames = (s.dur * g.fps).max(1.0);
-        let curve = 1.0 - ((s.life / dur_frames) * 2.0 - 1.0).abs().powi(4);
-        let scale = if is_reindeer {
-            1.0
+        let curve = (1.0 - ((s.life / dur_frames) * 2.0 - 1.0).abs().powi(4)).clamp(0.0, 1.0);
+        let anim_curve = curve.max(alpha);
+        let sid = s.id as f64;
+        let gt = g.t as f64;
+        let (scale, angle) = if is_reindeer {
+            // REAL `main.js:5775`: `rotate(sin(life*0.2+0.3)*10 deg) scale(sizeMult*(1+sin(id*0.53)*0.1))`
+            let sc = if g.prefs.fancy {
+                s.size_mult.max(0.5) * (1.0 + (sid * 0.53).sin() * 0.1)
+            } else {
+                s.size_mult.max(0.5)
+            };
+            let ang = ((s.life * 0.2 + 0.3).sin() * 10.0).to_radians();
+            (sc, ang)
+        } else if g.prefs.fancy {
+            // REAL `main.js:5389`: exact golden/wrath cookie pulse scale & rotation
+            let deg = (sid * 0.69).sin() * 24.0
+                + (gt * (0.35 + (sid * 0.97).sin() * 0.15) + sid).sin()
+                    * (3.0 + (sid * 0.36).sin() * 2.0);
+            let pulse = 1.0
+                + (0.06 + (sid * 0.41).sin() * 0.05)
+                    * (gt * (0.25 + (sid * 0.73).sin() * 0.15) + sid).sin();
+            let sc = s.size_mult.max(0.25)
+                * (1.0 + (sid * 0.53).sin() * 0.2)
+                * anim_curve.max(0.35)
+                * pulse;
+            (sc, deg.to_radians())
         } else {
-            (0.65 + 0.35 * curve) * s.size_mult.max(0.5)
-        };
-        let angle = if is_reindeer {
-            // REAL `main.js:5775`: `rotate(Math.sin(me.life * 0.2 + 0.3) * 10 deg)`
-            ((s.life * 0.2 + 0.3).sin() * 10.0).to_radians()
-        } else {
-            ((g.t as f64 + s.id as f64 * 17.0) * 0.05).sin() * 0.14
+            (s.size_mult.max(0.25) * anim_curve.max(0.35), 0.0)
         };
         let size = if is_reindeer {
-            sp_w
+            ((sp_w * scale).min(w - 2.0).max(2.0) * steps).round() / steps
         } else {
             ((sp_w * scale).min(w - 2.0).min((h - 3.0) / aspect) * steps).round() / steps
         };
@@ -175,7 +205,7 @@ pub fn render_shimmers(
         if size <= 0.0 {
             continue;
         }
-        let height = size * aspect;
+        let height = size * img_ratio * aspect;
         let dx = if is_reindeer {
             sx
         } else {
@@ -206,7 +236,7 @@ pub fn render_shimmers(
                 &sp, dx, dy,
                 &BlitOpts {
                     alpha_scale: alpha,
-                    brightness: if hover { 1.2 } else { 1.0 },
+                    brightness: if hover { 1.25 } else { 1.0 },
                     keep_text: true,
                     ..Default::default()
                 },
@@ -229,6 +259,9 @@ pub fn render_popups(screen: &mut ScreenBuffer, state: &UiState, g: &GameState) 
     }
     let w = screen.width as i32;
     let h = screen.height as i32;
+    if w < 12 || h < 6 {
+        return;
+    }
     let win_w = g.window_w.max(300.0);
     let win_h = g.window_h.max(200.0);
     let now = now_ms();
@@ -240,7 +273,7 @@ pub fn render_popups(screen: &mut ScreenBuffer, state: &UiState, g: &GameState) 
         if age >= 1.0 || age < 0.0 {
             continue;
         }
-        let lines = parse_rich_html(&p.text, (w - 6).clamp(20, 44) as usize);
+        let lines = parse_rich_html(&p.text, (w - 6).clamp(8, 44) as usize);
         if lines.is_empty() {
             continue;
         }
@@ -251,9 +284,9 @@ pub fn render_popups(screen: &mut ScreenBuffer, state: &UiState, g: &GameState) 
                 content_w = content_w.max(lw);
             }
         }
-        let box_w = (content_w as i32 + 4).min(w - 4);
+        let box_w = (content_w as i32 + 4).clamp(6, (w - 4).max(6)).min(w);
         let max_lines = lines.len().min(4);
-        let box_h = max_lines as i32 + 2;
+        let box_h = (max_lines as i32 + 2).min(h);
 
         let base_x = match p.term_x {
             Some(tx) => tx - box_w / 2,
@@ -270,12 +303,30 @@ pub fn render_popups(screen: &mut ScreenBuffer, state: &UiState, g: &GameState) 
         let px = base_x.clamp(1, (w - box_w - 1).max(1)) as f64;
         let py = (base_y as f64 - float_rise).clamp(1.0, (h - box_h - 1).max(1) as f64);
         let opacity = ((1.0 - age) / 0.28).clamp(0.0, 1.0);
+        if opacity < screen.min_sprite_opacity() {
+            continue;
+        }
         let text_y = if screen.minimal {
             let x = px as i32 + 1;
-            let y = free_overlay_row(screen, x, py as i32 + 1, box_w - 2, max_lines as i32);
-            screen.fill_rect(x, y, box_w - 2, max_lines as i32, ' ', THEME.text, Some(THEME.bg_deep), 0);
+            let y = free_overlay_row(screen, x, py as i32 + 1, (box_w - 2).max(1), max_lines as i32);
+            screen.fill_rect(x, y, (box_w - 2).max(1), max_lines as i32, ' ', THEME.text, Some(THEME.bg_deep), 0);
             y as f64
         } else {
+            // REAL `.particle.title` (`style.css:1286-1292`): soft dark translucent pill behind floating text
+            if has_px {
+                screen.draw_plate(px + 0.5, py + 0.5, (box_w - 1).max(1) as usize, 0x000000, opacity * 0.52);
+                if max_lines > 1 {
+                    for r in 1..max_lines {
+                        screen.draw_plate(
+                            px + 0.5,
+                            py + 0.5 + r as f64,
+                            (box_w - 1).max(1) as usize,
+                            0x000000,
+                            opacity * 0.45,
+                        );
+                    }
+                }
+            }
             py + 1.0
         };
         let plain_lower = strip_html(&p.text).to_lowercase();
@@ -290,9 +341,21 @@ pub fn render_popups(screen: &mut ScreenBuffer, state: &UiState, g: &GameState) 
                 } else if negative {
                     MENU.red
                 } else {
-                    THEME.gold
+                    0xffffff
                 };
-                caption(screen, px + 2.0, text_y + r as f64, (box_w - 4) as f64, flat.trim(), fg, 1.0, opacity, false);
+                let scale = if r == 0 { 1.05 } else { 0.80 };
+                let serif = has_px && !screen.minimal && r == 0 && !g.prefs.monospace;
+                caption(
+                    screen,
+                    px + 2.0,
+                    text_y + r as f64,
+                    (box_w - 4).max(1) as f64,
+                    flat.trim(),
+                    fg,
+                    scale,
+                    opacity,
+                    serif,
+                );
             }
         }
     }
@@ -340,8 +403,8 @@ fn render_jukebox_overlay(
 ) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(60);
-    let box_h = (sh - 4).min(21);
+    let box_w = (sw - 4).clamp(16, 60).min(sw);
+    let box_h = (sh - 4).clamp(9, 21).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     let has_px = !screen.minimal && screen.pixels.is_some();
@@ -354,7 +417,41 @@ fn render_jukebox_overlay(
 
     let mut ry = by + 2;
     let (_, track_name) = MUSIC_TRACKS[g.jukebox.on_track];
-    screen.draw_text(bx + 2, ry, &format!("Music: {track_name}"), THEME.cyan, None, ATTR_BOLD, (box_w - 4) as usize);
+    let icon_w = if !screen.minimal && box_w >= 26 {
+        if let Some(sp) = sprites.get_icon([31, 12], 4.0, 2.0) {
+            screen.blit_sprite(&sp, (bx + 2) as f64, ry as f64, &BlitOpts::default());
+            5
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let music_hdr = format!("Music: {track_name} (C418)");
+    if has_px {
+        label_left(
+            screen,
+            (bx + 2 + icon_w) as f64,
+            ry as f64,
+            (box_w - 4 - icon_w).max(6) as f64,
+            &music_hdr,
+            THEME.cyan,
+            0.92,
+            1.0,
+            false,
+            true,
+        );
+    } else {
+        screen.draw_text(
+            bx + 2 + icon_w,
+            ry,
+            &music_hdr,
+            THEME.cyan,
+            None,
+            ATTR_BOLD,
+            (box_w - 4 - icon_w).max(6) as usize,
+        );
+    }
     ry += 1;
 
     let jb = &g.jukebox;
@@ -383,7 +480,7 @@ fn render_jukebox_overlay(
             HitAction::JukeboxToggleLoop,
         ),
     ];
-    let mut mx = bx + 2;
+    let mut mx = bx + 2 + icon_w;
     for (id, lbl, active, fg, act) in m_btns {
         let bw = lbl.len() as i32 + 1;
         if mx + bw > bx + box_w - 2 {
@@ -413,24 +510,40 @@ fn render_jukebox_overlay(
     let cur_snd_idx = (jb.on_sound as usize).min(sounds.len().saturating_sub(1));
     let cur_snd_name = sounds.get(cur_snd_idx).copied().unwrap_or("tick");
     if has_px {
-        hairline(screen, bx + 2, ry - 1, box_w - 4);
+        hairline(screen, bx + 2, ry - 1, (box_w - 4).max(1));
     } else {
-        screen.draw_h_line(bx + 2, ry - 1, box_w - 4, THEME.border, None, '─');
+        screen.draw_h_line(bx + 2, ry - 1, (box_w - 4).max(1), THEME.border, None, '─');
     }
-    screen.draw_text(
-        bx + 2,
-        ry,
-        &format!("SFX ({}/{}): {cur_snd_name}.mp3", cur_snd_idx + 1, sounds.len()),
-        THEME.gold,
-        None,
-        ATTR_BOLD,
-        (box_w - 4) as usize,
-    );
+    let sfx_hdr = format!("SFX ({}/{}): {cur_snd_name}.mp3", cur_snd_idx + 1, sounds.len());
+    if has_px {
+        label_left(
+            screen,
+            (bx + 2) as f64,
+            ry as f64,
+            (box_w - 4).max(4) as f64,
+            &sfx_hdr,
+            MENU.gold,
+            0.90,
+            1.0,
+            false,
+            true,
+        );
+    } else {
+        screen.draw_text(
+            bx + 2,
+            ry,
+            &sfx_hdr,
+            THEME.gold,
+            None,
+            ATTR_BOLD,
+            (box_w - 4).max(4) as usize,
+        );
+    }
     ry += 1;
 
     let s_btns = [
         ("jbSfxPrev", "< Prev", THEME.text_bright, HitAction::JukeboxSetSound(cur_snd_idx as i32 - 1)),
-        ("jbSfxPlay", "♪ Play SFX", THEME.green, HitAction::JukeboxSetSound(cur_snd_idx as i32)),
+        ("jbSfxPlay", "Play SFX", THEME.green, HitAction::JukeboxSetSound(cur_snd_idx as i32)),
         ("jbSfxNext", "Next >", THEME.text_bright, HitAction::JukeboxSetSound(cur_snd_idx as i32 + 1)),
         ("jbSfxRand", "Random", THEME.cyan, HitAction::JukeboxRandomSound),
     ];
@@ -459,12 +572,12 @@ fn render_jukebox_overlay(
     }
     ry += 2;
 
-    let list_h = (by + box_h - 1 - ry).max(2) as usize;
+    let list_h = (by + box_h - 1 - ry).max(1) as usize;
     let max_scroll = sounds.len().saturating_sub(list_h);
     let cur_scroll = state.scroll_get("jukebox").min(max_scroll);
     state.scroll_set("jukebox", cur_scroll);
 
-    let mut jscroll = HitRegion::new("jukeboxScroll", bx + 1, ry, box_w - 2, list_h as i32, 88);
+    let mut jscroll = HitRegion::new("jukeboxScroll", bx + 1, ry, (box_w - 2).max(1), list_h as i32, 88);
     jscroll.on_wheel = Some(WheelAction::Scroll {
         key: "jukebox".into(),
         step: 2,
@@ -473,7 +586,7 @@ fn render_jukebox_overlay(
     screen.add_hit(jscroll);
 
     let mouse = state.mouse;
-    let list_w = if sounds.len() > list_h { box_w - 5 } else { box_w - 4 };
+    let list_w = if sounds.len() > list_h { (box_w - 5).max(4) } else { (box_w - 4).max(4) };
     for i in 0..list_h {
         let idx = cur_scroll + i;
         if idx >= sounds.len() {
@@ -490,7 +603,6 @@ fn render_jukebox_overlay(
         } else {
             THEME.bg_panel
         };
-        let tbg = if has_px { None } else { Some(bg) };
         if has_px {
             let (tag, rgba) = if is_sel {
                 ("jbSel", [54, 42, 22, 180])
@@ -500,18 +612,30 @@ fn render_jukebox_overlay(
                 ("jbRow", [10, 10, 10, 110])
             };
             screen.paint_rgba_surface(bx + 2, row_y, list_w, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            label_left(
+                screen,
+                (bx + 3) as f64,
+                row_y as f64,
+                (list_w - 2).max(1) as f64,
+                &format!("{}{:>2}. {s_name}.mp3", if is_sel { "* " } else { "  " }, idx + 1),
+                if is_sel { MENU.gold } else { 0xffffff },
+                0.85,
+                1.0,
+                false,
+                is_sel,
+            );
         } else {
             screen.fill_rect(bx + 2, row_y, list_w, 1, ' ', THEME.text, Some(bg), 0);
+            screen.draw_text(
+                bx + 3,
+                row_y,
+                &format!("{}{:>2}. {s_name}.mp3", if is_sel { "♪ " } else { "  " }, idx + 1),
+                if is_sel { THEME.gold } else { THEME.text_bright },
+                Some(bg),
+                if is_sel { ATTR_BOLD } else { 0 },
+                (list_w - 2).max(1) as usize,
+            );
         }
-        screen.draw_text(
-            bx + 3,
-            row_y,
-            &format!("{}{:>2}. {s_name}.mp3", if is_sel { "♪ " } else { "  " }, idx + 1),
-            if is_sel { THEME.gold } else { THEME.text_bright },
-            tbg,
-            if is_sel { ATTR_BOLD } else { 0 },
-            (list_w - 2).max(1) as usize,
-        );
         let mut rhit = HitRegion::new(format!("jbSfxRow-{idx}"), bx + 2, row_y, list_w, 1, 89);
         rhit.on_click = Some(HitAction::JukeboxSetSound(idx as i32));
         screen.add_hit(rhit);
@@ -542,13 +666,13 @@ pub fn render_choice_selector(
     let choices = choice_selector_items(g, uid);
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(52);
-    let max_list_h = (sh - 10).clamp(4, 14) as usize;
-    let box_h = (sh - 4).min(if choices.is_empty() {
+    let box_w = (sw - 4).clamp(14, 52).min(sw);
+    let max_list_h = (sh - 10).clamp(2, 14) as usize;
+    let box_h = (sh - 4).max(4).min(if choices.is_empty() {
         7
     } else {
         choices.len().min(max_list_h) as i32 + 4
-    });
+    }).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     let has_px = !screen.minimal && screen.pixels.is_some();
@@ -565,7 +689,7 @@ pub fn render_choice_selector(
     let cur_scroll = state.scroll_get("choiceSel").min(max_scroll);
     state.scroll_set("choiceSel", cur_scroll);
 
-    let mut cscroll = HitRegion::new("choiceSelScroll", bx + 1, list_y, box_w - 2, list_h as i32, 88);
+    let mut cscroll = HitRegion::new("choiceSelScroll", bx + 1, list_y, (box_w - 2).max(1), list_h as i32, 88);
     cscroll.on_wheel = Some(WheelAction::Scroll {
         key: "choiceSel".into(),
         step: 1,
@@ -574,6 +698,8 @@ pub fn render_choice_selector(
     screen.add_hit(cscroll);
 
     let mouse = state.mouse;
+    let has_sb = choices.len() > list_h;
+    let row_w = if has_sb { (box_w - 5).max(4) } else { (box_w - 4).max(4) };
     for i in 0..list_h {
         let idx = cur_scroll + i;
         if idx >= choices.len() {
@@ -582,7 +708,7 @@ pub fn render_choice_selector(
         let (cid, cname) = &choices[idx];
         let ry = list_y + i as i32;
         let is_sel = *cid == g.choice_selector_selected;
-        let hover = mouse.y == ry && mouse.x >= bx + 2 && mouse.x < bx + box_w - 2;
+        let hover = mouse.y == ry && mouse.x >= bx + 2 && mouse.x < bx + 2 + row_w;
         let bg = if is_sel {
             THEME.bg_active
         } else if hover {
@@ -590,7 +716,6 @@ pub fn render_choice_selector(
         } else {
             THEME.bg_panel
         };
-        let tbg = if has_px { None } else { Some(bg) };
         if has_px {
             let (tag, rgba) = if is_sel {
                 ("chSel", [54, 42, 22, 180])
@@ -599,22 +724,60 @@ pub fn render_choice_selector(
             } else {
                 ("chRow", [10, 10, 10, 110])
             };
-            screen.paint_rgba_surface(bx + 2, ry, box_w - 4, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            screen.paint_rgba_surface(bx + 2, ry, row_w, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            let icon = match upg.name {
+                "Milk selector" => ALL_MILKS.get(*cid as usize).map(|m| m.icon),
+                "Background selector" => ALL_BGS.get(*cid as usize).map(|b| b.icon),
+                "Golden cookie sound selector" => Some(match *cid {
+                    1 => [22, 6],
+                    2 => [27, 6],
+                    3 => [9, 10],
+                    4 => [8, 10],
+                    _ => [0, 7],
+                }),
+                _ => None,
+            };
+            let mut text_x = bx + 3;
+            let mut text_w = (row_w - 2).max(1);
+            if let Some(ic) = icon {
+                if row_w >= 10 {
+                    if let Some(sp) = sprites.get_icon(ic, 2.0, 1.0) {
+                        screen.blit_sprite(&sp, (bx + 2) as f64, ry as f64, &BlitOpts::default());
+                        text_x = bx + 5;
+                        text_w = (row_w - 4).max(1);
+                    }
+                }
+            }
+            label_left(
+                screen,
+                text_x as f64,
+                ry as f64,
+                text_w as f64,
+                &format!("{}{cname}", if is_sel { "* " } else { "" }),
+                if is_sel { MENU.gold } else { 0xffffff },
+                0.88,
+                1.0,
+                false,
+                is_sel,
+            );
         } else {
-            screen.fill_rect(bx + 2, ry, box_w - 4, 1, ' ', THEME.text, Some(bg), 0);
+            screen.fill_rect(bx + 2, ry, row_w, 1, ' ', THEME.text, Some(bg), 0);
+            screen.draw_text(
+                bx + 3,
+                ry,
+                &format!("{}{cname}", if is_sel { "* " } else { "  " }),
+                if is_sel { THEME.gold } else { THEME.text_bright },
+                Some(bg),
+                if is_sel { ATTR_BOLD } else { 0 },
+                (row_w - 2).max(1) as usize,
+            );
         }
-        screen.draw_text(
-            bx + 3,
-            ry,
-            &format!("{}{cname}", if is_sel { "* " } else { "  " }),
-            if is_sel { THEME.gold } else { THEME.text_bright },
-            tbg,
-            if is_sel { ATTR_BOLD } else { 0 },
-            (box_w - 6).max(1) as usize,
-        );
-        let mut rhit = HitRegion::new(format!("choicePick-{cid}"), bx + 2, ry, box_w - 4, 1, 89);
+        let mut rhit = HitRegion::new(format!("choicePick-{cid}"), bx + 2, ry, row_w, 1, 89);
         rhit.on_click = Some(HitAction::ChoicePick(uid, *cid));
         screen.add_hit(rhit);
+    }
+    if has_sb {
+        screen.draw_scrollbar(bx + box_w - 2, list_y, list_h as i32, cur_scroll, choices.len(), list_h);
     }
 }
 
@@ -633,16 +796,22 @@ pub fn render_notifications(
     }
     let sw = screen.width as i32;
     let sh = screen.height as i32;
+    if sw < 14 || sh < 8 {
+        return;
+    }
     let mouse = state.mouse;
     let has_px = screen.pixels.is_some();
 
-    let toast_w = ((sw as f64 * 0.42).floor() as i32).clamp(24, 54).min((sw - 2).max(10));
+    let toast_w = ((sw as f64 * 0.42).floor() as i32)
+        .clamp(24, 54)
+        .min((sw - 2).max(10))
+        .min(sw);
     let tx = (sw - toast_w) / 2;
     let mut ty = (sh - 2).max(1);
 
     if g.notes.len() > 1 {
         let lbl = format!(" Close all ({}) ", g.notes.len());
-        let cw = lbl.len() as i32;
+        let cw = (lbl.len() as i32).min(toast_w);
         let cx = tx + (toast_w - cw) / 2;
         button(
             screen,
@@ -663,6 +832,15 @@ pub fn render_notifications(
     }
 
     for n in g.notes.iter().take(4) {
+        // REAL `main.js:6243-6259` + `prefs.notifs` (fast notes): fade out over last 10 ticks
+        let opacity = if (n.quick > 0.0 || g.prefs.notifs) && n.life < 10.0 {
+            (n.life / 10.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if opacity < screen.min_sprite_opacity() {
+            continue;
+        }
         let title = strip_html(&n.title);
         let desc: String = strip_html(&n.desc).split_whitespace().collect::<Vec<_>>().join(" ");
         let sp = if screen.minimal { None } else { sprites.get_icon(n.pic, 4.0, 2.0) };
@@ -709,39 +887,80 @@ pub fn render_notifications(
                 tx as f64 + if has_px { 1.5 } else { 2.0 },
                 (ty + 1) as f64,
                 &BlitOpts {
+                    alpha_scale: opacity,
                     brightness: if hover { 1.15 } else { 1.0 },
                     ..Default::default()
                 },
             );
         }
 
-        let first = if has_px {
-            ty as f64 + if body.len() > 1 { 0.45 } else { 0.85 }
-        } else {
-            ty as f64
-        };
-        if has_px {
-            screen.draw_overlay_text(text_x as f64, first, &title, MENU.gold, text_w.saturating_sub(3).max(4), 1.0);
+        if !screen.minimal && has_px {
+            let title_room = text_w.saturating_sub(3).max(4) as f64;
+            if body.is_empty() {
+                // `.note.nodesc h3 { text-align: center; }` (`style.css:2897-2900`)
+                caption(
+                    screen,
+                    text_x as f64,
+                    ty as f64 + 1.5,
+                    title_room,
+                    &title,
+                    0xffffff,
+                    0.95,
+                    opacity,
+                    false,
+                );
+            } else {
+                let first = ty as f64 + if body.len() > 1 { 0.45 } else { 0.72 };
+                label_left(
+                    screen,
+                    text_x as f64,
+                    first,
+                    title_room,
+                    &title,
+                    MENU.gold,
+                    0.92,
+                    opacity,
+                    false,
+                    true,
+                );
+                if body.len() == 1 {
+                    hairline(screen, text_x, ty + 1, text_w.min((toast_w - 4).max(1) as usize) as i32);
+                }
+                for (k, line) in body.iter().enumerate() {
+                    label_left(
+                        screen,
+                        text_x as f64,
+                        first + 1.1 + k as f64 * 0.95,
+                        text_w as f64,
+                        line,
+                        if k > 0 { 0x999999 } else { MENU.ink },
+                        0.78,
+                        opacity * 0.85,
+                        false,
+                        false,
+                    );
+                }
+            }
         } else {
             let t = format!(" {} ", truncate_text(&title, (toast_w - 8).max(4) as usize));
             let fg = if screen.minimal { THEME.gold } else { MENU.gold };
             screen.draw_text(tx + 2, ty, &t, fg, Some(toast_bg), ATTR_BOLD, (toast_w - 6) as usize);
-        }
-        for (k, line) in body.iter().enumerate() {
-            screen.draw_overlay_text(
-                text_x as f64,
-                first + 1.0 + k as f64,
-                line,
-                if screen.minimal { THEME.text } else if k > 0 { MENU.ink } else { 0xffffff },
-                text_w,
-                1.0,
-            );
+            for (k, line) in body.iter().enumerate() {
+                screen.draw_overlay_text(
+                    text_x as f64,
+                    (ty + 1 + k as i32) as f64,
+                    line,
+                    if screen.minimal { THEME.text } else if k > 0 { MENU.ink } else { 0xffffff },
+                    text_w,
+                    opacity,
+                );
+            }
         }
 
         let close_x = tx + toast_w - 4;
         let hot = mouse.y == ty && mouse.x >= close_x && mouse.x < close_x + 3;
-        if has_px {
-            caption(screen, close_x as f64, ty as f64 + 0.28, 3.0, "x", if hot { 0xffffff } else { MENU.red }, 1.0, 1.0, false);
+        if !screen.minimal && has_px {
+            caption(screen, close_x as f64, ty as f64 + 0.28, 3.0, "x", if hot { 0xffffff } else { 0xcccccc }, 1.0, opacity, false);
         } else {
             let close = if screen.minimal { "[x]" } else { " x " };
             screen.draw_text(close_x, ty, close, if screen.minimal && hot { THEME.text } else { MENU.red }, Some(toast_bg), ATTR_BOLD, 3);
@@ -791,13 +1010,21 @@ pub fn render_sesame_panel(
     if !g.sesame || !state.show_sesame {
         return;
     }
-    let w = 60.min(screen.width as i32 - 4);
-    let h = 22.min(screen.height as i32 - 4);
-    let (x, y) = (2, 2);
+    let sw = screen.width as i32;
+    let sh = screen.height as i32;
+    let w = 60.min((sw - 4).max(16)).min(sw);
+    let h = 22.min((sh - 4).max(8)).min(sh);
+    let (x, y) = (2.min((sw - w).max(0)), 2.min((sh - h).max(0)));
+    let has_px = !screen.minimal && screen.pixels.is_some();
 
     let bg = if screen.minimal { THEME.bg_panel } else { THEME.bg_modal };
-    if !screen.minimal && screen.pixels.is_some() {
+    if has_px {
         dialog_framed(screen, sprites, state, x, y, w, h, "Open Sesame (Dev Tools)", "sesameClose", Some(HitAction::SesameClose), 96);
+        if w >= 24 {
+            if let Some(sp) = sprites.get_icon([10, 6], 2.0, 1.0) {
+                screen.blit_sprite(&sp, (x + 1) as f64, y as f64 + 0.5, &BlitOpts::default());
+            }
+        }
     } else {
         screen.draw_box(x, y, w, h, THEME.pink, bg, !screen.minimal, Some("Open Sesame (Dev Tools)"), THEME.pink);
         button(
@@ -822,12 +1049,14 @@ pub fn render_sesame_panel(
     screen.add_hit(bg_hit);
 
     let tab = state.sesame_tab.as_str();
+    let tab_y = if has_px { y + 2 } else { y + 1 };
+    let t1_w = 15.min((w - 4).max(4));
     button(
         screen,
         state,
         x + 2,
-        y + 1,
-        15,
+        tab_y,
+        t1_w,
         "General Tools",
         ButtonOpts {
             id: "sesameTab-general".into(),
@@ -838,22 +1067,24 @@ pub fn render_sesame_panel(
             ..Default::default()
         },
     );
-    button(
-        screen,
-        state,
-        x + 18,
-        y + 1,
-        20,
-        "Golden Cookie FX",
-        ButtonOpts {
-            id: "sesameTab-golden".into(),
-            z: 96,
-            active: tab == "golden",
-            fg: Some(if tab == "golden" { THEME.gold } else { THEME.text_muted }),
-            on_click: Some(HitAction::SesameTab("golden".into())),
-            ..Default::default()
-        },
-    );
+    if x + 18 + 8 <= x + w - 2 {
+        button(
+            screen,
+            state,
+            x + 18,
+            tab_y,
+            20.min((w - 20).max(6)),
+            "Golden Cookie FX",
+            ButtonOpts {
+                id: "sesameTab-golden".into(),
+                z: 96,
+                active: tab == "golden",
+                fg: Some(if tab == "golden" { THEME.gold } else { THEME.text_muted }),
+                on_click: Some(HitAction::SesameTab("golden".into())),
+                ..Default::default()
+            },
+        );
+    }
 
     let mut actions: Vec<(String, String)> = Vec::new();
     if tab == "golden" {
@@ -896,13 +1127,16 @@ pub fn render_sesame_panel(
         }
     }
 
-    let mut ay = y + 3;
+    let mut ay = tab_y + 2;
+    if has_px {
+        hairline(screen, x + 2, tab_y + 1, (w - 4).max(1));
+    }
     let mut ax = x + 2;
     for (i, (lbl, act_key)) in actions.into_iter().enumerate() {
-        let bw = (lbl.len() as i32 + 2).min(w - 4);
+        let bw = (lbl.len() as i32 + 2).min((w - 4).max(4));
         if ax + bw > x + w - 2 {
             ax = x + 2;
-            ay += if screen.minimal { 1 } else { 2 };
+            ay += 1;
         }
         if ay >= y + h - 1 {
             break;
@@ -919,7 +1153,12 @@ pub fn render_sesame_panel(
                 id: format!("sesameAct-{tab}-{i}"),
                 z: 96,
                 danger: is_danger,
-                fg: Some(if is_danger { THEME.red } else { THEME.gold }),
+                primary: !is_danger && has_px,
+                fg: if has_px {
+                    None
+                } else {
+                    Some(if is_danger { THEME.red } else { THEME.gold })
+                },
                 on_click: Some(HitAction::SesameAction(act_key)),
                 ..Default::default()
             },
@@ -947,10 +1186,11 @@ pub fn render_sleep_overlay(
     back.on_click = Some(HitAction::ResumeSleep);
     screen.add_hit(back);
 
-    let box_w = (sw - 4).min(58);
-    let box_h = 9;
+    let box_w = (sw - 4).clamp(14, 58).min(sw);
+    let box_h = 9.min((sh - 2).max(6)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
+    let has_px = !screen.minimal && screen.pixels.is_some();
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, "Sleep Mode", "", None, 98);
 
     let msg = match (screen.minimal, g.has("Twin Gates of Transcendence")) {
@@ -959,17 +1199,25 @@ pub fn render_sleep_overlay(
         (false, true) => "Cookie Clicker is in sleep mode and generating offline CpS.",
         (false, false) => "Cookie Clicker is in sleep mode to save resources while inactive.",
     };
-    screen.draw_centered(bx + 2, by + 2, box_w - 4, msg, THEME.text_bright, None, 0);
-    screen.draw_centered(
-        bx + 2,
-        by + 4,
-        box_w - 4,
-        "Click below or press Space / Enter to resume.",
-        THEME.text_muted,
-        None,
-        ATTR_ITALIC,
-    );
-    let btn_w = 16;
+    let text_w = (box_w - 4).max(6);
+    let lines = wrap_text_lines(msg, text_w as usize, 2);
+    for (i, line) in lines.iter().enumerate() {
+        if has_px {
+            caption(screen, (bx + 2) as f64, (by + 2 + i as i32) as f64, text_w as f64, line, MENU.ink, 0.90, 1.0, false);
+        } else {
+            screen.draw_centered(bx + 2, by + 2 + i as i32, text_w, line, THEME.text_bright, None, 0);
+        }
+    }
+    let hint_y = (by + 4).min(by + box_h - 3);
+    if hint_y > by + 2 {
+        let hint = "Click below or press Space / Enter to resume.";
+        if has_px {
+            caption(screen, (bx + 2) as f64, hint_y as f64, text_w as f64, hint, MENU.muted, 0.82, 0.9, false);
+        } else {
+            screen.draw_centered(bx + 2, hint_y, text_w, hint, THEME.text_muted, None, ATTR_ITALIC);
+        }
+    }
+    let btn_w = 16.min(text_w);
     let btn_x = bx + (box_w - btn_w) / 2;
     button(
         screen,
@@ -981,7 +1229,8 @@ pub fn render_sleep_overlay(
         ButtonOpts {
             id: "sleepResumeBtn".into(),
             z: 98,
-            fg: Some(THEME.green),
+            primary: has_px,
+            fg: if has_px { None } else { Some(THEME.green) },
             on_click: Some(HitAction::ResumeSleep),
             ..Default::default()
         },
@@ -1002,14 +1251,27 @@ pub fn draw_text_input_box(
     placeholder: &str,
     focused: bool,
 ) {
+    if w < 3 {
+        return;
+    }
+    let has_px = !screen.minimal && screen.pixels.is_some();
     let bg = match (screen.minimal, focused) {
         (true, true) => THEME.bg_hover,
         (true, false) => THEME.bg_deep,
-        (false, true) => 0x372619,
+        (false, true) => 0x181512,
         (false, false) => MENU.well,
     };
-    screen.fill_rect(x, y, w, 1, ' ', THEME.text_bright, Some(bg), 0);
-    let inner_w = (w - 2).max(4) as usize;
+    let text_bg = if has_px {
+        None
+    } else {
+        Some(bg)
+    };
+    if has_px {
+        input_well(screen, x, y, w, focused);
+    } else {
+        screen.fill_rect(x, y, w, 1, ' ', THEME.text_bright, Some(bg), 0);
+    }
+    let inner_w = (w - 2).max(1) as usize;
     let chars: Vec<char> = value.chars().collect();
     let cur = cursor.min(chars.len());
     let offset = if chars.len() > inner_w.saturating_sub(1) {
@@ -1019,16 +1281,16 @@ pub fn draw_text_input_box(
     };
     let display: String = chars.iter().skip(offset).take(inner_w).collect();
     if value.is_empty() && !placeholder.is_empty() {
-        let fg = if screen.minimal { THEME.text_muted } else { THEME.text_dim };
-        screen.draw_text(x + 1, y, placeholder, fg, Some(bg), ATTR_ITALIC, inner_w);
+        let fg = if screen.minimal { THEME.text_muted } else { MENU.muted };
+        screen.draw_text(x + 1, y, placeholder, fg, text_bg, ATTR_ITALIC, inner_w);
     } else {
-        screen.draw_text(x + 1, y, &display, THEME.text_bright, Some(bg), 0, inner_w);
+        screen.draw_text(x + 1, y, &display, THEME.text_bright, text_bg, 0, inner_w);
     }
     if focused {
         let rel = cur.saturating_sub(offset).min(inner_w.saturating_sub(1));
         let cx = x + 1 + rel as i32;
         let ch_at = chars.get(cur).copied().unwrap_or(' ');
-        screen.set_cell(cx, y, ch_at, THEME.bg_deep, Some(THEME.gold), ATTR_BOLD);
+        screen.set_cell(cx, y, ch_at, MENU.well, Some(THEME.gold), ATTR_BOLD);
     }
 }
 
@@ -1119,8 +1381,8 @@ pub fn render_game_prompt(
 
     // Standard / Input Prompts
     let min_w = if screen.minimal && prompt.id == "ImportSave" { 54 } else { 44 };
-    let box_w = ((sw as f64 * 0.62).floor() as i32).clamp(min_w, 68).min((sw - 2).max(12));
-    let inner_w = (box_w - 4).max(12) as usize;
+    let box_w = ((sw as f64 * 0.62).floor() as i32).clamp(min_w, 68).min((sw - 2).max(12)).min(sw.max(4));
+    let inner_w = (box_w - 4).max(6) as usize;
     let mut parsed_lines = parse_rich_html(&prompt.raw_content, inner_w);
     if !prompt.raw_content.to_lowercase().contains("<h") {
         let lbl = if prompt.id == "SpendLump" {
@@ -1143,11 +1405,12 @@ pub fn render_game_prompt(
     };
     let body_lines: Vec<RichLine> = parsed_lines.into_iter().skip(1).collect();
 
+    let has_px = !screen.minimal && screen.pixels.is_some();
     let gene_export = prompt.id == "YouExport";
     let has_input = state.prompt_input.editable || gene_export || prompt.id == "ExportSave";
     let extra_input_h = if has_input { 4 } else { 0 };
-    let max_body_h = (body_lines.len() as i32).min((sh - 12 - extra_input_h).max(3)).max(3);
-    let box_h = (max_body_h + extra_input_h + 6).min(sh - 2);
+    let max_body_h = (body_lines.len() as i32).min((sh - 12 - extra_input_h).max(2)).max(2);
+    let box_h = (max_body_h + extra_input_h + 6).min((sh - 2).max(6)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
 
@@ -1177,16 +1440,47 @@ pub fn render_game_prompt(
         });
         screen.add_hit(pscroll);
     }
-    draw_rich_lines(
-        screen,
-        &body_lines,
-        bx + 2,
-        cy,
-        inner_w as i32,
-        max_body_h,
-        None,
-        state.prompt_input.scroll,
-    );
+    if has_px {
+        for r in 0..max_body_h {
+            let idx = state.prompt_input.scroll + r as usize;
+            if idx >= body_lines.len() {
+                break;
+            }
+            let ry = cy + r;
+            match &body_lines[idx] {
+                RichLine::Divider => hairline(screen, bx + 2, ry, inner_w as i32),
+                RichLine::Spans(sps) => {
+                    let recolored: Vec<RichSpan> = sps
+                        .iter()
+                        .map(|sp| RichSpan {
+                            text: sp.text.clone(),
+                            fg: if (sp.attr & ATTR_ITALIC) != 0 {
+                                MENU.muted
+                            } else if sp.fg == THEME.text {
+                                MENU.ink
+                            } else {
+                                sp.fg
+                            },
+                            attr: sp.attr,
+                        })
+                        .collect();
+                    let one = RichLine::Spans(recolored);
+                    draw_rich_lines(screen, std::slice::from_ref(&one), bx + 2, ry, inner_w as i32, 1, None, 0);
+                }
+            }
+        }
+    } else {
+        draw_rich_lines(
+            screen,
+            &body_lines,
+            bx + 2,
+            cy,
+            inner_w as i32,
+            max_body_h,
+            None,
+            state.prompt_input.scroll,
+        );
+    }
     cy += max_body_h + 1;
 
     match prompt.id.as_str() {
@@ -1204,14 +1498,20 @@ pub fn render_game_prompt(
         }
         "ExportSave" => {
             let preview: String = state.prompt_input.value.chars().take(inner_w * 2).collect();
-            screen.draw_text(bx + 2, cy, &truncate_text(&preview, inner_w), THEME.cyan, Some(0x081018), 0, inner_w);
+            if has_px {
+                input_well(screen, bx + 2, cy, inner_w as i32, false);
+                screen.draw_text(bx + 3, cy, &truncate_text(&preview, inner_w.saturating_sub(2)), THEME.cyan, None, 0, inner_w.saturating_sub(2));
+            } else {
+                screen.draw_text(bx + 2, cy, &truncate_text(&preview, inner_w), THEME.cyan, Some(0x081018), 0, inner_w);
+            }
             cy += 1;
+            let copy_w = 20.min(inner_w as i32);
             button(
                 screen,
                 state,
                 bx + 2,
                 cy,
-                20,
+                copy_w,
                 "Copy to Clipboard",
                 ButtonOpts {
                     id: "exportCopyClip".into(),
@@ -1221,21 +1521,23 @@ pub fn render_game_prompt(
                     ..Default::default()
                 },
             );
-            button(
-                screen,
-                state,
-                bx + 23,
-                cy,
-                16,
-                "Save to File...",
-                ButtonOpts {
-                    id: "exportSaveFile".into(),
-                    z: 101,
-                    fg: Some(THEME.cyan),
-                    on_click: Some(HitAction::ExportSaveFile),
-                    ..Default::default()
-                },
-            );
+            if inner_w as i32 >= 38 {
+                button(
+                    screen,
+                    state,
+                    bx + 23,
+                    cy,
+                    16,
+                    "Save to File...",
+                    ButtonOpts {
+                        id: "exportSaveFile".into(),
+                        z: 101,
+                        fg: Some(THEME.cyan),
+                        on_click: Some(HitAction::ExportSaveFile),
+                        ..Default::default()
+                    },
+                );
+            }
         }
         "ImportSave" => {
             draw_text_input_box(
@@ -1254,12 +1556,13 @@ pub fn render_game_prompt(
             }
             cy += 1;
             let mut ix = bx + 2;
+            let b1_w = 19.min(inner_w as i32);
             button(
                 screen,
                 state,
                 ix,
                 cy,
-                19,
+                b1_w,
                 "Paste Clipboard",
                 ButtonOpts {
                     id: "importPasteClip".into(),
@@ -1269,8 +1572,8 @@ pub fn render_game_prompt(
                     ..Default::default()
                 },
             );
-            ix += 20;
-            if ix + 15 < bx + box_w - 2 {
+            ix += b1_w + 1;
+            if ix + 15 <= bx + box_w - 2 {
                 button(
                     screen,
                     state,
@@ -1288,7 +1591,7 @@ pub fn render_game_prompt(
                 );
                 ix += 16;
             }
-            if state.has_steam_save && ix + 13 < bx + box_w - 2 {
+            if state.has_steam_save && ix + 13 <= bx + box_w - 2 {
                 button(
                     screen,
                     state,
@@ -1307,13 +1610,18 @@ pub fn render_game_prompt(
             }
         }
         "YouExport" => {
-            screen.draw_text(bx + 2, cy, &state.prompt_input.value, THEME.cyan, None, 0, inner_w);
+            if has_px {
+                input_well(screen, bx + 2, cy, inner_w as i32, false);
+                screen.draw_text(bx + 3, cy, &state.prompt_input.value, THEME.cyan, None, 0, inner_w.saturating_sub(2));
+            } else {
+                screen.draw_text(bx + 2, cy, &state.prompt_input.value, THEME.cyan, None, 0, inner_w);
+            }
             button(
                 screen,
                 state,
                 bx + 2,
                 cy + 1,
-                15,
+                15.min(inner_w as i32),
                 "Copy genes",
                 ButtonOpts {
                     id: "copyGenes".into(),
@@ -1398,6 +1706,7 @@ pub fn render_game_prompt(
         } else {
             label.clone()
         };
+        let is_ascend_primary = prompt.id == "Ascend" && i == 0 && has_px;
         button(
             screen,
             state,
@@ -1409,7 +1718,8 @@ pub fn render_game_prompt(
                 id: format!("promptBtn-{i}"),
                 z: 101,
                 active: is_focused,
-                fg: Some(if is_focused { THEME.gold } else { *fg }),
+                primary: is_ascend_primary,
+                fg: if is_ascend_primary { None } else { Some(if is_focused { THEME.gold } else { *fg }) },
                 on_click: Some(act.clone()),
                 ..Default::default()
             },
@@ -1421,92 +1731,128 @@ pub fn render_game_prompt(
 fn render_gift_send_prompt(screen: &mut ScreenBuffer, state: &UiState, sprites: &mut SpriteAtlas) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(60);
-    let box_h = 15;
+    let box_w = (sw - 4).clamp(20, 60).min(sw);
+    let narrow = box_w < 44;
+    let box_h = (if narrow { 17 } else { 15 }).min((sh - 2).max(10)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
+    let has_px = !screen.minimal && screen.pixels.is_some();
 
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, "Send a Gift (Wrapping Paper)", "promptCloseX", Some(HitAction::ClosePrompt), 101);
 
     let p = &state.prompt_input;
-    let amount_label = if screen.minimal { "Cookies (1-1000)" } else { "Cookies to wrap (1 - 1000): [Tab switches field]" };
-    screen.draw_text(bx + 2, by + 2, amount_label, THEME.text_muted, None, 0, (box_w - 4) as usize);
-    draw_text_input_box(screen, bx + 2, by + 3, 18, &p.amount, if p.field == 0 { p.cursor } else { 0 }, "1..1000", p.field == 0);
-    let mut f0 = HitRegion::new("giftAmountFocus", bx + 2, by + 3, 18, 1, 101);
+    let amount_label = if screen.minimal || narrow {
+        "Cookies (1-1000):"
+    } else {
+        "Cookies to wrap (1 - 1000): [Tab switches]"
+    };
+    let amt_w = if narrow { (box_w - 4).max(6) } else { 18.min((box_w - 4).max(6)) };
+    screen.draw_text(bx + 2, by + 2, amount_label, if has_px { MENU.muted } else { THEME.text_muted }, None, 0, (box_w - 4).max(4) as usize);
+    draw_text_input_box(screen, bx + 2, by + 3, amt_w, &p.amount, if p.field == 0 { p.cursor } else { 0 }, "1..1000", p.field == 0);
+    let mut f0 = HitRegion::new("giftAmountFocus", bx + 2, by + 3, amt_w, 1, 101);
     f0.on_click = Some(HitAction::GiftSendField(0));
     screen.add_hit(f0);
 
-    let d_x = bx + 23;
+    let (d_x, d_y) = if narrow { (bx + 2, by + 4) } else { (bx + 23, by + 2) };
     let designs = GIFT_BOX_DESIGNS;
     let design = p.box_idx % designs.len();
     screen.draw_text(
         d_x,
-        by + 2,
+        d_y,
         &format!("Box design ({}/{}):", design + 1, designs.len()),
-        THEME.text_muted,
+        if has_px { MENU.muted } else { THEME.text_muted },
         None,
         0,
-        (box_w - 25).max(8) as usize,
+        (bx + box_w - 2 - d_x).max(6) as usize,
     );
     if screen.minimal {
-        screen.draw_text(d_x, by + 3, &format!("#{:02}", design + 1), THEME.gold, None, ATTR_BOLD, 4);
-        screen.draw_text(bx + 2, by + 4, "Tab: switch fields", THEME.text_muted, None, 0, 20);
+        screen.draw_text(d_x, d_y + 1, &format!("#{:02}", design + 1), THEME.gold, None, ATTR_BOLD, 4);
+        if !narrow {
+            screen.draw_text(bx + 2, by + 4, "Tab: switch fields", THEME.text_muted, None, 0, 20);
+        }
     } else if let Some(sp) = sprites.get_icon(designs[design], 4.0, 2.0) {
-        screen.blit_sprite(&sp, d_x as f64, (by + 3) as f64, &BlitOpts::default());
+        screen.blit_sprite(&sp, d_x as f64, (d_y + 1) as f64, &BlitOpts::default());
     }
-    button(screen, state, d_x + 5, by + 3, 5, " < ", ButtonOpts { id: "giftBoxPrev".into(), z: 101, on_click: Some(HitAction::GiftBoxStep(-1)), ..Default::default() });
-    button(screen, state, d_x + 11, by + 3, 5, " > ", ButtonOpts { id: "giftBoxNext".into(), z: 101, on_click: Some(HitAction::GiftBoxStep(1)), ..Default::default() });
+    if d_x + 16 <= bx + box_w - 2 {
+        button(screen, state, d_x + 5, d_y + 1, 5, " < ", ButtonOpts { id: "giftBoxPrev".into(), z: 101, on_click: Some(HitAction::GiftBoxStep(-1)), ..Default::default() });
+        button(screen, state, d_x + 11, d_y + 1, 5, " > ", ButtonOpts { id: "giftBoxNext".into(), z: 101, on_click: Some(HitAction::GiftBoxStep(1)), ..Default::default() });
+    }
 
-    screen.draw_text(bx + 2, by + 6, &format!("Optional message ({}/100 chars):", p.message.chars().count()), THEME.text_muted, None, 0, (box_w - 4) as usize);
-    draw_text_input_box(screen, bx + 2, by + 7, box_w - 4, &p.message, if p.field == 1 { p.cursor } else { 0 }, "Write a nice note...", p.field == 1);
-    let mut f1 = HitRegion::new("giftMsgFocus", bx + 2, by + 7, box_w - 4, 1, 101);
-    f1.on_click = Some(HitAction::GiftSendField(1));
-    screen.add_hit(f1);
+    let msg_y = if narrow { by + 7 } else { by + 6 };
+    if msg_y + 2 < by + box_h - 2 {
+        screen.draw_text(bx + 2, msg_y, &format!("Optional message ({}/100 chars):", p.message.chars().count()), if has_px { MENU.muted } else { THEME.text_muted }, None, 0, (box_w - 4).max(4) as usize);
+        draw_text_input_box(screen, bx + 2, msg_y + 1, (box_w - 4).max(4), &p.message, if p.field == 1 { p.cursor } else { 0 }, "Write a nice note...", p.field == 1);
+        let mut f1 = HitRegion::new("giftMsgFocus", bx + 2, msg_y + 1, (box_w - 4).max(4), 1, 101);
+        f1.on_click = Some(HitAction::GiftSendField(1));
+        screen.add_hit(f1);
+    }
 
-    if !p.error.is_empty() {
-        screen.draw_text(bx + 2, by + 9, &p.error, THEME.red, None, ATTR_BOLD, (box_w - 4) as usize);
-    } else if screen.minimal {
-        screen.draw_text(bx + 2, by + 9, "Share a code. 1 gift per hour. Expires in 2 days.", THEME.text_muted, None, 0, (box_w - 4) as usize);
-    } else {
-        screen.draw_text(bx + 2, by + 9, "Generates a shareable gift code (1 per hour; expires in 2 days).", THEME.text_dim, None, 0, (box_w - 4) as usize);
+    let info_y = (msg_y + 3).min(by + box_h - 3);
+    if info_y > msg_y + 1 {
+        if !p.error.is_empty() {
+            screen.draw_text(bx + 2, info_y, &p.error, THEME.red, None, ATTR_BOLD, (box_w - 4).max(4) as usize);
+        } else if screen.minimal {
+            screen.draw_text(bx + 2, info_y, "Share a code. 1 gift per hour. Expires in 2 days.", THEME.text_muted, None, 0, (box_w - 4).max(4) as usize);
+        } else {
+            screen.draw_text(bx + 2, info_y, "Generates a shareable gift code (1 per hour; expires in 2 days).", MENU.muted, None, 0, (box_w - 4).max(4) as usize);
+        }
     }
 
     let btn_y = by + box_h - 2;
-    button(screen, state, bx + 2, btn_y, 14, "* Wrap Gift", ButtonOpts { id: "promptBtn-0".into(), z: 101, fg: Some(THEME.green), on_click: Some(HitAction::GiftSendWrap), ..Default::default() });
+    button(screen, state, bx + 2, btn_y, 14.min((box_w - 14).max(6)), "* Wrap Gift", ButtonOpts { id: "promptBtn-0".into(), z: 101, primary: has_px, fg: if has_px { None } else { Some(THEME.green) }, on_click: Some(HitAction::GiftSendWrap), ..Default::default() });
     button(screen, state, bx + box_w - 12, btn_y, 10, "Cancel", ButtonOpts { id: "promptBtn-1".into(), z: 101, fg: Some(THEME.text_muted), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
 
 fn render_gift_send_ready_prompt(screen: &mut ScreenBuffer, state: &UiState, sprites: &mut SpriteAtlas) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(62);
-    let box_h = 11;
+    let box_w = (sw - 4).clamp(18, 62).min(sw);
+    let box_h = 11.min((sh - 2).max(8)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
+    let has_px = !screen.minimal && screen.pixels.is_some();
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, "Gift Wrapped & Ready!", "promptCloseX", Some(HitAction::ClosePrompt), 101);
     if screen.minimal {
-        screen.draw_text(bx + 2, by + 2, "Copy this gift code to share it:", THEME.text, None, ATTR_BOLD, (box_w - 4) as usize);
+        screen.draw_text(bx + 2, by + 2, "Copy this gift code to share it:", THEME.text, None, ATTR_BOLD, (box_w - 4).max(4) as usize);
     } else if let Some(sp) = sprites.get_icon([34, 6], 4.0, 2.0) {
         screen.blit_sprite(&sp, (bx + 2) as f64, (by + 2) as f64, &BlitOpts::default());
     }
     if !screen.minimal {
-        screen.draw_text(bx + 7, by + 2, "Here's your gift code! Copy it to share:", THEME.text_bright, None, ATTR_BOLD, (box_w - 9) as usize);
+        let msg = "Here's your gift code! Copy it to share:";
+        if has_px {
+            label_left(screen, (bx + 7) as f64, (by + 2) as f64 + 0.35, (box_w - 9).max(4) as f64, msg, 0xffffff, 0.90, 1.0, false, true);
+        } else {
+            screen.draw_text(bx + 7, by + 2, msg, THEME.text_bright, None, ATTR_BOLD, (box_w - 9).max(4) as usize);
+        }
     }
     let mut code = state.prompt_input.value.as_str();
-    let width = (box_w - 4) as usize;
-    let rows = if screen.minimal { 3..=7 } else { 5..=5 };
-    let bg = if screen.minimal { THEME.bg_deep } else { 0x081018 };
-    for row in rows {
-        // Generated codes are base64. Keep the final line truncated for long messages.
-        let end = if row == 7 || !screen.minimal { code.len() } else { width.min(code.len()) };
-        screen.draw_text(bx + 2, by + row, &code[..end], THEME.cyan, Some(bg), 0, width);
-        code = &code[end..];
+    let width = (box_w - 4).max(4) as usize;
+    let start_row = if screen.minimal { 3 } else { 4 };
+    let end_row = (box_h - 3).max(start_row);
+    let bg = if screen.minimal { THEME.bg_deep } else { MENU.well };
+    for row in start_row..=end_row {
+        if has_px {
+            input_well(screen, bx + 2, by + row, width as i32, false);
+        }
+        let chunk_chars = if row == end_row { code.chars().count() } else { width.saturating_sub(if has_px { 2 } else { 0 }) };
+        let byte_end = code.char_indices().nth(chunk_chars).map(|(i, _)| i).unwrap_or(code.len());
+        let piece = &code[..byte_end];
+        screen.draw_text(
+            bx + if has_px { 3 } else { 2 },
+            by + row,
+            piece,
+            THEME.cyan,
+            if has_px { None } else { Some(bg) },
+            0,
+            width.saturating_sub(if has_px { 2 } else { 0 }),
+        );
+        code = &code[byte_end..];
         if code.is_empty() {
             break;
         }
     }
     let btn_y = by + box_h - 2;
-    button(screen, state, bx + 2, btn_y, 18, "Copy Gift Code", ButtonOpts { id: "giftCopyCode".into(), z: 101, fg: Some(THEME.green), on_click: Some(HitAction::GiftCopyCode), ..Default::default() });
+    button(screen, state, bx + 2, btn_y, 18.min((box_w - 13).max(6)), "Copy Gift Code", ButtonOpts { id: "giftCopyCode".into(), z: 101, primary: has_px, fg: if has_px { None } else { Some(THEME.green) }, on_click: Some(HitAction::GiftCopyCode), ..Default::default() });
     button(screen, state, bx + box_w - 10, btn_y, 8, "Done", ButtonOpts { id: "promptBtn-0".into(), z: 101, fg: Some(THEME.gold), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
 
@@ -1518,29 +1864,45 @@ fn render_gift_redeem_prompt(
 ) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(60);
-    let box_h = 12;
+    let box_w = (sw - 4).clamp(18, 60).min(sw);
+    let box_h = 12.min((sh - 2).max(9)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
+    let has_px = !screen.minimal && screen.pixels.is_some();
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, "Redeem a Gift", "promptCloseX", Some(HitAction::ClosePrompt), 101);
     let p = &state.prompt_input;
     let valid = !p.value.trim().is_empty() && g.decode_gift_code(&p.value).is_ok();
-    let hint = if screen.minimal { "Paste a gift code with Ctrl+V or Paste Clipboard:" } else { "Paste a Cookie Clicker gift code (Ctrl+V or Paste button):" };
-    screen.draw_text(bx + 2, by + 2, hint, THEME.text_muted, None, 0, (box_w - 4) as usize);
-    draw_text_input_box(screen, bx + 2, by + 3, box_w - 4, &p.value, p.cursor, "Paste gift code...", true);
-
-    if !p.error.is_empty() {
-        screen.draw_text(bx + 2, by + 5, &p.error, THEME.red, None, ATTR_BOLD, (box_w - 4) as usize);
-    } else if valid {
-        screen.draw_text(bx + 2, by + 5, "Valid gift code! Click Redeem or press Enter.", THEME.green, None, ATTR_BOLD, (box_w - 4) as usize);
+    let icon_off = if !screen.minimal && box_w >= 26 {
+        if let Some(sp) = sprites.get_icon([34, 6], 4.0, 2.0) {
+            screen.blit_sprite(&sp, (bx + 2) as f64, (by + 2) as f64, &BlitOpts::default());
+            5
+        } else {
+            0
+        }
     } else {
-        let fg = if screen.minimal { THEME.text_muted } else { THEME.text_dim };
-        screen.draw_text(bx + 2, by + 5, "You can redeem one gift per hour.", fg, None, 0, (box_w - 4) as usize);
+        0
+    };
+    let hint = if screen.minimal { "Paste a gift code with Ctrl+V or Paste Clipboard:" } else { "Paste a Cookie Clicker gift code (Ctrl+V or Paste):" };
+    screen.draw_text(bx + 2 + icon_off, by + 2, hint, if has_px { MENU.muted } else { THEME.text_muted }, None, 0, (box_w - 4 - icon_off).max(4) as usize);
+    let in_y = if icon_off > 0 { by + 4 } else { by + 3 };
+    draw_text_input_box(screen, bx + 2, in_y, (box_w - 4).max(4), &p.value, p.cursor, "Paste gift code...", true);
+
+    let msg_y = (in_y + 2).min(by + box_h - 4);
+    if !p.error.is_empty() {
+        screen.draw_text(bx + 2, msg_y, &p.error, THEME.red, None, ATTR_BOLD, (box_w - 4).max(4) as usize);
+    } else if valid {
+        screen.draw_text(bx + 2, msg_y, "Valid gift code! Click Redeem or press Enter.", THEME.green, None, ATTR_BOLD, (box_w - 4).max(4) as usize);
+    } else {
+        let fg = if screen.minimal { THEME.text_muted } else { MENU.muted };
+        screen.draw_text(bx + 2, msg_y, "You can redeem one gift per hour.", fg, None, 0, (box_w - 4).max(4) as usize);
     }
 
-    button(screen, state, bx + 2, by + 7, 19, "Paste Clipboard", ButtonOpts { id: "giftPasteClip".into(), z: 101, fg: Some(THEME.cyan), on_click: Some(HitAction::GiftRedeemPaste), ..Default::default() });
+    let paste_y = (msg_y + 1).min(by + box_h - 3);
+    if paste_y > in_y {
+        button(screen, state, bx + 2, paste_y, 19.min((box_w - 4).max(6)), "Paste Clipboard", ButtonOpts { id: "giftPasteClip".into(), z: 101, fg: Some(THEME.cyan), on_click: Some(HitAction::GiftRedeemPaste), ..Default::default() });
+    }
     let btn_y = by + box_h - 2;
-    button(screen, state, bx + 2, btn_y, 12, "Redeem", ButtonOpts { id: "promptBtn-0".into(), z: 101, disabled: !valid, fg: Some(if valid { THEME.green } else { THEME.text_dim }), on_click: Some(HitAction::GiftRedeemSubmit), ..Default::default() });
+    button(screen, state, bx + 2, btn_y, 12, "Redeem", ButtonOpts { id: "promptBtn-0".into(), z: 101, disabled: !valid, primary: valid && has_px, fg: if valid && has_px { None } else { Some(if valid { THEME.green } else { THEME.text_dim }) }, on_click: Some(HitAction::GiftRedeemSubmit), ..Default::default() });
     button(screen, state, bx + box_w - 12, btn_y, 10, "Cancel", ButtonOpts { id: "promptBtn-1".into(), z: 101, fg: Some(THEME.text_muted), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
 
@@ -1553,14 +1915,14 @@ fn render_mod_data_prompt(
     let keys: Vec<&String> = g.mod_save_data.keys().collect();
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(58);
-    let box_h = (sh - 4).min((keys.len() as i32 + 7).clamp(9, 18));
+    let box_w = (sw - 4).clamp(18, 58).min(sw);
+    let box_h = (sh - 4).clamp(8, (keys.len() as i32 + 7).clamp(9, 18)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
 
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, &format!("Mod Save Data ({})", keys.len()), "promptCloseX", Some(HitAction::ClosePrompt), 101);
     if keys.is_empty() {
-        screen.draw_centered(bx + 2, by + 3, box_w - 4, "No mod data present in your save.", THEME.text_muted, None, 0);
+        screen.draw_centered(bx + 2, by + 3, (box_w - 4).max(4), "No mod data present in your save.", THEME.text_muted, None, 0);
     } else {
         let list_y = by + 2;
         let list_h = (box_h - 5).max(1) as usize;
@@ -1569,6 +1931,7 @@ fn render_mod_data_prompt(
         let mut mscroll = HitRegion::new("modScroll", bx, list_y, box_w, list_h as i32, 100);
         mscroll.on_wheel = Some(WheelAction::Scroll { key: "__prompt__".into(), step: 1, max: max_scroll });
         screen.add_hit(mscroll);
+        let sb_pad = if keys.len() > list_h { 1 } else { 0 };
         for i in 0..list_h {
             let idx = state.prompt_input.scroll + i;
             if idx >= keys.len() {
@@ -1577,13 +1940,16 @@ fn render_mod_data_prompt(
             let mk = keys[idx];
             let ry = list_y + i as i32;
             let len = g.mod_save_data.get(mk).map(|s| s.len()).unwrap_or(0);
-            screen.draw_text(bx + 2, ry, &format!("{mk} ({len} chars)"), THEME.text_bright, None, 0, (box_w - 12).max(4) as usize);
-            button(screen, state, bx + box_w - 8, ry, 6, "Del", ButtonOpts { id: format!("modDel-{idx}"), z: 101, fg: Some(THEME.red), on_click: Some(HitAction::ModDelete(mk.clone())), ..Default::default() });
+            screen.draw_text(bx + 2, ry, &format!("{mk} ({len} chars)"), THEME.text_bright, None, 0, (box_w - 12 - sb_pad).max(4) as usize);
+            button(screen, state, bx + box_w - 8 - sb_pad, ry, 6, "Del", ButtonOpts { id: format!("modDel-{idx}"), z: 101, danger: !screen.minimal, fg: Some(THEME.red), on_click: Some(HitAction::ModDelete(mk.clone())), ..Default::default() });
+        }
+        if keys.len() > list_h {
+            screen.draw_scrollbar(bx + box_w - 2, list_y, list_h as i32, state.prompt_input.scroll, keys.len(), list_h);
         }
     }
     let btn_y = by + box_h - 2;
     if !keys.is_empty() {
-        button(screen, state, bx + 2, btn_y, 14, "Delete All", ButtonOpts { id: "modDelAll".into(), z: 101, fg: Some(THEME.red), on_click: Some(HitAction::ModDeleteAll), ..Default::default() });
+        button(screen, state, bx + 2, btn_y, 14.min((box_w - 13).max(6)), "Delete All", ButtonOpts { id: "modDelAll".into(), z: 101, danger: !screen.minimal, fg: Some(THEME.red), on_click: Some(HitAction::ModDeleteAll), ..Default::default() });
     }
     button(screen, state, bx + box_w - 10, btn_y, 8, "Back", ButtonOpts { id: "promptBtn-0".into(), z: 101, fg: Some(THEME.green), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
@@ -1621,8 +1987,8 @@ fn render_pick_perma_prompt(
 
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(62);
-    let box_h = (sh - 4).min(22);
+    let box_w = (sw - 4).clamp(18, 62).min(sw);
+    let box_h = (sh - 4).clamp(9, 22).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     let has_px = !screen.minimal && screen.pixels.is_some();
@@ -1630,22 +1996,41 @@ fn render_pick_perma_prompt(
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, &format!("Permanent Upgrade Slot {}", ROMAN[slot]), "permaCloseX", Some(HitAction::ClosePrompt), 101);
 
     let cur_sel_id = g.selecting_permanent_upgrade;
-    let cur_name = if cur_sel_id >= 0 && (cur_sel_id as usize) < UPGRADES.len() {
-        UPGRADES[cur_sel_id as usize].name
+    let cur_upg = if cur_sel_id >= 0 && (cur_sel_id as usize) < UPGRADES.len() {
+        Some(&UPGRADES[cur_sel_id as usize])
     } else {
-        "(None)"
+        None
     };
-    screen.draw_text(bx + 2, by + 2, &format!("Selected: {cur_name}"), THEME.gold, None, ATTR_BOLD, (box_w - 4) as usize);
+    let cur_name = cur_upg.map(|u| u.name).unwrap_or("(None)");
+    let mut hdr_x = bx + 2;
+    if has_px && box_w >= 26 {
+        if let Some(sp) = sprites.get_icon([slot as u16, 10], 4.0, 2.0) {
+            screen.blit_sprite(&sp, (bx + 2) as f64, (by + 2) as f64, &BlitOpts::default());
+        }
+        let sel_ic = cur_upg.map(|u| u.icon).unwrap_or([0, 7]);
+        if let Some(sp) = sprites.get_icon(sel_ic, 4.0, 2.0) {
+            screen.blit_sprite(&sp, (bx + 7) as f64, (by + 2) as f64, &BlitOpts::default());
+        }
+        hdr_x = bx + 12;
+    }
+    let hdr_w = (bx + box_w - 2 - hdr_x).max(4);
+    if has_px {
+        label_left(screen, hdr_x as f64, (by + 2) as f64 + 0.15, hdr_w as f64, &format!("Selected: {cur_name}"), MENU.gold, 0.92, 1.0, false, true);
+        label_left(screen, hdr_x as f64, (by + 3) as f64, hdr_w as f64, "Kept across ascensions; reassign anytime.", MENU.muted, 0.78, 0.9, false, false);
+    } else {
+        screen.draw_text(hdr_x, by + 2, &format!("Selected: {cur_name}"), THEME.gold, None, ATTR_BOLD, hdr_w as usize);
+    }
 
     let list_y = by + 4;
-    let list_h = (box_h - 7).max(3) as usize;
+    let list_h = (box_h - 7).max(2) as usize;
     let max_scroll = list.len().saturating_sub(list_h);
     state.prompt_input.scroll = state.prompt_input.scroll.min(max_scroll);
-    let mut pscroll = HitRegion::new("permaScroll", bx + 1, list_y, box_w - 2, list_h as i32, 100);
+    let mut pscroll = HitRegion::new("permaScroll", bx + 1, list_y, (box_w - 2).max(1), list_h as i32, 100);
     pscroll.on_wheel = Some(WheelAction::Scroll { key: "__prompt__".into(), step: 2, max: max_scroll });
     screen.add_hit(pscroll);
 
     let mouse = state.mouse;
+    let row_w = (box_w - 5).max(4);
     for i in 0..list_h {
         let idx = state.prompt_input.scroll + i;
         if idx >= list.len() {
@@ -1655,17 +2040,26 @@ fn render_pick_perma_prompt(
         let u = &UPGRADES[uid];
         let ry = list_y + i as i32;
         let is_sel = uid as i32 == cur_sel_id;
-        let hover = mouse.y == ry && mouse.x >= bx + 2 && mouse.x < bx + box_w - 3;
+        let hover = mouse.y == ry && mouse.x >= bx + 2 && mouse.x < bx + 2 + row_w;
         let bg = if is_sel { THEME.bg_active } else if hover { THEME.bg_hover } else { THEME.bg_panel };
-        let tbg = if has_px { None } else { Some(bg) };
         if has_px {
             let (tag, rgba) = if is_sel { ("pmSel", [54, 42, 22, 180]) } else if hover { ("pmHov", [40, 34, 28, 160]) } else { ("pmRow", [10, 10, 10, 110]) };
-            screen.paint_rgba_surface(bx + 2, ry, box_w - 5, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            screen.paint_rgba_surface(bx + 2, ry, row_w, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            let mut tx = bx + 3;
+            let mut tw = (row_w - 2).max(1);
+            if row_w >= 10 {
+                if let Some(sp) = sprites.get_icon(u.icon, 2.0, 1.0) {
+                    screen.blit_sprite(&sp, (bx + 2) as f64, ry as f64, &BlitOpts::default());
+                    tx = bx + 5;
+                    tw = (row_w - 4).max(1);
+                }
+            }
+            label_left(screen, tx as f64, ry as f64, tw as f64, &format!("{}{}", if is_sel { "* " } else { "" }, u.name), if is_sel { MENU.gold } else { 0xffffff }, 0.86, 1.0, false, is_sel);
         } else {
-            screen.fill_rect(bx + 2, ry, box_w - 5, 1, ' ', THEME.text, Some(bg), 0);
+            screen.fill_rect(bx + 2, ry, row_w, 1, ' ', THEME.text, Some(bg), 0);
+            screen.draw_text(bx + 3, ry, &format!("{}{}", if is_sel { "* " } else { "  " }, u.name), if is_sel { THEME.gold } else { THEME.text_bright }, Some(bg), if is_sel { ATTR_BOLD } else { 0 }, (row_w - 2).max(1) as usize);
         }
-        screen.draw_text(bx + 3, ry, &format!("{}{}", if is_sel { "* " } else { "  " }, u.name), if is_sel { THEME.gold } else { THEME.text_bright }, tbg, if is_sel { ATTR_BOLD } else { 0 }, (box_w - 7) as usize);
-        let mut phit = HitRegion::new(format!("permaPick-{uid}"), bx + 2, ry, box_w - 5, 1, 101);
+        let mut phit = HitRegion::new(format!("permaPick-{uid}"), bx + 2, ry, row_w, 1, 101);
         phit.on_click = Some(HitAction::PermaPick(uid, slot));
         phit.tooltip = Some(TooltipSource::Upgrade(uid, "stats"));
         screen.add_hit(phit);
@@ -1675,9 +2069,13 @@ fn render_pick_perma_prompt(
     }
 
     let btn_y = by + box_h - 2;
-    button(screen, state, bx + 2, btn_y, 12, "Confirm", ButtonOpts { id: "promptBtn-0".into(), z: 101, fg: Some(THEME.green), on_click: Some(HitAction::PermaConfirm(slot)), ..Default::default() });
-    button(screen, state, bx + 15, btn_y, 10, "Clear", ButtonOpts { id: "promptBtn-1".into(), z: 101, fg: Some(THEME.amber), on_click: Some(HitAction::PermaClear(slot)), ..Default::default() });
-    button(screen, state, bx + 26, btn_y, 10, "Cancel", ButtonOpts { id: "promptBtn-2".into(), z: 101, fg: Some(THEME.text_muted), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
+    button(screen, state, bx + 2, btn_y, 12.min((box_w - 4).max(6)), "Confirm", ButtonOpts { id: "promptBtn-0".into(), z: 101, primary: has_px, fg: if has_px { None } else { Some(THEME.green) }, on_click: Some(HitAction::PermaConfirm(slot)), ..Default::default() });
+    if box_w >= 28 {
+        button(screen, state, bx + 15, btn_y, 10, "Clear", ButtonOpts { id: "promptBtn-1".into(), z: 101, fg: Some(THEME.amber), on_click: Some(HitAction::PermaClear(slot)), ..Default::default() });
+    }
+    if box_w >= 38 {
+        button(screen, state, bx + 26, btn_y, 10, "Cancel", ButtonOpts { id: "promptBtn-2".into(), z: 101, fg: Some(THEME.text_muted), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
+    }
 }
 
 fn render_pick_dragon_aura_prompt(
@@ -1701,8 +2099,8 @@ fn render_pick_dragon_aura_prompt(
 
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(62);
-    let box_h = (sh - 4).min(22);
+    let box_w = (sw - 4).clamp(20, 62).min(sw);
+    let box_h = (sh - 4).clamp(11, 23).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     let has_px = !screen.minimal && screen.pixels.is_some();
@@ -1710,18 +2108,32 @@ fn render_pick_dragon_aura_prompt(
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, title, "auraCloseX", Some(HitAction::ClosePrompt), 101);
 
     let cur_aura = &DRAGON_AURAS[g.selecting_dragon_aura.min(DRAGON_AURAS.len() - 1)];
-    screen.draw_text(bx + 2, by + 2, &format!("Selected: {}", cur_aura.name), THEME.gold, None, ATTR_BOLD, (box_w - 4) as usize);
-    screen.draw_text(bx + 2, by + 3, &strip_html(cur_aura.desc), THEME.cyan, None, 0, (box_w - 4) as usize);
+    let mut hdr_x = bx + 2;
+    if has_px && box_w >= 26 {
+        if let Some(sp) = sprites.get_icon(cur_aura.pic, 4.0, 2.0) {
+            screen.blit_sprite(&sp, (bx + 2) as f64, (by + 2) as f64, &BlitOpts::default());
+            hdr_x = bx + 7;
+        }
+    }
+    let hdr_w = (bx + box_w - 2 - hdr_x).max(4);
+    if has_px {
+        label_left(screen, hdr_x as f64, (by + 2) as f64, hdr_w as f64, &format!("Selected: {}", cur_aura.name), MENU.gold, 0.92, 1.0, false, true);
+        label_left(screen, hdr_x as f64, (by + 3) as f64, hdr_w as f64, &strip_html(cur_aura.desc), THEME.cyan, 0.80, 1.0, false, false);
+    } else {
+        screen.draw_text(hdr_x, by + 2, &format!("Selected: {}", cur_aura.name), THEME.gold, None, ATTR_BOLD, hdr_w as usize);
+        screen.draw_text(hdr_x, by + 3, &strip_html(cur_aura.desc), THEME.cyan, None, 0, hdr_w as usize);
+    }
 
     let list_y = by + 5;
-    let list_h = (box_h - 8).max(3) as usize;
+    let list_h = (box_h - 9).max(2) as usize;
     let max_scroll = auras.len().saturating_sub(list_h);
     state.prompt_input.scroll = state.prompt_input.scroll.min(max_scroll);
-    let mut ascroll = HitRegion::new("auraScroll", bx + 1, list_y, box_w - 2, list_h as i32, 100);
+    let mut ascroll = HitRegion::new("auraScroll", bx + 1, list_y, (box_w - 2).max(1), list_h as i32, 100);
     ascroll.on_wheel = Some(WheelAction::Scroll { key: "__prompt__".into(), step: 2, max: max_scroll });
     screen.add_hit(ascroll);
 
     let mouse = state.mouse;
+    let row_w = (box_w - 5).max(4);
     for i in 0..list_h {
         let idx = state.prompt_input.scroll + i;
         if idx >= auras.len() {
@@ -1731,17 +2143,26 @@ fn render_pick_dragon_aura_prompt(
         let aura = &DRAGON_AURAS[id];
         let ry = list_y + i as i32;
         let is_sel = id == g.selecting_dragon_aura;
-        let hover = mouse.y == ry && mouse.x >= bx + 2 && mouse.x < bx + box_w - 3;
+        let hover = mouse.y == ry && mouse.x >= bx + 2 && mouse.x < bx + 2 + row_w;
         let bg = if is_sel { THEME.bg_active } else if hover { THEME.bg_hover } else { THEME.bg_panel };
-        let tbg = if has_px { None } else { Some(bg) };
         if has_px {
             let (tag, rgba) = if is_sel { ("auSel", [54, 42, 22, 180]) } else if hover { ("auHov", [40, 34, 28, 160]) } else { ("auRow", [10, 10, 10, 110]) };
-            screen.paint_rgba_surface(bx + 2, ry, box_w - 5, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            screen.paint_rgba_surface(bx + 2, ry, row_w, 1, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            let mut tx = bx + 3;
+            let mut tw = (row_w - 2).max(1);
+            if row_w >= 10 {
+                if let Some(sp) = sprites.get_icon(aura.pic, 2.0, 1.0) {
+                    screen.blit_sprite(&sp, (bx + 2) as f64, ry as f64, &BlitOpts::default());
+                    tx = bx + 5;
+                    tw = (row_w - 4).max(1);
+                }
+            }
+            label_left(screen, tx as f64, ry as f64, tw as f64, &format!("{}{}", if is_sel { "* " } else { "" }, aura.name), if is_sel { MENU.gold } else { 0xffffff }, 0.86, 1.0, false, is_sel);
         } else {
-            screen.fill_rect(bx + 2, ry, box_w - 5, 1, ' ', THEME.text, Some(bg), 0);
+            screen.fill_rect(bx + 2, ry, row_w, 1, ' ', THEME.text, Some(bg), 0);
+            screen.draw_text(bx + 3, ry, &format!("{}{}", if is_sel { "* " } else { "  " }, aura.name), if is_sel { THEME.gold } else { THEME.text_bright }, Some(bg), if is_sel { ATTR_BOLD } else { 0 }, (row_w - 2).max(1) as usize);
         }
-        screen.draw_text(bx + 3, ry, &format!("{}{}", if is_sel { "* " } else { "  " }, aura.name), if is_sel { THEME.gold } else { THEME.text_bright }, tbg, if is_sel { ATTR_BOLD } else { 0 }, (box_w - 7) as usize);
-        let mut ahit = HitRegion::new(format!("auraPick-{id}"), bx + 2, ry, box_w - 5, 1, 101);
+        let mut ahit = HitRegion::new(format!("auraPick-{id}"), bx + 2, ry, row_w, 1, 101);
         ahit.on_click = Some(HitAction::AuraPick(id, slot));
         ahit.tooltip = Some(TooltipSource::Static(format!(
             "<div class=\"name\">{}</div><div class=\"line\"></div>{}",
@@ -1749,26 +2170,52 @@ fn render_pick_dragon_aura_prompt(
         )));
         screen.add_hit(ahit);
     }
+    if auras.len() > list_h {
+        screen.draw_scrollbar(bx + box_w - 2, list_y, list_h as i32, state.prompt_input.scroll, auras.len(), list_h);
+    }
+
+    // REAL `main.js:14908`: show cost note for switching dragon aura (-1 highest owned building, or free)
+    let cur_slot_val = if slot == 0 { g.dragon_aura } else { g.dragon_aura2 };
+    let highest_bid = g.buildings.iter().rposition(|b| b.amount > 0);
+    let costs_building = g.selecting_dragon_aura != cur_slot_val && highest_bid.is_some();
+    let cost_note = match (g.selecting_dragon_aura != cur_slot_val, highest_bid) {
+        (false, _) => "Keeping current aura is free.".to_string(),
+        (true, None) => "Switching your aura is free because you own no buildings.".to_string(),
+        (true, Some(bid)) => {
+            let bsingle = if g.season == "fools" && !BUILDINGS[bid].fool_name.is_empty() {
+                BUILDINGS[bid].fool_name
+            } else {
+                BUILDINGS[bid].single
+            };
+            format!("Cost of switching: 1 {bsingle}. This will affect your CpS!")
+        }
+    };
+    let note_y = by + box_h - 3;
+    if has_px {
+        caption(screen, (bx + 2) as f64, note_y as f64, (box_w - 4).max(4) as f64, &cost_note, if costs_building { THEME.amber } else { MENU.muted }, 0.80, 1.0, false);
+    } else {
+        screen.draw_centered(bx + 2, note_y, (box_w - 4).max(4), &cost_note, if costs_building { THEME.amber } else { THEME.text_muted }, None, 0);
+    }
 
     let btn_y = by + box_h - 2;
-    let cur_slot_val = if slot == 0 { g.dragon_aura } else { g.dragon_aura2 };
-    let costs_building = g.selecting_dragon_aura != cur_slot_val;
+    let confirm_w = 26.min((box_w - 15).max(8));
     button(
         screen,
         state,
         bx + 2,
         btn_y,
-        26,
+        confirm_w,
         if costs_building { "Confirm (-1 top building)" } else { "Confirm (free)" },
         ButtonOpts {
             id: "promptBtn-0".into(),
             z: 101,
-            fg: Some(THEME.green),
+            primary: has_px,
+            fg: if has_px { None } else { Some(THEME.green) },
             on_click: Some(HitAction::AuraConfirm(slot)),
             ..Default::default()
         },
     );
-    button(screen, state, bx + 30, btn_y, 10, "Cancel", ButtonOpts { id: "promptBtn-1".into(), z: 101, fg: Some(THEME.text_muted), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
+    button(screen, state, bx + box_w - 12, btn_y, 10, "Cancel", ButtonOpts { id: "promptBtn-1".into(), z: 101, fg: Some(THEME.text_muted), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
 
 fn render_pick_challenge_prompt(
@@ -1779,8 +2226,8 @@ fn render_pick_challenge_prompt(
 ) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(56);
-    let box_h = (sh - 4).min((ASCENSION_MODES.len() as i32 * 3 + 5).max(10));
+    let box_w = (sw - 4).clamp(18, 56).min(sw);
+    let box_h = (sh - 4).clamp(10, (ASCENSION_MODES.len() as i32 * 5 + 4).max(12)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     let has_px = !screen.minimal && screen.pixels.is_some();
@@ -1788,28 +2235,49 @@ fn render_pick_challenge_prompt(
 
     let mouse = state.mouse;
     let mut cy = by + 2;
+    let row_w = (box_w - 4).max(4);
     for (mode_id, &(name, desc)) in ASCENSION_MODES.iter().enumerate() {
-        if cy + 2 > by + box_h - 2 {
+        let icon_off = if !screen.minimal && row_w >= 16 { 5 } else { 0 };
+        let desc_lines = wrap_text_lines(desc, (row_w - 2 - icon_off).max(6) as usize, 3);
+        let item_h = (1 + desc_lines.len() as i32).max(2);
+        if cy + item_h > by + box_h - 2 {
             break;
         }
         let is_sel = g.next_ascension_mode as usize == mode_id;
-        let hover = mouse.y >= cy && mouse.y < cy + 2 && mouse.x >= bx + 2 && mouse.x < bx + box_w - 2;
+        let hover = mouse.y >= cy && mouse.y < cy + item_h && mouse.x >= bx + 2 && mouse.x < bx + 2 + row_w;
         let bg = if is_sel { THEME.bg_active } else if hover { THEME.bg_hover } else { THEME.bg_panel };
         let tbg = if has_px { None } else { Some(bg) };
         if has_px {
             let (tag, rgba) = if is_sel { ("chmSel", [54, 42, 22, 180]) } else if hover { ("chmHov", [40, 34, 28, 160]) } else { ("chmRow", [10, 10, 10, 110]) };
-            screen.paint_rgba_surface(bx + 2, cy, box_w - 4, 2, tag, &BlitOpts::default(), |_, _, _, _| rgba);
+            screen.paint_rgba_surface(bx + 2, cy, row_w, item_h, tag, &BlitOpts::default(), |_, _, _, _| rgba);
         } else {
-            screen.fill_rect(bx + 2, cy, box_w - 4, 2, ' ', THEME.text, Some(bg), 0);
+            screen.fill_rect(bx + 2, cy, row_w, item_h, ' ', THEME.text, Some(bg), 0);
         }
-        screen.draw_text(bx + 3, cy, &format!("{}{name}", if is_sel { "* " } else { "  " }), if is_sel { THEME.gold } else { THEME.text_bright }, tbg, ATTR_BOLD, (box_w - 6) as usize);
-        screen.draw_text(bx + 5, cy + 1, desc, THEME.text_muted, tbg, 0, (box_w - 8) as usize);
-        let mut chit = HitRegion::new(format!("challengePick-{mode_id}"), bx + 2, cy, box_w - 4, 2, 101);
+        if icon_off > 0 {
+            let ic = if mode_id == 1 { [2, 7] } else { [10, 0] };
+            if let Some(sp) = sprites.get_icon(ic, 4.0, 2.0) {
+                screen.blit_sprite(&sp, (bx + 2) as f64, cy as f64, &BlitOpts::default());
+            }
+        }
+        let tx = bx + 3 + icon_off;
+        let tw = (row_w - 2 - icon_off).max(4);
+        if has_px {
+            label_left(screen, tx as f64, cy as f64, tw as f64, &format!("{}{name}", if is_sel { "* " } else { "" }), if is_sel { MENU.gold } else { 0xffffff }, 0.90, 1.0, false, true);
+            for (li, dl) in desc_lines.iter().enumerate() {
+                label_left(screen, tx as f64, (cy + 1 + li as i32) as f64, tw as f64, dl, MENU.muted, 0.78, 1.0, false, false);
+            }
+        } else {
+            screen.draw_text(tx, cy, &format!("{}{name}", if is_sel { "* " } else { "  " }), if is_sel { THEME.gold } else { THEME.text_bright }, tbg, ATTR_BOLD, tw as usize);
+            for (li, dl) in desc_lines.iter().enumerate() {
+                screen.draw_text(tx, cy + 1 + li as i32, dl, THEME.text_muted, tbg, 0, tw as usize);
+            }
+        }
+        let mut chit = HitRegion::new(format!("challengePick-{mode_id}"), bx + 2, cy, row_w, item_h, 101);
         chit.on_click = Some(HitAction::ChallengeModePick(mode_id as u8));
         screen.add_hit(chit);
-        cy += 3;
+        cy += item_h + 1;
     }
-    button(screen, state, bx + box_w / 2 - 5, by + box_h - 2, 10, "Confirm", ButtonOpts { id: "promptBtn-0".into(), z: 101, fg: Some(THEME.green), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
+    button(screen, state, bx + box_w / 2 - 5, by + box_h - 2, 10, "Confirm", ButtonOpts { id: "promptBtn-0".into(), z: 101, primary: has_px, fg: if has_px { None } else { Some(THEME.green) }, on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
 
 fn render_change_lang_prompt(
@@ -1820,8 +2288,9 @@ fn render_change_lang_prompt(
 ) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(54);
-    let box_h = (sh - 4).min(LANGS.len().div_ceil(2) as i32 + 5);
+    let box_w = (sw - 4).clamp(18, 54).min(sw);
+    let cols = if box_w >= 34 { 2 } else { 1 };
+    let box_h = (sh - 4).clamp(8, LANGS.len().div_ceil(cols) as i32 + 5).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     dialog_framed(
@@ -1838,10 +2307,10 @@ fn render_change_lang_prompt(
         101,
     );
 
-    let col_w = (box_w - 4) / 2;
+    let col_w = ((box_w - 4) / cols as i32).max(6);
     for (i, &(code, name)) in LANGS.iter().enumerate() {
-        let r = (i / 2) as i32;
-        let c = (i % 2) as i32;
+        let r = (i / cols) as i32;
+        let c = (i % cols) as i32;
         let lx = bx + 2 + c * col_w;
         let ly = by + 2 + r;
         if ly >= by + box_h - 2 {
@@ -1853,7 +2322,7 @@ fn render_change_lang_prompt(
             state,
             lx,
             ly,
-            col_w - 1,
+            (col_w - 1).max(4),
             &format!("{}{name} ({code})", if is_cur { "* " } else { "" }),
             ButtonOpts {
                 id: format!("langPick-{code}"),
@@ -1879,37 +2348,54 @@ fn render_customize_you_prompt(
 ) {
     let sw = screen.width as i32;
     let sh = screen.height as i32;
-    let box_w = (sw - 4).min(48);
-    let box_h = 14;
+    let box_w = (sw - 4).clamp(20, 48).min(sw);
+    let box_h = 14.min((sh - 2).max(11)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
+    let has_px = !screen.minimal && screen.pixels.is_some();
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, "Customize Your Clones", "promptCloseX", Some(HitAction::ClosePrompt), 101);
 
-    if screen.minimal {
+    let show_preview = !screen.minimal && box_w >= 44 && box_h >= 12;
+    if screen.minimal || !show_preview {
         let genes = format!("Gene code: {}", g.you_customizer.save());
-        screen.draw_centered(bx + 2, by + 10, box_w - 4, &genes, THEME.cyan, None, 0);
+        screen.draw_centered(bx + 2, by + box_h - 4, (box_w - 4).max(4), &genes, THEME.cyan, None, 0);
     } else if let Some(sp) = sprites.get_clone(g, 12.0, 6.0) {
         screen.blit_sprite(&sp, (bx + box_w - 20) as f64, (by + 2) as f64, &BlitOpts::default());
     }
     const ROWS: [&str; 7] = ["Hair", "Hair color", "Skin color", "Head shape", "Face", "Extra-A", "Extra-B"];
     for (idx, label) in ROWS.iter().enumerate() {
         let ry = by + 2 + idx as i32;
+        if ry >= by + box_h - 2 {
+            break;
+        }
         let val = g.you_customizer.genes[idx] + 1;
+        let max_v = YOU_GENE_LENS[idx];
         button(screen, state, bx + 2, ry, 5, " < ", ButtonOpts { id: format!("youGeneL-{idx}"), z: 101, on_click: Some(HitAction::YouGeneStep(idx, -1)), ..Default::default() });
         if screen.minimal {
-            let choice = format!("{label:<12} {val:>2} of {:>2}", YOU_GENE_LENS[idx]);
-            screen.draw_centered(bx + 8, ry, box_w - 16, &choice, THEME.text, None, ATTR_BOLD);
+            let choice = format!("{label:<12} {val:>2} of {:>2}", max_v);
+            screen.draw_centered(bx + 8, ry, (box_w - 16).max(6), &choice, THEME.text, None, ATTR_BOLD);
         } else {
-            screen.draw_centered(bx + 8, ry, (box_w - 28).max(8), &format!("{label}: #{val}"), THEME.text_bright, None, ATTR_BOLD);
+            let text_w = if show_preview { (box_w - 28).max(8) } else { (box_w - 16).max(6) };
+            let txt = format!("{label}: {val}/{max_v}");
+            if has_px {
+                caption(screen, (bx + 8) as f64, ry as f64, text_w as f64, &txt, 0xffffff, 0.88, 1.0, false);
+            } else {
+                screen.draw_centered(bx + 8, ry, text_w, &txt, THEME.text_bright, None, ATTR_BOLD);
+            }
         }
         button(screen, state, bx + box_w - 7, ry, 5, " > ", ButtonOpts { id: format!("youGeneR-{idx}"), z: 101, on_click: Some(HitAction::YouGeneStep(idx, 1)), ..Default::default() });
     }
 
     let btn_y = by + box_h - 2;
-    button(screen, state, bx + 2, btn_y, 10, "Random", ButtonOpts { id: "youRand".into(), z: 101, fg: Some(THEME.cyan), on_click: Some(HitAction::YouRandomize), ..Default::default() });
-    button(screen, state, bx + 13, btn_y, 10, "Export", ButtonOpts { id: "youExp".into(), z: 101, fg: Some(THEME.amber), on_click: Some(HitAction::YouExport), ..Default::default() });
-    button(screen, state, bx + 24, btn_y, 10, "Import", ButtonOpts { id: "youImp".into(), z: 101, fg: Some(THEME.amber), on_click: Some(HitAction::YouImport), ..Default::default() });
-    button(screen, state, bx + box_w - 10, btn_y, 8, "Done", ButtonOpts { id: "promptBtn-0".into(), z: 101, fg: Some(THEME.green), on_click: Some(HitAction::ClosePrompt), ..Default::default() });
+    let bw = ((box_w - 14) / 3).clamp(6, 10);
+    button(screen, state, bx + 2, btn_y, bw, "Random", ButtonOpts { id: "youRand".into(), z: 101, fg: Some(THEME.cyan), on_click: Some(HitAction::YouRandomize), ..Default::default() });
+    if bx + 2 + bw + 1 + bw <= bx + box_w - 10 {
+        button(screen, state, bx + 2 + bw + 1, btn_y, bw, "Export", ButtonOpts { id: "youExp".into(), z: 101, fg: Some(THEME.amber), on_click: Some(HitAction::YouExport), ..Default::default() });
+    }
+    if bx + 2 + (bw + 1) * 2 + bw <= bx + box_w - 10 {
+        button(screen, state, bx + 2 + (bw + 1) * 2, btn_y, bw, "Import", ButtonOpts { id: "youImp".into(), z: 101, fg: Some(THEME.amber), on_click: Some(HitAction::YouImport), ..Default::default() });
+    }
+    button(screen, state, bx + box_w - 10, btn_y, 8, "Done", ButtonOpts { id: "promptBtn-0".into(), z: 101, primary: has_px, fg: if has_px { None } else { Some(THEME.green) }, on_click: Some(HitAction::ClosePrompt), ..Default::default() });
 }
 
 /* ============================================================================
@@ -1931,10 +2417,12 @@ pub fn render_custom_modal(
     back.on_click = Some(HitAction::Noop);
     screen.add_hit(back);
 
-    let box_w = (sw - 4).min(68);
-    let box_h = 9;
+    let box_w = (sw - 4).clamp(18, 68).min(sw);
+    let extra_steam_row = m.mode == "loadFile" && state.has_steam_save && box_w < 49;
+    let box_h = (if extra_steam_row && !m.error.is_empty() { 10 } else { 9 }).min((sh - 2).max(7)).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
+    let has_px = !screen.minimal && screen.pixels.is_some();
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, &m.title, "customModalX", Some(HitAction::CustomModalCancel), 103);
 
     let hint = if m.mode == "loadFile" {
@@ -1942,19 +2430,19 @@ pub fn render_custom_modal(
     } else {
         "Save a copy to a .txt or .cki file"
     };
-    screen.draw_text(bx + 2, by + 2, hint, THEME.text_muted, None, 0, (box_w - 4) as usize);
-    draw_text_input_box(screen, bx + 2, by + 3, box_w - 4, &m.value, m.cursor, "C:\\path\\to\\save.txt", true);
+    screen.draw_text(bx + 2, by + 2, hint, if has_px { MENU.muted } else { THEME.text_muted }, None, 0, (box_w - 4).max(4) as usize);
+    draw_text_input_box(screen, bx + 2, by + 3, (box_w - 4).max(4), &m.value, m.cursor, "C:\\path\\to\\save.txt", true);
     if !m.error.is_empty() {
-        screen.draw_text(bx + 2, by + 5, &m.error, THEME.red, None, ATTR_BOLD, (box_w - 4) as usize);
+        screen.draw_text(bx + 2, by + 5, &m.error, THEME.red, None, ATTR_BOLD, (box_w - 4).max(4) as usize);
     }
 
     let btn_y = by + box_h - 2;
     let act_lbl = if m.mode == "saveFile" { "Save File" } else { "Load File" };
-    button(screen, state, bx + 2, btn_y, 13, act_lbl, ButtonOpts { id: "customModalConfirm".into(), z: 103, fg: Some(THEME.green), on_click: Some(HitAction::CustomModalConfirm), ..Default::default() });
+    button(screen, state, bx + 2, btn_y, 13.min((box_w - 13).max(6)), act_lbl, ButtonOpts { id: "customModalConfirm".into(), z: 103, primary: has_px, fg: if has_px { None } else { Some(THEME.green) }, on_click: Some(HitAction::CustomModalConfirm), ..Default::default() });
     if m.mode == "loadFile" && state.has_steam_save {
-        let steam_y = if box_w < 49 { btn_y - 1 } else { btn_y };
+        let steam_y = if extra_steam_row { btn_y - 1 } else { btn_y };
         let sx = bx + 2 + if steam_y == btn_y { 14 } else { 0 };
-        button(screen, state, sx, steam_y, 20, "Use Steam save.cki", ButtonOpts { id: "customModalSteam".into(), z: 103, fg: Some(THEME.amber), on_click: Some(HitAction::CustomModalUseSteam), ..Default::default() });
+        button(screen, state, sx, steam_y, 20.min((box_w - 4).max(8)), "Use Steam save.cki", ButtonOpts { id: "customModalSteam".into(), z: 103, fg: Some(THEME.amber), on_click: Some(HitAction::CustomModalUseSteam), ..Default::default() });
     }
     button(screen, state, bx + box_w - 12, btn_y, 10, "Cancel", ButtonOpts { id: "customModalCancel".into(), z: 103, fg: Some(THEME.text_muted), on_click: Some(HitAction::CustomModalCancel), ..Default::default() });
 }
@@ -2005,7 +2493,7 @@ pub fn render_help_overlay(
         Item(&'static str, RichLine),
     }
 
-    let box_w = (sw - 4).min(78);
+    let box_w = (sw - 4).clamp(24, 78).min(sw);
     let mut rows: Vec<HelpRow> = Vec::new();
     for (idx, &(key, desc)) in TIPS.iter().enumerate() {
         match idx {
@@ -2014,19 +2502,20 @@ pub fn render_help_overlay(
             13 => rows.push(HelpRow::Sec("Navigation")),
             _ => {}
         }
-        let lines = parse_rich_html(desc, (box_w - 21).max(12) as usize);
+        let lines = parse_rich_html(desc, (box_w - 21).max(8) as usize);
         for (i, ln) in lines.into_iter().enumerate() {
             rows.push(HelpRow::Item(if i == 0 { key } else { "" }, ln));
         }
     }
 
-    let box_h = (sh - 2).min(rows.len() as i32 + 5);
+    let box_h = (sh - 2).clamp(6, rows.len() as i32 + 5).min(sh);
     let bx = (sw - box_w) / 2;
     let by = (sh - box_h) / 2;
     let height = (box_h - 5).max(1) as usize;
     let limit = rows.len().saturating_sub(height);
     let cur = state.scroll_get("help").min(limit);
     state.scroll_set("help", cur);
+    let has_px = !screen.minimal && screen.pixels.is_some();
 
     dialog_framed(screen, sprites, state, bx, by, box_w, box_h, "Controls & hotkeys", "helpX", Some(HitAction::HelpClose), 106);
     let mut hscroll = HitRegion::new("helpScroll", bx, by, box_w, box_h, 105);
@@ -2041,17 +2530,34 @@ pub fn render_help_overlay(
         }
         let ry = by + 2 + i as i32;
         match &rows[idx] {
-            HelpRow::Sec(t) => section(screen, bx + 1, ry, box_w - 2, t, None),
+            HelpRow::Sec(t) => section(screen, bx + 1, ry, (box_w - 2).max(2), t, None),
             HelpRow::Item(k, ln) => {
-                screen.draw_text(bx + 2, ry, k, if screen.minimal { THEME.gold } else { MENU.gold }, None, ATTR_BOLD, 14);
-                draw_rich_lines(screen, std::slice::from_ref(ln), bx + 18, ry, box_w - 21, 1, None, 0);
+                screen.draw_text(bx + 2, ry, k, if screen.minimal { THEME.gold } else { MENU.gold }, None, ATTR_BOLD, 14.min((box_w - 6).max(4) as usize));
+                let draw_ln = if has_px {
+                    if let RichLine::Spans(sps) = ln {
+                        RichLine::Spans(
+                            sps.iter()
+                                .map(|sp| RichSpan {
+                                    text: sp.text.clone(),
+                                    fg: if sp.fg == THEME.text { MENU.ink } else { sp.fg },
+                                    attr: sp.attr,
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        ln.clone()
+                    }
+                } else {
+                    ln.clone()
+                };
+                draw_rich_lines(screen, std::slice::from_ref(&draw_ln), bx + 18, ry, (box_w - 21).max(4), 1, None, 0);
             }
         }
     }
     screen.draw_scrollbar(bx + box_w - 2, by + 2, height as i32, cur, rows.len(), height);
 
     let y_btn = by + box_h - 2;
-    if limit > 0 {
+    if limit > 0 && box_w >= 26 {
         button(screen, state, bx + 2, y_btn, 5, "Up", ButtonOpts { id: "helpUp".into(), z: 106, on_click: Some(HitAction::ScrollHelp(-(height as i32))), ..Default::default() });
         button(screen, state, bx + 8, y_btn, 6, "Down", ButtonOpts { id: "helpDown".into(), z: 106, on_click: Some(HitAction::ScrollHelp(height as i32)), ..Default::default() });
     }
@@ -2134,28 +2640,130 @@ fn extract_tooltip_sprite(html: &str, sprites: &mut SpriteAtlas) -> Option<Arc<S
     None
 }
 
-fn extract_price_span(html: &str) -> Option<(String, String, String)> {
-    if html.contains("id=\"tooltipLevel\"") {
-        return None;
+fn extract_price_and_details(html: &str) -> (Option<(String, String)>, String) {
+    if html.contains("id=\"tooltipLevel\"") || html.contains("id=\"tooltipLumps\"") {
+        return (None, html.to_string());
     }
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let mut off = 0;
     while let Some(pos) = lower[off..].find("<span ") {
         let start = off + pos;
         let rest = &html[start..];
         let Some(gt) = rest.find('>') else { break };
         let open = &rest[..=gt];
-        if open.to_lowercase().contains("price") {
+        if open.to_ascii_lowercase().contains("price") {
             let after_open = &rest[gt + 1..];
-            if let Some(close) = after_open.to_lowercase().find("</span>") {
-                let full_span = &rest[..gt + 1 + close + 7];
+            if let Some(close) = after_open.to_ascii_lowercase().find("</span>") {
+                let span_end = start + gt + 1 + close + 7;
                 let inner = strip_html(&after_open[..close]);
-                return Some((open.to_lowercase(), inner, html.replacen(full_span, "", 1)));
+                let cls = open.to_ascii_lowercase();
+
+                // If `<span class="price">` is wrapped in `<div style="float:right;...">...</div>`,
+                // extract the wrapper too so sibling `costDetails` / `Planting cost` text does
+                // not displace `.name` from line 0.
+                if let Some(wrap_start) = lower[..start].rfind("<div ") {
+                    if let Some(woe_rel) = lower[wrap_start..start].find('>') {
+                        let wrap_open_end = wrap_start + woe_rel;
+                        let is_float_right = lower[wrap_start..=wrap_open_end].contains("float:right");
+                        if is_float_right && !lower[wrap_start..start].contains("</div>") {
+                            let mut scan = wrap_start;
+                            let mut depth = 0i32;
+                            let mut wrap_end = None;
+                            while scan < lower.len() {
+                                let next_open = lower[scan..].find("<div");
+                                let next_close = lower[scan..].find("</div>");
+                                match (next_open, next_close) {
+                                    (Some(no), Some(nc)) if no < nc => {
+                                        depth += 1;
+                                        scan += no + 4;
+                                    }
+                                    (_, Some(nc)) => {
+                                        depth -= 1;
+                                        scan += nc + 6;
+                                        if depth <= 0 {
+                                            wrap_end = Some(scan);
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if let Some(we) = wrap_end {
+                                if we >= span_end + 6 {
+                                    let mut extra = String::new();
+                                    extra.push_str(&html[wrap_open_end + 1..start]);
+                                    extra.push_str(&html[span_end..we - 6]);
+                                    let mut stripped = String::with_capacity(html.len());
+                                    stripped.push_str(&html[..wrap_start]);
+                                    stripped.push_str(&html[we..]);
+                                    let extra_plain = strip_html(&extra);
+                                    if !extra_plain.is_empty() {
+                                        let extra_block = format!("<div class=\"line\"></div><small>{}</small>", extra.trim());
+                                        if let Some(ct_pos) = stripped.find("<div class=\"crateTip\">") {
+                                            if let Some(line_pos) = stripped[..ct_pos].rfind("<div class=\"line\"></div>") {
+                                                stripped.insert_str(line_pos, &extra_block);
+                                            } else {
+                                                stripped.insert_str(ct_pos, &extra_block);
+                                            }
+                                        } else {
+                                            stripped.push_str(&extra_block);
+                                        }
+                                    }
+                                    return (Some((cls, inner)), stripped);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let full_span = &html[start..span_end];
+                return (Some((cls, inner)), html.replacen(full_span, "", 1));
             }
         }
         off = start + gt + 1;
     }
-    None
+    (None, html.to_string())
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<i32> {
+    let h = hex.trim().strip_prefix('#')?;
+    if h.len() == 6 {
+        i32::from_str_radix(h, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn tag_colors(tag: &str) -> (i32, i32) {
+    let tl = tag.trim().to_lowercase();
+    if let Some(tier_name) = tl.strip_prefix("tier:") {
+        let tn = tier_name.trim();
+        if let Some(t) = TIERS.iter().find(|t| t.name.eq_ignore_ascii_case(tn)) {
+            if let Some(col) = parse_hex_rgb(t.color) {
+                let r = (col >> 16) & 0xff;
+                let g = (col >> 8) & 0xff;
+                let b = col & 0xff;
+                let luma = (r * 299 + g * 587 + b * 114) / 1000;
+                return (col, if luma > 135 { 0x000000 } else { 0xffffff });
+            }
+        }
+        if tn.contains("self-referential") {
+            return (0xff00ea, 0xffffff);
+        }
+    }
+    match tl.as_str() {
+        "heavenly" => (0xefa438, 0x000000),
+        "tech" => (0x36a4ff, 0x000000),
+        "debug" | "click to learn!" | "click to unlearn!" | "click to win!" | "click to lose!" => {
+            (0x00c462, 0x000000)
+        }
+        "vaulted" => (0x4e7566, 0xffffff),
+        "shadow achievement" => (0x9700cf, 0xffffff),
+        "unlocked forever" => (0xf2ff87, 0x000000),
+        "locked" => (0x666666, 0xe0e0e0),
+        "purchased" | "purrchased" | "researched" | "unlocked" => (0xc4e6c8, 0x000000),
+        _ => (0xcccccc, 0x000000),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2184,8 +2792,15 @@ fn tooltip_area(hit: &HitRegion, screen: &ScreenBuffer) -> Option<TipArea> {
         .max_by_key(|a| a.w.min(54) * a.h.min(20))
         .or_else(|| {
             spaces
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|a| a.w >= 12 && a.h >= 3)
+                .max_by_key(|a| a.w.min(54) * a.h.min(20))
+        })
+        .or_else(|| {
+            spaces
+                .into_iter()
+                .filter(|a| a.w >= 8 && a.h >= 3)
                 .max_by_key(|a| a.w.min(54) * a.h.min(20))
         })
 }
@@ -2236,11 +2851,11 @@ pub fn render_tooltip(
 
     let icon = if screen.minimal { None } else { extract_tooltip_sprite(&html, sprites) };
     let max_w = area.w.min(54) as usize;
-    let indent = if icon.is_some() { 5usize } else { 0usize };
+    let indent = if icon.is_some() && max_w >= 16 { 5usize } else { 0usize };
 
-    let price_info = extract_price_span(&html);
+    let (price_info, stripped_html) = extract_price_and_details(&html);
     let (cost_str, price_color, price_icon, source) = match price_info {
-        Some((cls, inner, stripped)) => {
+        Some((cls, inner)) => {
             let col = if cls.contains("disabled") {
                 THEME.red
             } else if cls.contains("heavenly") {
@@ -2257,9 +2872,9 @@ pub fn render_tooltip(
             } else {
                 "money.png"
             };
-            (Some(inner), col, icon_tex, stripped)
+            (Some(inner), col, icon_tex, stripped_html)
         }
-        None => (None, 0, "", html),
+        None => (None, 0, "", stripped_html),
     };
     let has_price_icon = !price_icon.is_empty() && (!screen.minimal || price_icon == "money.png");
     let price_w = cost_str
@@ -2267,7 +2882,7 @@ pub fn render_tooltip(
         .map(|c| display_width(c) + if has_price_icon { 2 } else { 0 })
         .unwrap_or(0);
 
-    let head_w = max_w.saturating_sub(4 + indent).max(8);
+    let head_w = max_w.saturating_sub(4 + indent).max(6);
     let mut lines = parse_rich_html(&source, head_w);
     if lines.is_empty() {
         return;
@@ -2275,7 +2890,7 @@ pub fn render_tooltip(
     if indent > 0 {
         if let Some(split) = lines.iter().position(|l| matches!(l, RichLine::Divider)) {
             if split > 0 {
-                let wide = parse_rich_html(&source, max_w.saturating_sub(4).max(8));
+                let wide = parse_rich_html(&source, max_w.saturating_sub(4).max(6));
                 if let Some(wsplit) = wide.iter().position(|l| matches!(l, RichLine::Divider)) {
                     lines.truncate(split);
                     lines.extend(wide.into_iter().skip(wsplit));
@@ -2307,27 +2922,59 @@ pub fn render_tooltip(
         }
     }
 
-    let mut content_w = if icon.is_some() { 32 } else { 15 };
+    // Track `.framed q` quote blocks for right-alignment (`style.css:978-1006`).
+    let mut quote_lines = vec![false; lines.len()];
+    let mut in_quote = false;
+    for (idx, l) in lines.iter().enumerate() {
+        match l {
+            RichLine::Divider => in_quote = false,
+            RichLine::Spans(sps) => {
+                let txt = line_text(l);
+                let trimmed = txt.trim();
+                let all_italic = !sps.is_empty() && sps.iter().all(|s| (s.attr & ATTR_ITALIC) != 0);
+                if all_italic && trimmed.starts_with('“') {
+                    in_quote = true;
+                }
+                if in_quote && all_italic {
+                    quote_lines[idx] = true;
+                } else {
+                    in_quote = false;
+                }
+                if trimmed.ends_with('”') {
+                    in_quote = false;
+                }
+            }
+        }
+    }
+
+    let mut content_w = if icon.is_some() && indent > 0 { 32 } else { 15 };
     for (i, l) in lines.iter().enumerate() {
         let lw = line_len(l)
             + if i < 2 { indent } else { 0 }
             + if price_line_idx == Some(i) { price_w + 2 } else { 0 };
         content_w = content_w.max(lw);
     }
-    let box_w = max_w.min(content_w + 4) as i32;
-    let visible = lines.len().max(if icon.is_some() { 2 } else { 1 }).min((area.h - 2).max(1) as usize);
-    let box_h = visible as i32 + 2;
+    let sw = screen.width as i32;
+    let sh = screen.height as i32;
+    let box_w = (max_w.min(content_w + 4) as i32).min(area.w).max(1);
+    let visible = lines
+        .len()
+        .max(if icon.is_some() && indent > 0 { 2 } else { 1 })
+        .min((area.h - 2).max(1) as usize);
+    let box_h = (visible as i32 + 2).min(area.h).max(2);
 
     let tx = if area.left {
-        area.w - box_w
+        (area.x + area.w - box_w).max(area.x)
     } else {
         (mouse.x - box_w / 2).clamp(area.x, (area.x + area.w - box_w).max(area.x))
-    };
+    }
+    .clamp(0, (sw - box_w).max(0));
     let ty = if area.above {
-        area.h - box_h
+        (area.y + area.h - box_h).max(area.y)
     } else {
         (mouse.y - 1).clamp(area.y, (area.y + area.h - box_h).max(area.y))
-    };
+    }
+    .clamp(0, (sh - box_h).max(0));
 
     state.tooltip_rect = Some(PanelRect { x: tx, y: ty, w: box_w, h: box_h });
     if state.tip_last_key != hit.id {
@@ -2347,9 +2994,11 @@ pub fn render_tooltip(
     } else {
         screen.draw_box(tx, ty, box_w, box_h, 0xc49952, bg, true, None, MENU.gold);
     }
-    if let Some(ref ic) = icon {
-        if start == 0 {
-            screen.blit_sprite(ic, (tx + 2) as f64, (ty + 1) as f64, &BlitOpts::default());
+    if indent > 0 {
+        if let Some(ref ic) = icon {
+            if start == 0 {
+                screen.blit_sprite(ic, (tx + 2) as f64, (ty + 1) as f64, &BlitOpts::default());
+            }
         }
     }
 
@@ -2381,8 +3030,19 @@ pub fn render_tooltip(
                 if price_icon == "money.png" {
                     draw_price(screen, sprites, px, ly as f64, cost, price_color, room);
                 } else if has_px && !screen.minimal && !price_icon.is_empty() {
-                    screen.draw_real_price_icon(sprites, price_icon, px, ly as f64);
-                    screen.draw_overlay_text(px + 2.0, ly as f64, cost, price_color, (room - 2).max(1) as usize, 1.0);
+                    screen.draw_real_price_icon(sprites, price_icon, px - 0.15, ly as f64);
+                    label_left(
+                        screen,
+                        px + 1.85,
+                        ly as f64,
+                        (room - 2).max(1) as f64,
+                        cost,
+                        price_color,
+                        0.88,
+                        1.0,
+                        false,
+                        true,
+                    );
                 } else {
                     screen.draw_overlay_text(px, ly as f64, cost, price_color, room as usize, 1.0);
                 }
@@ -2402,11 +3062,16 @@ pub fn render_tooltip(
             if let Some(tags) = parse_bracket_tags(&text) {
                 let mut col = lx;
                 for tag in tags {
-                    let n = display_width(tag) as i32 + 2;
-                    let tl = tag.to_lowercase();
-                    let green = tl.contains("owned") || tl.contains("unlocked") || tl.contains("purchased");
-                    screen.draw_plate(col as f64, ly as f64, n as usize, if green { 0x355539 } else { 0x544029 }, 0.92);
-                    caption(screen, col as f64, ly as f64, n as f64, tag, if green { MENU.green } else { MENU.gold }, 0.87, 1.0, false);
+                    if col >= lx + lw {
+                        break;
+                    }
+                    let n = (display_width(tag) as i32 + 2).min(lx + lw - col);
+                    if n < 2 {
+                        break;
+                    }
+                    let (tag_bg, tag_fg) = tag_colors(tag);
+                    screen.draw_plate(col as f64, ly as f64, n as usize, tag_bg, 0.86);
+                    caption(screen, col as f64, ly as f64, n as f64, tag, tag_fg, 0.84, 1.0, false);
                     col += n + 1;
                 }
                 continue;
@@ -2439,12 +3104,19 @@ pub fn render_tooltip(
                 })
                 .collect();
             let one = RichLine::Spans(recolored);
+            let qx = if quote_lines[index] {
+                let ql = line_len(&lines[index]) as i32;
+                lx + (lw - ql).max(0)
+            } else {
+                lx
+            };
+            let qw = (lx + lw - qx).max(1);
             draw_rich_lines(
                 screen,
                 std::slice::from_ref(&one),
-                lx,
+                qx,
                 ly,
-                lw,
+                qw,
                 1,
                 if has_px { None } else { Some(bg) },
                 0,
@@ -2452,14 +3124,17 @@ pub fn render_tooltip(
         }
     }
 
-    if lines.len() > visible {
+    if lines.len() > visible && box_w >= 8 {
         let hint = "[ / ] scroll";
+        let max_hint_w = (box_w - 4).max(1);
+        let shown = truncate_text(hint, max_hint_w as usize);
+        let hx = (tx + box_w - 2 - display_width(&shown) as i32).max(tx + 2);
         screen.draw_overlay_text(
-            (tx + box_w - 2 - hint.len() as i32) as f64,
+            hx as f64,
             (ty + box_h - 1) as f64,
-            hint,
+            &shown,
             THEME.gold,
-            hint.len(),
+            max_hint_w as usize,
             1.0,
         );
     }

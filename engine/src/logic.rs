@@ -134,7 +134,7 @@ impl GameState {
             if self.research_t > 0.0 {
                 self.research_t -= 1.0;
             }
-            if self.research_t == 0.0 && self.next_research > 0 {
+            if self.research_t <= 0.0 && self.next_research > 0 {
                 let nid = self.next_research as usize;
                 if nid < UPGRADES.len() && !self.has_id(nid) {
                     self.unlock_id(nid);
@@ -172,6 +172,9 @@ impl GameState {
                 }
                 self.season = self.base_season.clone();
                 self.season_t = -1.0;
+                self.upgrades_to_rebuild = true;
+                self.store_to_refresh = true;
+                self.recalculate_gains = true;
             }
 
             // Cookies per frame
@@ -214,6 +217,9 @@ impl GameState {
                 if self.cookies_earned >= BUILDINGS[b.id].base_price || b.bought > 0 {
                     b.unlocked = true;
                 }
+            }
+            if self.buildings[19].unlocked || self.buildings[19].amount >= 1 {
+                self.win("Cookie Clicker");
             }
 
             if self.t % (fps as u64 * 10) == 0 {
@@ -335,7 +341,8 @@ impl GameState {
             if self.cookies_earned >= u.cookies {
                 let mut pass = true;
                 if let Some(req_uid) = u.req_upgrade {
-                    if !self.has_id(req_uid as usize) {
+                    let req_idx = req_uid as usize;
+                    if !self.has_id(req_idx) && !self.has_achiev(UPGRADES[req_idx].name) {
                         pass = false;
                     }
                 }
@@ -622,7 +629,7 @@ impl GameState {
         if self.buildings[0].amount + self.buildings[1].amount >= 777 {
             self.win("The elder scrolls");
         }
-        if self.buildings[19].amount >= 1 {
+        if self.buildings[19].unlocked || self.buildings[19].amount >= 1 {
             self.win("Cookie Clicker");
         }
 

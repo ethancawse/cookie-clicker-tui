@@ -112,7 +112,7 @@ impl GameState {
         if !self.can_lumps() {
             return;
         }
-        self.lump_t = self.current_time_ms();
+        self.lump_t = self.current_time_ms().floor();
         let mut total = amount;
         let t = self.lump_current_type;
         if t == 1 && self.has("Sucralosia Inutilis") && self.rng.next_f64() < 0.05 {
@@ -199,7 +199,7 @@ impl GameState {
         if !self.can_lumps() {
             return;
         }
-        let now = self.current_time_ms();
+        let now = self.current_time_ms().floor();
         self.lump_t = self.lump_t.min(now);
         let age = (now - self.lump_t).max(0.0);
         let amount = (age / self.lump_overripe_age).floor();
@@ -227,7 +227,7 @@ impl GameState {
         if !self.can_lumps() {
             return;
         }
-        let now = self.current_time_ms();
+        let now = self.current_time_ms().floor();
         if self.lumps_total == -1.0 {
             self.lump_t = now;
             self.lumps_total = 0.0;

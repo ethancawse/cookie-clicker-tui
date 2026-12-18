@@ -1905,7 +1905,7 @@ impl App {
             "wrath" => { self.game.spawn_shimmer("golden", "", Some(true), false, false); }
             "reindeer" => { self.game.spawn_shimmer("reindeer", "", None, false, false); }
             "wrinkler" => { self.game.spawn_wrinkler(None); }
-            "popWrinklers" => { self.game.collect_wrinklers(); }
+            "popWrinklers" => { self.game.pop_all_wrinklers(); }
             "ascend" => { self.game.ascend(true); }
             "x10" => {
                 self.game.cookies = (self.game.cookies * 10.0).max(10.0);
@@ -3056,14 +3056,17 @@ mod tests {
         assert!(app.game.has_achiev("Olden days"));
         app.render_to_buffer();
 
-        // Tiny cookie, Tabloid addiction (50 clicks), & Stifling the press (narrow window <= 850px)
+        // Tiny cookie, Stifling the press (narrow window < 900px), & Tabloid addiction (50 clicks at normal width)
         app.dispatch_action(HitAction::ClickTinyCookie, 0, 0, false, false);
         assert!(app.game.has_achiev("Tiny cookie"));
         app.game.window_w = 800.0;
+        app.dispatch_action(HitAction::ClickTicker, 0, 0, false, false);
+        assert!(app.game.has_achiev("Stifling the press"));
+        assert!(!app.game.has_achiev("Tabloid addiction"));
+        app.game.window_w = 1200.0;
         for _ in 0..55 {
             app.dispatch_action(HitAction::ClickTicker, 0, 0, false, false);
         }
-        assert!(app.game.has_achiev("Stifling the press"));
         assert!(app.game.has_achiev("Tabloid addiction"));
 
         // Bakery rename to "saysopensesame" activates Open Sesame dev panel

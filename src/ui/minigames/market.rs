@@ -3,7 +3,7 @@ use cookie_engine::GameState;
 
 use crate::tui::font::RgbaBitmap;
 use crate::tui::screen::{
-    truncate_text, BlitOpts, HitAction, HitRegion, ScreenBuffer, TooltipSource,
+    lerp_color, truncate_text, BlitOpts, HitAction, HitRegion, ScreenBuffer, TooltipSource,
     ATTR_BOLD, THEME,
 };
 use crate::tui::sprites::SpriteAtlas;
@@ -40,13 +40,14 @@ fn render_stock_chart(
 
     let minimal = screen.minimal;
     let has_px = !minimal && screen.pixels.is_some();
-    let light_chart = m.graph_cols != 0;
-    let bg = if minimal {
-        THEME.bg_deep
+    // Exact `M.colBases` (`minigameMarket.js:941-944`): 0 = Light (#fff), 1 = Dark (#1f2836)
+    let light_chart = m.graph_cols == 0;
+    let (bg, line1_col, line2_col, low_col, high_col, highlight_col) = if minimal {
+        (THEME.bg_deep, 0x24435a, 0x355c7d, THEME.red, THEME.green, THEME.text_bright)
     } else if light_chart {
-        0xf2efe6
+        (0xffffff, 0xeeeeee, 0xcccccc, 0xce2549, 0x79c600, 0x000000)
     } else {
-        0x141d26
+        (0x1f2836, 0x273545, 0x384b61, 0x3153a3, 0xc4971a, 0xa6abad)
     };
     let cols = (w - 8).max(2) as usize;
     let plot_y = y + i32::from(!minimal || h > 2);
@@ -62,21 +63,21 @@ fn render_stock_chart(
             screen.draw_text(x, y, &title, THEME.cyan, Some(bg), ATTR_BOLD, w as usize);
         }
     } else if has_px {
-        // REAL `#bankGraphBox` (`minigameMarket.js:941-989`): solid dark `#141d26` or light `#f2efe6`
-        // plot area (NO conflicting baked-in 0..40 background!) + `frameBorder.png` frame
+        // REAL `#bankGraphBox` (`minigameMarket.js:941-989`): solid light `#ffffff` or dark `#1f2836`
+        // plot area + `frameBorder.png` frame
         screen.draw_framed_box(sprites, x, y, w, h);
         if plot_h > 0 {
             let (tag, rgba) = if light_chart {
-                ("mktChartBgLt", [242, 239, 230, 255])
+                ("mktChartBgLt", [255, 255, 255, 255])
             } else {
-                ("mktChartBgDk", [20, 29, 38, 255])
+                ("mktChartBgDk", [31, 40, 54, 255])
             };
             screen.paint_rgba_surface(x + 6, y + 1, cols as i32, plot_h, tag, &BlitOpts::default(), |_, _, _, _| rgba);
         }
         let title = if stocks.is_empty() {
             "All hidden".to_string()
         } else {
-            format!("DOUGH JONES  ·  {} stocks  ·  {sel_sym} ${sel_val:.2}", stocks.len())
+            format!("DOUGH JONES INDEX  ·  {} stocks  ·  {sel_sym} ${sel_val:.2}", stocks.len())
         };
         screen.draw_text(x + 2, y, &title, THEME.cyan, None, ATTR_BOLD, (w - 4).max(4) as usize);
     } else {
@@ -121,60 +122,107 @@ fn render_stock_chart(
                 data[off + 3] = 255;
             }
         };
-        let mut gy = ch;
-        while gy < height {
-            let mut gx = 0;
-            while gx < width {
-                dot(gx, gy, 0x24435a);
-                gx += 3;
-            }
-            gy += ch;
-        }
         let level = |v: f64| -> usize {
             (((height as f64 - 2.0) * (1.0 - v / max_v)).round()).clamp(0.0, (height - 1) as f64) as usize
         };
+        // Authentic `#bankGraphBox` gridlines (`minigameMarket.js:979-989`):
+        // Horizontal every $2 minor / $10 major; Vertical every 10 ticks minor / 60 ticks major.
+        let step_u = if max_v > 200.0 { 10 } else { 2 };
+        let mut u = 0usize;
+        while (u as f64) < max_v {
+            let gy = level(u as f64);
+            let lc = if u % 10 == 0 { line2_col } else { line1_col };
+            for gx in 0..width {
+                dot(gx, gy, lc);
+            }
+            u += step_u;
+        }
+        for j in 0..cols {
+            let tick_at = m.ticks as i64 - j as i64;
+            if tick_at.rem_euclid(10) != 0 {
+                continue;
+            }
+            let lc = if tick_at.rem_euclid(60) == 0 { line2_col } else { line1_col };
+            let gx = width.saturating_sub(1 + j * cw);
+            for gy in 0..height {
+                dot(gx, gy, lc);
+            }
+        }
         for &gid in &stocks {
             let gd = &m.goods[gid];
             let fallback = [gd.val];
             let vals: &[f64] = if gd.vals.is_empty() { &fallback } else { &gd.vals };
             let count = cols.min(vals.len());
+            let is_sel = gid == selected_id;
+            let base_line_col = if light_chart {
+                lerp_color(COLS[gid % COLS.len()], 0x000000, 0.35)
+            } else {
+                COLS[gid % COLS.len()]
+            };
             for j in 0..count {
                 let a = level(vals[j]);
                 let b = level(vals.get(j + 1).copied().unwrap_or(vals[j]));
+                let delta = g.market_good_delta(gid, j);
                 let color = if line_mode {
-                    COLS[gid % COLS.len()]
-                } else if a <= b {
-                    THEME.green
+                    base_line_col
+                } else if delta > 0.0 || (delta == 0.0 && a <= b) {
+                    high_col
                 } else {
-                    THEME.red
+                    low_col
                 };
-                for u in 0..cw {
-                    let px = width.saturating_sub(1 + j * cw + u);
-                    let start = if line_mode {
-                        (a as f64 + (b as f64 - a as f64) * u as f64 / cw as f64).round() as usize
-                    } else {
-                        a
-                    };
-                    let end = if line_mode {
-                        (a as f64 + (b as f64 - a as f64) * (u + 1) as f64 / cw as f64).round() as usize
-                    } else {
-                        b
-                    };
-                    if !line_mode && u == 0 {
-                        continue;
+                if !line_mode {
+                    // Candlestick bar + wick (`minigameMarket.js:1005-1019`)
+                    let y0 = a.min(b);
+                    let y1 = (a.max(b) + 1).min(height - 1);
+                    let diff = (vals[j] - vals.get(j + 1).copied().unwrap_or(vals[j])).abs();
+                    let w1 = ((m.ticks as f64 - j as f64) * 11.0 + gid as f64 * 137.0).sin().abs() * diff * 0.8;
+                    let w2 = w1 + ((m.ticks as f64 - j as f64) * 13.0 + gid as f64 * 139.0).sin().abs() * diff * 0.8;
+                    let top_v = vals[j].max(vals.get(j + 1).copied().unwrap_or(vals[j]));
+                    let wick_y0 = level(top_v + w1).min(y0);
+                    let wick_y1 = level((top_v - diff - w2).max(0.0)).max(y1);
+                    let wick_x = width.saturating_sub(1 + j * cw + cw / 2);
+                    for py in wick_y0..=wick_y1 {
+                        dot(wick_x, py, color);
                     }
-                    let extra = if gid == selected_id { 1 } else { 0 };
-                    let y0 = start.min(end);
-                    let y1 = (start.max(end) + extra).min(height - 1);
-                    for py in y0..=y1 {
-                        dot(px, py, color);
+                    if is_sel {
+                        for u in 0..cw {
+                            let px = width.saturating_sub(1 + j * cw + u);
+                            for py in y0.saturating_sub(1)..=(y1 + 1).min(height - 1) {
+                                dot(px, py, highlight_col);
+                            }
+                        }
+                    }
+                    for u in 1..cw {
+                        let px = width.saturating_sub(1 + j * cw + u);
+                        for py in y0..=y1 {
+                            dot(px, py, color);
+                        }
+                    }
+                } else {
+                    for u in 0..cw {
+                        let px = width.saturating_sub(1 + j * cw + u);
+                        let start = (a as f64 + (b as f64 - a as f64) * u as f64 / cw as f64).round() as usize;
+                        let end = (a as f64 + (b as f64 - a as f64) * (u + 1) as f64 / cw as f64).round() as usize;
+                        let y0 = start.min(end);
+                        let y1 = start.max(end);
+                        if is_sel {
+                            for py in y0.saturating_sub(1)..=(y1 + 2).min(height - 1) {
+                                dot(px, py, highlight_col);
+                            }
+                        }
+                        for py in y0..=(y1 + usize::from(is_sel)).min(height - 1) {
+                            dot(px, py, color);
+                        }
                     }
                 }
             }
         }
         let bmp = RgbaBitmap { width, height, data };
         let visible = stocks.iter().fold(0u32, |mask, &id| mask | (1 << id));
-        let key = format!("mktChart:{}:{selected_id}:{line_mode}:{visible}:{width}x{height}", m.ticks);
+        let key = format!(
+            "mktChart:{}:{}:{selected_id}:{line_mode}:{visible}:{width}x{height}",
+            m.ticks, m.graph_cols
+        );
         screen.blit_pixel_bitmap(
             &key,
             &bmp,
@@ -185,6 +233,20 @@ fn render_stock_chart(
                 ..Default::default()
             },
         );
+        // Right-edge stock icon for selected stock (`me.graphIconL`, `minigameMarket.js:1069`)
+        if cols >= 20 && plot_h >= 4 {
+            if let Some(def) = MARKET_GOODS.get(selected_id) {
+                if let Some(g_sp) = sprites.get_icon(def.icon, 2.0, 1.0) {
+                    let row_off = (level(sel_val) / ch).min(plot_h as usize - 1) as i32;
+                    screen.blit_sprite(
+                        &g_sp,
+                        (x + 6 + cols as i32 - 2) as f64,
+                        (y + 1 + row_off) as f64,
+                        &BlitOpts::default(),
+                    );
+                }
+            }
+        }
         return;
     }
 
@@ -313,7 +375,7 @@ pub fn render_market(
         },
     );
     if !minimal && r_edge - x > 22 {
-        let col_lbl = if m.graph_cols != 0 { "Dark" } else { "Light" };
+        let col_lbl = if m.graph_cols == 0 { "Light" } else { "Dark" };
         let col_w = col_lbl.len() as i32 + 2;
         r_edge -= col_w + 1;
         button(
@@ -363,6 +425,12 @@ pub fn render_market(
     let mut bx = x + 1;
     let cur_office = &MARKET_OFFICES[m.office_level.min(MARKET_OFFICES.len() - 1)];
     let has_next_office = m.office_level + 1 < MARKET_OFFICES.len();
+    if has_px && w >= 54 {
+        if let Some(off_sp) = sprites.get_icon(cur_office.icon, 2.0, 1.0) {
+            screen.blit_sprite(&off_sp, bx as f64, cur_y as f64, &BlitOpts::default());
+            bx += 2;
+        }
+    }
     let office_label = if w < 52 {
         format!("Office {}", m.office_level + 1)
     } else if has_next_office {
@@ -388,6 +456,13 @@ pub fn render_market(
         },
     );
     bx += office_w + 1;
+
+    if has_px && w >= 54 && bx + 6 < x + w {
+        if let Some(brk_sp) = sprites.get_icon([1, 33], 2.0, 1.0) {
+            screen.blit_sprite(&brk_sp, bx as f64, cur_y as f64, &BlitOpts::default());
+            bx += 2;
+        }
+    }
 
     let max_brokers = g.market_get_max_brokers();
     let broker_price = g.market_get_broker_price();
@@ -640,7 +715,7 @@ pub fn render_market(
         }
         let sym_w = if compact { 3 } else { 4 };
         let price_w = if compact { 7 } else { 8 };
-        let delta_w = if compact { 6 } else { 7 };
+        let delta_w = if !compact && list_w >= 72 { 8 } else if compact { 6 } else { 7 };
         let price_x = info_x + sym_w;
         let delta_x = price_x + price_w;
         let stock_x = delta_x + delta_w;
@@ -651,7 +726,12 @@ pub fn render_market(
             if gd.hidden { 0 } else { ATTR_BOLD }, sym_w as usize,
         );
         screen.draw_right(price_x, ry, price_w, &format!("${price:.2}"), color(THEME.text_bright), row_tbg, 0);
-        screen.draw_right(delta_x, ry, delta_w, &format!("{arrow}{:.1}%", delta.abs()), color(d_color), row_tbg, 0);
+        let delta_txt = if delta_w >= 8 {
+            format!("{arrow}{:.2}%", delta.abs())
+        } else {
+            format!("{arrow}{:.1}%", delta.abs())
+        };
+        screen.draw_right(delta_x, ry, delta_w, &delta_txt, color(d_color), row_tbg, 0);
         let stock = if compact { gd.stock.to_string() } else { format!("{}/{max_stock}", gd.stock) };
         screen.draw_right(
             stock_x, ry, stock_w, &stock,
@@ -683,7 +763,8 @@ pub fn render_market(
             }
             let bw = lbl.len() as i32;
             let is_buy = n > 0;
-            let disabled = if is_buy { gd.stock >= max_stock } else { gd.stock == 0 };
+            let same_tick_lock = (is_buy && gd.last == 2) || (!is_buy && gd.last == 1);
+            let disabled = same_tick_lock || if is_buy { gd.stock >= max_stock } else { gd.stock == 0 };
             button(
                 screen,
                 state,
@@ -698,18 +779,20 @@ pub fn render_market(
                     fg: Some(if disabled {
                         THEME.text_dim
                     } else if is_buy {
-                        THEME.green
-                    } else {
+                        if minimal { THEME.green } else { 0xa358ff }
+                    } else if minimal {
                         THEME.red
+                    } else {
+                        0x94cd50
                     }),
                     bg: Some(if minimal {
                         if i % 2 == 0 { THEME.bg_panel_alt } else { THEME.bg_panel }
                     } else if is_buy {
-                        if n == 1 || n == 100 { 0x183626 } else { 0x10261a }
+                        if n == 1 || n == 100 { 0x1c1433 } else { 0x140f24 }
                     } else if n == -1 || n == -100 {
-                        0x401e22
+                        0x162b14
                     } else {
-                        0x281619
+                        0x101f0f
                     }),
                     on_click: Some(HitAction::MarketTrade(gid, n)),
                     tooltip: Some(TooltipSource::MarketTrade(gid, n)),

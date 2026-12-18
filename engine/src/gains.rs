@@ -1118,6 +1118,11 @@ impl GameState {
             self.buildings[bid].price = self.get_building_price(bid);
             if bid == 1 {
                 self.win("Just wrong");
+                if self.buildings[1].amount == 0 {
+                    self.lock("Elder Pledge");
+                    self.pop_all_wrinklers();
+                    self.pledge_t = 0.0;
+                }
             }
             self.recalculate_gains = true;
         }
@@ -1142,11 +1147,7 @@ impl GameState {
             // Dragon Orbs aura (`main.js:7902-7916`): selling your highest owned building
             // with no golden cookies on screen and no active buffs has a 10% * auraMult chance
             // to summon a golden cookie!
-            let active_golden = self
-                .shimmers
-                .iter()
-                .filter(|s| s.kind == "golden")
-                .count();
+            let active_golden = self.golden_count();
             let orbs = self.aura_mult("Dragon Orbs");
             if active_golden == 0 && orbs > 0.0 && self.buffs.is_empty() {
                 let mut highest_bid: Option<usize> = None;
@@ -1179,6 +1180,14 @@ impl GameState {
             self.buildings[bid].amount -= 1;
             self.buildings_owned = self.buildings_owned.saturating_sub(1);
             self.buildings[bid].price = self.get_building_price(bid);
+            if bid == 1 {
+                self.win("Just wrong");
+                if self.buildings[1].amount == 0 {
+                    self.lock("Elder Pledge");
+                    self.pop_all_wrinklers();
+                    self.pledge_t = 0.0;
+                }
+            }
             self.recalculate_gains = true;
         }
         if count > 0 {
@@ -1348,8 +1357,22 @@ impl GameState {
 
     pub fn set_research(&mut self, name: &str) {
         if let Some(id) = upgrade_id_by_name(name) {
-            self.next_research = id as i32;
-            self.research_t = self.fps * 60.0 * if self.has("Persistent memory") { 3.0 } else { 30.0 };
+            if !self.has_id(id) {
+                self.next_research = id as i32;
+                let mut t = self.fps * 60.0 * 30.0;
+                if self.has("Persistent memory") {
+                    t = (t / 10.0).ceil();
+                }
+                if self.has("Ultrascience") {
+                    t = self.fps * 5.0;
+                }
+                self.research_t = t;
+                let title = self.loc.t("Research has begun");
+                let desc = self
+                    .loc
+                    .t("Your bingo center/research facility is conducting experiments.");
+                self.notify(&title, &desc, [9, 0], 0.0);
+            }
         }
     }
 
@@ -1364,8 +1387,31 @@ impl GameState {
         if uid >= UPGRADES.len() {
             return false;
         }
-        let _ = bypass;
         let u = &UPGRADES[uid];
+        if !bypass
+            && matches!(uid, 182..=185 | 209)
+            && self.upgrades[uid].bought
+            && !self.season.is_empty()
+        {
+            if let Some(sdef) = SEASONS
+                .iter()
+                .find(|s| s.key == self.season && s.trigger == u.name)
+            {
+                self.lock_id(uid);
+                self.notify(sdef.over_desc, "", u.icon, 0.0);
+                if self.has("Season switcher") {
+                    self.unlock_id(uid);
+                    self.upgrades[uid].bought = false;
+                }
+                self.upgrades_to_rebuild = true;
+                self.recalculate_gains = true;
+                self.store_to_refresh = true;
+                self.season = self.base_season.clone();
+                self.season_t = -1.0;
+                self.play_sound("snd/tick.mp3", 1.0);
+                return false;
+            }
+        }
         let selection = match u.name {
             "Milk selector" => Some(self.milk_type),
             "Background selector" => Some(self.bg_type),
@@ -1419,6 +1465,7 @@ impl GameState {
             self.upgrades[uid].unlocked = true;
             self.upgrades[uid].bought = true;
             self.run_upgrade_buy_effect(uid);
+            self.recalculate_gains = true;
             let s = (self.rng.next_f64() * 4.0).floor() as u8 + 1;
             self.play_sound(&format!("snd/buy{s}.mp3"), 0.75);
             self.play_sound("snd/shimmerClick.mp3", 1.0);
@@ -1491,7 +1538,7 @@ impl GameState {
                 self.pledges += 1;
                 self.pledge_t = self.get_pledge_duration();
                 self.unlock("Elder Covenant");
-                self.collect_wrinklers();
+                self.pop_all_wrinklers();
                 self.store_to_refresh = true;
             }
             84 => {
@@ -1501,7 +1548,7 @@ impl GameState {
                 self.unlock("Revoke Elder Covenant");
                 self.lock("Elder Pledge");
                 self.win("Elder calm");
-                self.collect_wrinklers();
+                self.pop_all_wrinklers();
                 self.store_to_refresh = true;
             }
             85 => {
@@ -1525,7 +1572,7 @@ impl GameState {
                 self.notify(&title, &desc, icon, 0.0);
                 self.update_special_tabs();
             }
-            160 | 168 | 223 => {
+            160 | 168 | 223 | 285 | 638 => {
                 self.store_to_refresh = true;
             }
             161 | 368 => {
@@ -1600,7 +1647,7 @@ impl GameState {
                 self.lock("Shimmering veil [off]");
                 self.unlock("Shimmering veil [off]");
             }
-            323 => {
+            324 => {
                 // A crumbly egg
                 self.update_special_tabs();
             }
@@ -1610,13 +1657,16 @@ impl GameState {
             }
             _ => {}
         }
+        if UPGRADES[uid].tier == TierId::Fortune && UPGRADES[uid].building_tie.is_some() {
+            self.store_to_refresh = true;
+        }
         // Special tabs check (A crumbly egg id might vary; check by name)
         if UPGRADES[uid].name == "A crumbly egg" {
             self.update_special_tabs();
         }
     }
 
-    /// Collect all wrinklers without popping rewards (used by Elder Pledge / Covenant).
+    /// Silently reset all wrinklers without popping rewards (matches `Game.ResetWrinklers()`; Elder Pledge/Covenant use `pop_all_wrinklers()`).
     pub fn collect_wrinklers(&mut self) {
         for w in &mut self.wrinklers {
             w.phase = 0;

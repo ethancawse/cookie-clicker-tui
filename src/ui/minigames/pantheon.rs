@@ -93,8 +93,22 @@ pub fn render_pantheon(
         hdr.push_str(&format!(" +{}", fmt_seconds(swap_remaining_sec(g, now_ms()))));
     }
     screen.draw_text(x + 1, cur_y, &hdr, THEME.gold, if has_px { None } else { Some(header) }, ATTR_BOLD, title_w);
+    if refill_x > x + 2 {
+        let mut shit = HitRegion::new("pantheonSwapsInfo", x + 1, cur_y, (refill_x - x - 2).max(1), 1, 20);
+        shit.tooltip = Some(TooltipSource::Static(
+            "<div style=\"padding:8px;width:320px;font-size:11px;text-align:center;\">Each time you slot a spirit, you use up one worship swap.<div class=\"line\"></div>If you have 2 swaps left, the next one will refill after 1 hour.<br>If you have 1 swap left, the next one will refill after 4 hours.<br>If you have 0 swaps left, you will get one after 16 hours.<div class=\"line\"></div>Unslotting a spirit costs no swaps.</div>".to_string()
+        ));
+        screen.add_hit(shit);
+    }
+    let refill_lbl = if w < 46 {
+        "+1"
+    } else if has_px {
+        "  Refill"
+    } else {
+        "♦ Refill"
+    };
     button(
-        screen, state, refill_x, cur_y, refill_w, if w < 46 { "+1" } else { "♦ Refill" },
+        screen, state, refill_x, cur_y, refill_w, refill_lbl,
         ButtonOpts {
             id: "pantheonRefill".into(),
             z: 20,
@@ -104,6 +118,9 @@ pub fn render_pantheon(
             ..Default::default()
         },
     );
+    if has_px && w >= 46 {
+        screen.draw_real_price_icon(sprites, "sugarLump.png", refill_x as f64 + 0.5, cur_y as f64);
+    }
     cur_y += 1;
 
     let drag_god = state.dragging_god_id.and_then(|id| PANTHEON_GODS.get(id));
@@ -158,7 +175,13 @@ pub fn render_pantheon(
         } else {
             let border_col = if hover { THEME.gold } else { SLOT_COLORS[s] };
             let sock_bg = if hover { 0x33281d } else { 0x241c15 };
-            let slot_title = if sw < 12 { &SLOT_NAMES[s][..3] } else { SLOT_NAMES[s] };
+            let slot_title = if sw < 12 {
+                SLOT_NAMES[s][..3].to_string()
+            } else if sw >= 16 && g.has_aura("Supreme Intellect") && s > 0 {
+                format!("{} (→{})", SLOT_NAMES[s], &SLOT_NAMES[s - 1][..3])
+            } else {
+                SLOT_NAMES[s].to_string()
+            };
             let slot_tbg = if has_px { None } else { Some(sock_bg) };
             if has_px {
                 // REAL temple slot socket: `frameBorder.png` + `darkNoise.jpg` + `shadedBordersSoft.png`
@@ -181,26 +204,35 @@ pub fn render_pantheon(
                         },
                     );
                 }
-                screen.draw_text(sx + 1, cur_y, slot_title, if hover { THEME.gold } else { SLOT_COLORS[s] }, None, ATTR_BOLD, (sw - 2).max(1) as usize);
+                screen.draw_text(sx + 1, cur_y, &slot_title, if hover { THEME.gold } else { SLOT_COLORS[s] }, None, ATTR_BOLD, (sw - 2).max(1) as usize);
             } else {
-                screen.draw_box(sx, cur_y, sw, slot_h, border_col, sock_bg, god.is_some(), Some(slot_title), SLOT_COLORS[s]);
+                screen.draw_box(sx, cur_y, sw, slot_h, border_col, sock_bg, god.is_some(), Some(&slot_title), SLOT_COLORS[s]);
             }
 
             let (iw, ih) = super::icon_size(screen, 4, slot_h - 2);
-            let icon_sp = if let Some(gd) = god {
-                sprites.get_icon(gd.icon, iw, ih)
-            } else {
-                sprites.get_sprite(
-                    "icons.png",
-                    1104 + if s == 1 { 24 } else { 0 },
-                    720 + if s == 2 { 24 } else { 0 },
-                    24,
-                    24,
-                    iw,
-                    ih,
-                )
-            };
-            if let Some(sp) = icon_sp {
+            let gem_sx = 1104 + if s == 1 { 24 } else { 0 };
+            let gem_sy = 720 + if s == 2 { 24 } else { 0 };
+            if let Some(gd) = god {
+                if let Some(sp) = sprites.get_icon(gd.icon, iw, ih) {
+                    let ix = sx as f64 + if sw < 14 { (sw as f64 - iw) / 2.0 } else { 1.0 };
+                    screen.blit_sprite(
+                        &sp,
+                        ix,
+                        cur_y as f64 + (slot_h as f64 - ih) / 2.0,
+                        &BlitOpts {
+                            brightness: if hover { 1.4 } else { 1.0 },
+                            alpha_scale: if is_dragging_this { 0.4 } else { 1.0 },
+                            ..Default::default()
+                        },
+                    );
+                }
+                // Always display the Diamond/Ruby/Jade gem badge (`minigamePantheon.js:383`)
+                if has_px && sw >= 10 {
+                    if let Some(gem_sp) = sprites.get_sprite("icons.png", gem_sx, gem_sy, 24, 24, 2.0, 1.0) {
+                        screen.blit_sprite(&gem_sp, (sx + sw - 3) as f64, cur_y as f64, &BlitOpts::default());
+                    }
+                }
+            } else if let Some(sp) = sprites.get_sprite("icons.png", gem_sx, gem_sy, 24, 24, iw, ih) {
                 let ix = sx as f64 + if sw < 14 { (sw as f64 - iw) / 2.0 } else { 1.0 };
                 screen.blit_sprite(
                     &sp,
@@ -208,7 +240,6 @@ pub fn render_pantheon(
                     cur_y as f64 + (slot_h as f64 - ih) / 2.0,
                     &BlitOpts {
                         brightness: if hover { 1.4 } else { 1.0 },
-                        alpha_scale: if is_dragging_this { 0.4 } else { 1.0 },
                         ..Default::default()
                     },
                 );

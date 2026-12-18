@@ -45,7 +45,12 @@ impl GameState {
     }
 
     pub fn prestige_upgrade_show_if(&self, uid: usize) -> bool {
-        let p_str = format!("{}", self.prestige as i64);
+        let p = self.prestige.floor().max(0.0);
+        let p_str = if p >= 1e21 {
+            format!("{p:e}")
+        } else {
+            format!("{p:.0}")
+        };
         let sevens = p_str.matches('7').count();
         match uid {
             411 => sevens >= 1, // Lucky digit
@@ -376,16 +381,28 @@ impl GameState {
         self.heavenly_cookies = 0.0;
         self.permanent_upgrades = [-1; 5];
         self.ascension_mode = 0;
+        self.next_ascension_mode = 0;
         self.lumps = -1.0;
         self.lumps_total = -1.0;
         self.lump_t = now;
         self.lump_refill = 0.0;
+        self.lump_current_type = 0;
         self.calculate_gains();
     }
 
     pub fn put_upgrade_in_permanent_slot(&mut self, upgrade_id: i32, slot: usize) {
-        if slot < 5 {
-            self.permanent_upgrades[slot] = upgrade_id;
+        if slot >= 5 {
+            return;
+        }
+        if upgrade_id == -1 {
+            self.permanent_upgrades[slot] = -1;
+            return;
+        }
+        if upgrade_id >= 0 && (upgrade_id as usize) < UPGRADES.len() {
+            let u = &UPGRADES[upgrade_id as usize];
+            if !u.no_perm && matches!(u.pool, Pool::Normal | Pool::Cookie) {
+                self.permanent_upgrades[slot] = upgrade_id;
+            }
         }
     }
 }
