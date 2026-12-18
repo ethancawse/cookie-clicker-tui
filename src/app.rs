@@ -25,6 +25,7 @@ use crate::tui::screen::{
 };
 use crate::tui::sprites::{SpriteAtlas, YOU_GENE_LENS};
 use crate::ui::ascension::render_ascension_screen;
+use crate::ui::full;
 use crate::ui::helpers::{fmt, MUSIC_TRACKS};
 use crate::ui::left_panel::render_left_panel;
 use crate::ui::middle_panel::render_middle_panel;
@@ -1007,6 +1008,9 @@ impl App {
        ======================================================================== */
 
     pub fn compute_layout(&self) -> Layout {
+        if let Some(v) = full::View::of(&self.screen) {
+            return v.cell_layout();
+        }
         let w = (self.screen.width as i32).max(1);
         let h = (self.screen.height as i32).max(1);
         if self.single_pane() {
@@ -1060,7 +1064,12 @@ impl App {
         }
         self.state.cookie_dunked = false;
 
-        if self.game.on_ascend || self.game.ascend_timer > 0 {
+        if let Some(v) = full::View::of(&self.screen) {
+            full::render(&mut self.screen, &mut self.state, &self.game, &mut self.sprites, &v);
+            if !self.game.on_ascend && self.game.ascend_timer == 0 {
+                render_choice_selector(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
+            }
+        } else if self.game.on_ascend || self.game.ascend_timer > 0 {
             render_ascension_screen(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
         } else if self.single_pane() {
             // Ultra-narrow responsive single-pane mode: 1-row switcher bar + active pane full-width

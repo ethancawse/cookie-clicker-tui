@@ -13,6 +13,8 @@ pub struct Blit<'a> {
     /// Exclusive clipping ranges in terminal cells.
     pub columns: Range<usize>,
     pub rows: Range<usize>,
+    /// Exclusive device-pixel clip `[x0, y0, x1, y1]`, for boxes that end mid-cell.
+    pub clip: Option<[i32; 4]>,
     pub flip: bool,
     pub opacity: f64,
     /// Canvas `globalCompositeOperation = 'lighter'` additive glow blending.
@@ -121,8 +123,12 @@ impl Surface<'_> {
                     &scaled
                 };
                 let top = (y * ch) as i32 - d.y;
-                let v0 = (-top).max(0);
-                let v1 = (ch as i32).min(d.height as i32 - top);
+                let mut v0 = (-top).max(0);
+                let mut v1 = (ch as i32).min(d.height as i32 - top);
+                if let Some([_, cy0, _, cy1]) = d.clip {
+                    v0 = v0.max(cy0 - (y * ch) as i32);
+                    v1 = v1.min(cy1 - (y * ch) as i32);
+                }
                 if v0 >= v1 {
                     continue;
                 }
@@ -132,8 +138,12 @@ impl Surface<'_> {
                         continue;
                     }
                     let left = (x * cw) as i32 - d.x;
-                    let u0 = (-left).max(0);
-                    let u1 = (cw as i32).min(d.width as i32 - left);
+                    let mut u0 = (-left).max(0);
+                    let mut u1 = (cw as i32).min(d.width as i32 - left);
+                    if let Some([cx0, _, cx1, _]) = d.clip {
+                        u0 = u0.max(cx0 - (x * cw) as i32);
+                        u1 = u1.min(cx1 - (x * cw) as i32);
+                    }
                     if u0 >= u1 {
                         continue;
                     }
@@ -229,6 +239,7 @@ mod tests {
             y: 0,
             columns: 0..2,
             rows: 0..1,
+            clip: None,
             flip: false,
             opacity: 1.0,
             additive: false,

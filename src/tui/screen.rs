@@ -706,6 +706,7 @@ struct QueuedBlit {
     y: i32,
     cols: std::ops::Range<usize>,
     rows: std::ops::Range<usize>,
+    clip: Option<[i32; 4]>,
     opacity: f64,
     flip: bool,
     additive: bool,
@@ -801,6 +802,7 @@ impl PixelLayer {
                 y: q.y,
                 columns: q.cols.clone(),
                 rows: q.rows.clone(),
+                clip: q.clip,
                 flip: q.flip,
                 opacity: q.opacity,
                 additive: q.additive,
@@ -1013,6 +1015,8 @@ pub struct ScreenBuffer {
     pub attr: Vec<u8>,
     pub hits: HitMap,
     clip_stack: Vec<ClipRect>,
+    /// Device-pixel clips `[x0, y0, x1, y1]` (exclusive) for Full-mode boxes.
+    px_clip_stack: Vec<[i32; 4]>,
     /// True when rendering in Minimal (text-only) display mode.
     pub minimal: bool,
     pub pixels: Option<PixelLayer>,
@@ -1022,6 +1026,7 @@ pub struct ScreenBuffer {
     pending_delete: String,
     pub force_full_redraw: bool,
     surface_cache: BitmapCache<RgbaBitmap>,
+    text_cache: BitmapCache<crate::tui::text::TextBitmap>,
 }
 
 impl ScreenBuffer {
@@ -1035,6 +1040,7 @@ impl ScreenBuffer {
             attr: Vec::new(),
             hits: HitMap::new(),
             clip_stack: Vec::new(),
+            px_clip_stack: Vec::new(),
             minimal: false,
             pixels: None,
             text_aspect: 0.5,
@@ -1042,7 +1048,8 @@ impl ScreenBuffer {
             encoder: None,
             pending_delete: String::new(),
             force_full_redraw: true,
-            surface_cache: BitmapCache::new(24 << 20),
+            surface_cache: BitmapCache::new(64 << 20),
+            text_cache: BitmapCache::new(16 << 20),
         };
         s.resize(width, height);
         s
@@ -1082,6 +1089,7 @@ impl ScreenBuffer {
         self.reset_encoder();
         self.hits.clear();
         self.clip_stack.clear();
+        self.px_clip_stack.clear();
         self.width = w;
         self.height = h;
         if let Some(ref p) = self.pixels {
@@ -1107,6 +1115,7 @@ impl ScreenBuffer {
         }
         self.hits.clear();
         self.clip_stack.clear();
+        self.px_clip_stack.clear();
     }
 
     pub fn end_frame(&mut self) {
@@ -1296,6 +1305,24 @@ impl ScreenBuffer {
 
     pub fn pop_clip(&mut self) {
         self.clip_stack.pop();
+    }
+
+    /// Clip subsequent pixel blits to a device-pixel rectangle (intersected
+    /// with any enclosing one). Cell text and hit regions are unaffected.
+    pub fn push_clip_px(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let next = match self.px_clip_stack.last() {
+            Some(&[a, b, c, d]) => [x0.max(a), y0.max(b), x1.min(c).max(x0.max(a)), y1.min(d).max(y0.max(b))],
+            None => [x0, y0, x1.max(x0), y1.max(y0)],
+        };
+        self.px_clip_stack.push(next);
+    }
+
+    pub fn pop_clip_px(&mut self) {
+        self.px_clip_stack.pop();
+    }
+
+    pub fn clip_px(&self) -> Option<[i32; 4]> {
+        self.px_clip_stack.last().copied()
     }
 
     pub fn get_clip(&self) -> ClipRect {
@@ -1840,13 +1867,26 @@ impl ScreenBuffer {
         // opening a 1px vertical seam between adjacent scrolling tiles straddling x = 0).
         let ox = (dx * cw as f64 + 0.5).floor() as i32;
         let oy = (dy * ch as f64 + 0.5).floor() as i32;
-        let x0 = clip.x.max(0).max(ox.div_euclid(cw as i32)) as usize;
-        let y0 = clip.y.max(0).max(oy.div_euclid(ch as i32)) as usize;
+        // Visible device-pixel span of the bitmap after the pixel clip.
+        let px_clip = self.clip_px();
+        let (mut vx0, mut vy0) = (ox, oy);
+        let (mut vx1, mut vy1) = (ox + bmp.width as i32, oy + bmp.height as i32);
+        if let Some([a, b, c, d]) = px_clip {
+            vx0 = vx0.max(a);
+            vy0 = vy0.max(b);
+            vx1 = vx1.min(c);
+            vy1 = vy1.min(d);
+        }
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return;
+        }
+        let x0 = clip.x.max(0).max(vx0.div_euclid(cw as i32)) as usize;
+        let y0 = clip.y.max(0).max(vy0.div_euclid(ch as i32)) as usize;
         let x1 = ((clip.x + clip.w).min(self.width as i32))
-            .min((ox + bmp.width as i32 + cw as i32 - 1).div_euclid(cw as i32))
+            .min((vx1 + cw as i32 - 1).div_euclid(cw as i32))
             .max(0) as usize;
         let y1 = ((clip.y + clip.h).min(self.height as i32))
-            .min((oy + bmp.height as i32 + ch as i32 - 1).div_euclid(ch as i32))
+            .min((vy1 + ch as i32 - 1).div_euclid(ch as i32))
             .max(0) as usize;
         if x1 <= x0 || y1 <= y0 {
             return;
@@ -1863,10 +1903,10 @@ impl ScreenBuffer {
                 }
                 let left = (x * cw) as i32 - ox;
                 let top = (y * ch) as i32 - oy;
-                let v0 = (-top).max(0) as usize;
-                let v1 = (ch as i32).min(bh as i32 - top).max(0) as usize;
-                let u0 = (-left).max(0) as usize;
-                let u1 = (cw as i32).min(bw as i32 - left).max(0) as usize;
+                let v0 = (-top).max(vy0 - (y * ch) as i32).max(0) as usize;
+                let v1 = (ch as i32).min(bh as i32 - top).min(vy1 - (y * ch) as i32).max(0) as usize;
+                let u0 = (-left).max(vx0 - (x * cw) as i32).max(0) as usize;
+                let u1 = (cw as i32).min(bw as i32 - left).min(vx1 - (x * cw) as i32).max(0) as usize;
                 let mut visible = false;
                 'scan: for v in v0..v1 {
                     let row = (v as i32 + top) as usize * bw;
@@ -1893,10 +1933,45 @@ impl ScreenBuffer {
             y: oy,
             cols: x0..x1,
             rows: y0..y1,
+            clip: px_clip,
             opacity: opts.alpha_scale,
             flip: opts.flip_x,
             additive: opts.additive,
         });
+    }
+
+    /// Blit at an integer device-pixel position.
+    pub fn blit_device(&mut self, cache_key: &str, bmp: &RgbaBitmap, x: i32, y: i32, opts: &BlitOpts) {
+        let Some((cw, ch)) = self.pixels.as_ref().map(|p| (p.cw as f64, p.ch as f64)) else {
+            return;
+        };
+        self.blit_pixel_bitmap(cache_key, bmp, x as f64 / cw, y as f64 / ch, opts);
+    }
+
+    /// Look up or build a bitmap in the frame-persistent surface cache.
+    pub fn cached_surface<F>(&mut self, key: &str, build: F) -> Option<Arc<RgbaBitmap>>
+    where
+        F: FnOnce() -> Option<RgbaBitmap>,
+    {
+        if let Some(b) = self.surface_cache.get(key) {
+            return Some(Arc::clone(b));
+        }
+        let bmp = Arc::new(build()?);
+        self.surface_cache.insert(key, &bmp, bmp.data.len());
+        Some(bmp)
+    }
+
+    /// Look up or rasterize a text bitmap.
+    pub(crate) fn cached_text<F>(&mut self, key: &str, build: F) -> Option<Arc<crate::tui::text::TextBitmap>>
+    where
+        F: FnOnce() -> Option<crate::tui::text::TextBitmap>,
+    {
+        if let Some(b) = self.text_cache.get(key) {
+            return Some(Arc::clone(b));
+        }
+        let tb = Arc::new(build()?);
+        self.text_cache.insert(key, &tb, tb.bmp.data.len() + key.len());
+        Some(tb)
     }
 
     pub fn min_sprite_opacity(&self) -> f64 {

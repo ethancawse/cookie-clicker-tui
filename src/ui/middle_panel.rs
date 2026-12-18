@@ -715,14 +715,29 @@ pub fn render_middle_panel<F>(
         h: y + h - cur_y,
     };
 
+    if g.on_menu.is_empty() {
+        render_buildings_and_minigames(screen, state, g, sprites, body, render_minigame);
+    } else if screen.pixels.is_none() {
+        render_menu_body(screen, state, g, sprites, body);
+    }
+
+    screen.pop_clip();
+}
+
+/// The open menu (`prefs`, `stats` or `log`) in cells.
+pub(crate) fn render_menu_body(
+    screen: &mut ScreenBuffer,
+    state: &mut UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    body: PanelRect,
+) {
     match g.on_menu.as_str() {
         "prefs" => render_options_menu(screen, state, g, sprites, body),
         "stats" => render_stats_menu(screen, state, g, sprites, body),
         "log" => render_info_menu(screen, state, g, sprites, body),
-        _ => render_buildings_and_minigames(screen, state, g, sprites, body, render_minigame),
+        _ => {}
     }
-
-    screen.pop_clip();
 }
 
 struct BuildingArtSpec {

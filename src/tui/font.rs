@@ -27,13 +27,13 @@ pub struct RasterGlyph {
 }
 
 #[derive(Clone, Copy)]
-struct OutlinePt {
-    x: f64,
-    y: f64,
-    on: bool,
+pub(crate) struct OutlinePt {
+    pub x: f64,
+    pub y: f64,
+    pub on: bool,
 }
 
-struct ParsedFont {
+pub(crate) struct ParsedFont {
     data: Vec<u8>,
     cmap_sub: usize,
     glyf: usize,
@@ -42,9 +42,16 @@ struct ParsedFont {
     long_loca: bool,
     num_metrics: usize,
     advance: u16,
-    em: u16,
+    pub em: u16,
     cap: i16,
+    /// Line metrics as DirectWrite reports them to Chrome, in font units:
+    /// OS/2 typo metrics when USE_TYPO_METRICS is set, otherwise win metrics.
+    pub ascent: i32,
+    pub descent: i32,
+    pub line_gap: i32,
 }
+
+pub(crate) const MERRIWEATHER_BLACK_DATA: &[u8] = MERRIWEATHER_BLACK;
 
 impl ParsedFont {
     fn u16_at(&self, p: usize) -> u16 {
@@ -62,7 +69,7 @@ impl ParsedFont {
         ])
     }
 
-    fn parse(data: Vec<u8>) -> Option<Self> {
+    pub(crate) fn parse(data: Vec<u8>) -> Option<Self> {
         if data.len() < 12 {
             return None;
         }
@@ -118,6 +125,24 @@ impl ParsedFont {
         if em == 0 || num_metrics == 0 {
             return None;
         }
+        let (hh_asc, hh_desc, hh_gap) = (s16_at(hhea + 4) as i32, -(s16_at(hhea + 6) as i32), s16_at(hhea + 8) as i32);
+        let mut os2 = 0usize;
+        for i in 0..num_tables {
+            let p = 12 + 16 * i;
+            if &data[p..p + 4] == b"OS/2" {
+                os2 = u32_at(p + 8) as usize;
+            }
+        }
+        let (ascent, descent, line_gap) = if os2 != 0 && os2 + 78 <= data.len() {
+            if u16_at(os2 + 62) & 0x80 != 0 {
+                (s16_at(os2 + 68) as i32, -(s16_at(os2 + 70) as i32), s16_at(os2 + 72) as i32)
+            } else {
+                let (wa, wd) = (u16_at(os2 + 74) as i32, u16_at(os2 + 76) as i32);
+                (wa, wd, (hh_asc + hh_desc + hh_gap - wa - wd).max(0))
+            }
+        } else {
+            (hh_asc, hh_desc, hh_gap)
+        };
 
         let mut f = Self {
             data,
@@ -130,6 +155,9 @@ impl ParsedFont {
             advance: 0,
             em,
             cap: 0,
+            ascent,
+            descent,
+            line_gap,
         };
         let zero = f.glyph_id(48);
         let h_id = f.glyph_id(72);
@@ -152,12 +180,16 @@ impl ParsedFont {
         }
     }
 
-    fn glyph_advance(&self, id: usize) -> u16 {
+    pub(crate) fn data_clone(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+
+    pub(crate) fn glyph_advance(&self, id: usize) -> u16 {
         let idx = id.min(self.num_metrics.saturating_sub(1));
         self.u16_at(self.hmtx + 4 * idx)
     }
 
-    fn glyph_id(&self, code: u32) -> usize {
+    pub(crate) fn glyph_id(&self, code: u32) -> usize {
         if code > 0xffff {
             return 0;
         }
@@ -190,7 +222,7 @@ impl ParsedFont {
         0
     }
 
-    fn outline(&self, id: usize, budget: &mut i32) -> Option<Vec<Vec<OutlinePt>>> {
+    pub(crate) fn outline(&self, id: usize, budget: &mut i32) -> Option<Vec<Vec<OutlinePt>>> {
         *budget -= 1;
         if *budget < 0 || id == 0 {
             return None;
