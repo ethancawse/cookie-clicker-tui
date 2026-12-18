@@ -1,0 +1,4 @@
+# Exclude bundled Cookie Clicker localization data (`assets/loc/*.js`) and assets
+# from GitHub's repository language statistics.
+assets/** linguist-vendored
+docs/** linguist-documentation
