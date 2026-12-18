@@ -2,13 +2,17 @@
 
 A standalone, pure-Rust **Cookie Clicker v2.053** remake that runs directly inside your terminal — with real game textures, Sixel/Kitty graphics, C418 music & SFX, all 4 minigames, Classic TUI mode, and real save compatibility.
 
-No Node.js, no Electron, and no Steam install required.
-
 ![Cookie Clicker TUI running in the terminal](docs/preview.png)
 
 ## Install & Play
 
-Requires [Rust](https://rustup.rs/).
+### Download a prebuilt binary (easiest)
+
+Grab the latest standalone binary for **Windows, macOS, or Linux** from **[Releases](https://github.com/ethancawse/cookie-clicker-tui/releases/latest)** — no Rust or Steam install needed.
+
+### Or build from source
+
+Requires [Rust](https://rustup.rs/):
 
 ```sh
 git clone https://github.com/ethancawse/cookie-clicker-tui.git
@@ -16,7 +20,7 @@ cd cookie-clicker-tui
 cargo install --path . --locked
 ```
 
-*(Or run `.\install.ps1` on Windows / `./install.sh` on macOS & Linux. See [INSTALL.md](INSTALL.md) for Linux ALSA headers and extra options.)*
+*(Or run `.\install.ps1` on Windows / `./install.sh` on macOS & Linux. See [INSTALL.md](INSTALL.md) for platform prerequisites and troubleshooting.)*
 
 Then launch from any terminal:
 

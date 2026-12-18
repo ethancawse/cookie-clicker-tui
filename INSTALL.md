@@ -2,7 +2,7 @@
 
 [Back to README](README.md) · [One-Step Install](#one-step-install) · [Importing Saves](#importing-saves) · [Platform Prerequisites](#platform-prerequisites-building-from-source) · [Troubleshooting](#troubleshooting)
 
-Build from the project directory after installing the [platform prerequisites](#platform-prerequisites-building-from-source). The Rust executable includes its assets. Node.js, npm and Steam are not required to run it.
+Download a prebuilt standalone binary from **[GitHub Releases](https://github.com/ethancawse/cookie-clicker-tui/releases/latest)**, or build from source after installing the [platform prerequisites](#platform-prerequisites-building-from-source). All game assets are embedded in the executable — Steam is not required to play.
 
 ## One-Step Install
 
