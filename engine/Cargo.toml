@@ -1,0 +1,9 @@
+[package]
+name = "cookie-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "cookie_engine"
+path = "src/lib.rs"

@@ -1,0 +1,3619 @@
+//! Application state, persistence, terminal layout and input dispatch.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use cookie_engine::data::{BUILDINGS, GIFT_BOX_DESIGNS, JUKEBOX_SOUNDS, UPGRADES};
+use cookie_engine::format::{make_seed, random_bakery_name};
+use cookie_engine::gains::how_many_cookies_reset;
+use cookie_engine::prng::SeedRng;
+use cookie_engine::save::{assert_safe_save_path, save_file_atomic};
+use cookie_engine::state::{now_ms, PromptOption};
+use cookie_engine::GameState;
+
+use crate::assets::AppPaths;
+use crate::audio::SoundEngine;
+use crate::clipboard::{copy_to_clipboard, read_from_clipboard};
+use crate::storage::LocalStorage;
+use crate::tui::input::{GraphicsReport, KeyEvent, MouseEvent, MouseKind};
+use crate::tui::screen::{GfxProtocol, HitAction, HitRegion, ScreenBuffer, WheelAction, ATTR_BOLD, THEME};
+use crate::tui::sprites::{SpriteAtlas, YOU_GENE_LENS};
+use crate::ui::ascension::render_ascension_screen;
+use crate::ui::helpers::{fmt, MUSIC_TRACKS};
+use crate::ui::left_panel::render_left_panel;
+use crate::ui::middle_panel::render_middle_panel;
+use crate::ui::minigames::pantheon::render_drag_ghost;
+use crate::ui::minigames::render_minigame;
+use crate::ui::overlays::{
+    render_choice_selector, render_custom_modal, render_game_prompt, render_help_overlay,
+    render_notifications, render_popups, render_sesame_panel, render_shimmers,
+    render_sleep_overlay, render_tooltip, sync_prompt_input_state,
+};
+use crate::ui::right_panel::render_right_panel;
+use crate::ui::state::{
+    ClickParticle, CrumbParticle, CustomModalState, DragCandidate, Layout, PanelRect, PopupMsg,
+    SliderTarget, UiState,
+};
+
+const MIN_COLS: usize = 1;
+const MIN_ROWS: usize = 1;
+const NARROW_TAB_THRESHOLD: i32 = 36;
+
+#[derive(Clone, Debug, Default)]
+pub struct AppOptions {
+    pub game_dir: Option<PathBuf>,
+    pub save_path: Option<PathBuf>,
+    pub import_save_file: Option<PathBuf>,
+    pub import_steam: bool,
+    pub fresh: bool,
+    pub minimal: Option<bool>,
+    pub high_res: Option<bool>,
+    pub eco: bool,
+    pub no_audio: bool,
+    pub lang: Option<String>,
+    pub headless: bool,
+    pub ephemeral: bool,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalGfx {
+    pub sixel: bool,
+    pub kitty: bool,
+    pub cw: usize,
+    pub ch: usize,
+}
+
+impl Default for TerminalGfx {
+    fn default() -> Self {
+        Self {
+            sixel: false,
+            kitty: false,
+            cw: 10,
+            ch: 20,
+        }
+    }
+}
+
+pub struct App {
+    pub opts: AppOptions,
+    pub paths: AppPaths,
+    pub save_path: PathBuf,
+    pub storage: LocalStorage,
+    pub game: GameState,
+    pub state: UiState,
+    pub sprites: SpriteAtlas,
+    pub screen: ScreenBuffer,
+    pub sound: Option<SoundEngine>,
+    pub gfx: TerminalGfx,
+    pub running: bool,
+    pub quit_requested: bool,
+    pub dirty: bool,
+    music_tick: u32,
+    effects_rng: SeedRng,
+    last_click_term: Option<(i32, i32)>,
+}
+
+impl App {
+    pub fn new(opts: AppOptions) -> Result<Self, String> {
+        let paths = AppPaths::discover(opts.game_dir.as_deref());
+        Self::with_paths(opts, paths)
+    }
+
+    fn with_paths(opts: AppOptions, paths: AppPaths) -> Result<Self, String> {
+        let save_path = opts
+            .save_path
+            .clone()
+            .unwrap_or_else(|| paths.default_save_path.clone());
+        check_destination(&paths, &save_path)?;
+
+        let storage = LocalStorage::load(&paths.storage_path, !opts.ephemeral);
+        let lang_code = opts
+            .lang
+            .clone()
+            .or_else(|| storage.get("CookieClickerLang").map(|s| s.to_string()))
+            .unwrap_or_else(|| "EN".to_string());
+
+        let mut game = GameState::new();
+        if let Some(en_src) = paths.load_asset_text("loc/EN.js") {
+            let _ = game.loc.load_js_source("EN", &en_src);
+        }
+        if lang_code != "EN" {
+            if let Some(src) = paths.load_asset_text(&format!("loc/{lang_code}.js")) {
+                let _ = game.loc.load_js_source(&lang_code, &src);
+            }
+        }
+        game.calculate_gains();
+        game.refresh_store();
+        game.rebuild_upgrades();
+        game.build_ascend_tree();
+        game.get_new_ticker(true);
+        game.t = 3;
+
+        let (cols, rows) = if (opts.cols, opts.rows) == (0, 0) {
+            (120, 36)
+        } else {
+            (opts.cols.max(1), opts.rows.max(1))
+        };
+        let mut screen = ScreenBuffer::new(cols, rows);
+        screen.minimal = opts.minimal.unwrap_or_else(|| storage.get("tuiDisplay") == Some("minimal"));
+        let sprites = SpriteAtlas::new(paths.clone());
+
+        let high_res = opts
+            .high_res
+            .unwrap_or_else(|| storage.get("tuiResolution") != Some("low"));
+        let gfx = TerminalGfx { sixel: opts.high_res == Some(true), ..Default::default() };
+
+        let mut state = UiState::default();
+        state.high_res = high_res;
+        state.eco = opts.eco;
+        state.lang_code = lang_code;
+        state.has_steam_save = paths.steam_save_path.is_some();
+        state.steam_save_display = paths
+            .steam_save_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        state.save_path_display = save_path.display().to_string();
+
+        let mut app = Self {
+            opts,
+            paths,
+            save_path,
+            storage,
+            game,
+            state,
+            sprites,
+            screen,
+            sound: None,
+            gfx,
+            running: false,
+            quit_requested: false,
+            dirty: true,
+            music_tick: 0,
+            effects_rng: SeedRng::from_entropy(),
+            last_click_term: None,
+        };
+
+        // An explicit import replaces, rather than merges with, the local profile.
+        // Never enter the autosave loop after an unreadable or invalid startup save.
+        let source = if let Some(path) = &app.opts.import_save_file {
+            Some((path, true))
+        } else if app.opts.import_steam {
+            Some((app.paths.steam_save_path.as_ref().ok_or("Steam save not found")?, true))
+        } else if !app.opts.fresh && !app.opts.ephemeral {
+            Some((&app.save_path, false))
+        } else {
+            None
+        };
+        if let Some((path, required)) = source {
+            match fs::read_to_string(path) {
+                Ok(raw) => {
+                    app.game.load_save(&raw, false)
+                        .map_err(|e| format!("Failed to load {}: {e}", path.display()))?;
+                    app.post_load_refresh();
+                }
+                Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+            }
+        }
+        app.storage.set("CookieClickerLang", &app.state.lang_code);
+        app.update_graphics();
+        app.drain_engine_events();
+        Ok(app)
+    }
+
+    pub fn start_audio(&mut self) {
+        if self.opts.headless || self.opts.no_audio || self.sound.is_some() {
+            return;
+        }
+        match SoundEngine::start(self.paths.clone()) {
+            Ok(sound) => self.sound = Some(sound),
+            Err(err) => self.game.notify("Audio unavailable", &err.to_string(), [15, 5], 6.0),
+        }
+        self.sync_music(true);
+    }
+
+    pub fn stop_audio(&mut self) {
+        self.sound = None;
+    }
+
+    fn full_layout(&self) -> bool {
+        self.screen.width >= MIN_COLS && self.screen.height >= MIN_ROWS
+    }
+
+    fn invalidate_pointer(&mut self) {
+        self.screen.hits.clear();
+        self.state.mouse = Default::default();
+        self.state.drag_candidate = None;
+        self.state.dragging_god_id = None;
+        self.state.active_slider = None;
+        self.state.ascend_panning = false;
+        self.state.ascend_pan_ready = false;
+        self.state.ascend_pending_node = None;
+        self.state.tooltip_rect = None;
+        self.state.shelf_rows = 1;
+    }
+
+    fn update_graphics(&mut self) {
+        let (cw, ch) = (self.gfx.cw, self.gfx.ch);
+        let (cols, rows) = (self.screen.width, self.screen.height);
+        let aspect = cw as f64 / ch as f64;
+        let valid_cell = cw <= 64 && ch <= 128 && (0.25..=1.0).contains(&aspect);
+        self.screen.text_aspect = if valid_cell { aspect } else { 0.5 };
+        let sixel_fits = self.gfx.kitty || (1..=rows.min(6)).any(|n| n * ch % 6 == 0);
+        let use_pixels = !self.screen.minimal && valid_cell && self.state.high_res && self.full_layout()
+            && (self.gfx.sixel || self.gfx.kitty)
+            && sixel_fits
+            && cols * rows <= 12_000_000 / (cw * ch);
+        if use_pixels {
+            let proto = if self.gfx.sixel { GfxProtocol::Sixel } else { GfxProtocol::Kitty };
+            self.screen.set_pixel_size(cw, ch, proto);
+        } else {
+            self.screen.set_pixel_size(0, 0, GfxProtocol::Text);
+        }
+        let w = (cols as f64 * cw as f64).max(320.0);
+        let h = (rows as f64 * ch as f64).max(240.0);
+        let sx = w / self.game.window_w.max(1.0);
+        let sy = h / self.game.window_h.max(1.0);
+        for shimmer in &mut self.game.shimmers {
+            shimmer.x *= sx;
+            shimmer.y *= sy;
+        }
+        self.game.window_w = w;
+        self.game.window_h = h;
+        self.dirty = true;
+    }
+
+    pub fn handle_graphics_report(&mut self, report: GraphicsReport) {
+        let old_size = (self.gfx.cw, self.gfx.ch);
+        if let Some(s) = report.sixel {
+            self.gfx.sixel = s || self.opts.high_res == Some(true);
+        }
+        if let Some(k) = report.kitty {
+            self.gfx.kitty = k;
+        }
+        if let Some(w) = report.width.filter(|&v| v != 0) {
+            self.gfx.cw = w as usize;
+        }
+        if let Some(h) = report.height.filter(|&v| v != 0) {
+            self.gfx.ch = h as usize;
+        }
+        if old_size != (self.gfx.cw, self.gfx.ch) {
+            self.invalidate_pointer();
+        }
+        self.update_graphics();
+    }
+
+    pub fn handle_resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        if (cols, rows) != (self.screen.width, self.screen.height) {
+            self.invalidate_pointer();
+            self.screen.set_pixel_size(0, 0, GfxProtocol::Text);
+            self.screen.resize(cols, rows);
+            self.update_graphics();
+        }
+        // A coalesced shrink and restore can leave the grid size unchanged.
+        self.screen.force_full_redraw = true;
+        self.dirty = true;
+    }
+
+    fn toggle_display(&mut self) {
+        self.screen.minimal = !self.screen.minimal;
+        self.storage.set("tuiDisplay", if self.screen.minimal { "minimal" } else { "full" });
+        self.invalidate_pointer();
+        self.state.crumb_particles.clear();
+        self.state.click_particles.clear();
+        self.screen.force_full_redraw = true;
+        self.update_graphics();
+    }
+
+    pub fn toggle_resolution(&mut self) {
+        self.state.high_res = !self.state.high_res;
+        self.invalidate_pointer();
+        self.storage
+            .set("tuiResolution", if self.state.high_res { "high" } else { "low" });
+        self.update_graphics();
+    }
+
+    pub fn sync_music(&mut self, force: bool) {
+        self.music_tick = self.music_tick.wrapping_add(1);
+        if !force && self.music_tick % 5 != 0 {
+            return;
+        }
+        let jb = &mut self.game.jukebox;
+        if jb.track_auto {
+            let name = if self.game.on_ascend {
+                "ascend.mp3"
+            } else if self.game.elder_wrath >= 2 {
+                "grandmapocalypse.mp3"
+            } else {
+                "click.mp3"
+            };
+            jb.on_track = MUSIC_TRACKS.iter().position(|(file, _)| *file == name).unwrap();
+        }
+        let Some(sound) = &mut self.sound else { return };
+        if sound.stopped() {
+            self.stop_audio();
+            self.game.notify("Audio unavailable", "Could not play audio on the default output device.", [15, 5], 6.0);
+            return;
+        }
+        let volume = (self.game.volume_music / 100.0).powi(2) * 0.65;
+        let paused = self.state.jukebox_paused || !self.game.prefs.bg_music;
+        if sound.update_music(MUSIC_TRACKS[jb.on_track].0, volume, jb.track_looped, paused) {
+            self.state.jukebox_paused = true;
+        }
+    }
+
+    pub fn drain_engine_events(&mut self) {
+        let now = now_ms();
+        for p in self.game.popups.drain(..) {
+            self.state.popups.push(PopupMsg {
+                text: p.text,
+                x: p.x,
+                y: p.y,
+                term_x: self.last_click_term.map(|t| t.0),
+                term_y: self.last_click_term.map(|t| t.1),
+                created_at_ms: now,
+                ttl_ms: 3800.0,
+            });
+            if self.state.popups.len() > 16 {
+                self.state.popups.remove(0);
+            }
+        }
+        let Some(sound) = &self.sound else {
+            self.game.sounds.clear();
+            return;
+        };
+        for s in self.game.sounds.drain(..) {
+            let v_setting = if s.vol < -5.0 {
+                self.game.volume_music
+            } else {
+                self.game.volume
+            };
+            let eff_vol = if s.vol < -5.0 { s.vol + 10.0 } else { s.vol };
+            if v_setting > 0.0 && eff_vol > 0.0 {
+                let final_vol = ((eff_vol * v_setting) / 100.0).powi(2);
+                sound.play_sfx(s.url, final_vol);
+            }
+        }
+    }
+
+    pub fn tick_logic(&mut self) {
+        if !self.game.timedout {
+            self.game.logic();
+            if !self.opts.ephemeral
+                && !self.game.on_ascend
+                && self.game.prefs.autosave
+                && self.game.t > 0
+                && self.game.t % (self.game.fps as u64 * 60) == 0
+            {
+                let _ = self.save_now();
+            }
+        }
+        self.drain_engine_events();
+        self.sync_music(false);
+    }
+
+    pub fn touch_activity(&mut self) {
+        self.game.last_activity = now_ms();
+    }
+
+    fn post_load_refresh(&mut self) {
+        self.state.click_particles.clear();
+        self.state.crumb_particles.clear();
+        self.state.popups.clear();
+        self.state.last_cookie_click_ms = 0.0;
+        self.game.calculate_gains();
+        self.game.refresh_store();
+        self.game.rebuild_upgrades();
+        self.game.build_ascend_tree();
+        self.game.update_special_tabs();
+        // Reset cached dioramas so new seed/grandmas render immediately
+        self.state.diorama_key = std::array::from_fn(|_| (String::new(), 0, 0));
+    }
+
+    pub fn save_now(&mut self) -> bool {
+        if self.opts.ephemeral {
+            return true;
+        }
+        let data = self.game.write_save(1);
+        match save_file_atomic(
+            &self.save_path,
+            &data,
+            self.paths.steam_save_path.as_deref(),
+        ) {
+            Ok(()) => true,
+            Err(e) => {
+                self.game.notify("Save Error", &e, [15, 5], 6.0);
+                false
+            }
+        }
+    }
+
+    pub fn save_to_file(&mut self, path: &Path) -> Result<String, String> {
+        check_destination(&self.paths, path)?;
+        let data = self.game.write_save(1);
+        save_file_atomic(path, &data, self.paths.steam_save_path.as_deref())?;
+        Ok(path.display().to_string())
+    }
+
+    pub fn import_save_str(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.game.load_save(trimmed, false).is_ok() {
+            self.post_load_refresh();
+            self.game.close_prompt();
+            self.drain_engine_events();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn import_save_from_file(&mut self, path: &Path) -> Result<bool, String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("Could not read file: {e}"))?;
+        Ok(self.import_save_str(&raw))
+    }
+
+    pub fn import_steam_save(&mut self) -> bool {
+        let Some(ref sp) = self.paths.steam_save_path.clone() else {
+            return false;
+        };
+        match fs::read_to_string(sp) {
+            Ok(raw) => self.import_save_str(&raw),
+            Err(_) => false,
+        }
+    }
+
+    pub fn switch_language(&mut self, code: &str) -> bool {
+        let Some(src) = self.paths.load_asset_text(&format!("loc/{code}.js")) else {
+            return false;
+        };
+        if self.game.loc.load_js_source(code, &src).is_err() {
+            return false;
+        }
+        self.state.lang_code = code.to_string();
+        self.storage.set("CookieClickerLang", code);
+        self.game.refresh_store();
+        self.game.upgrades_to_rebuild = true;
+        self.game.close_prompt();
+        self.game
+            .notify("Language changed", &format!("Switched to {code}"), [0, 0], 4.0);
+        true
+    }
+
+    pub fn click_big_cookie(&mut self, term_x: i32, term_y: i32) {
+        self.touch_activity();
+        let now = now_ms();
+        self.last_click_term = Some((term_x, term_y));
+        let gained = self.game.click_cookie(None);
+        self.drain_engine_events();
+        self.last_click_term = None;
+        if gained > 0.0 {
+            self.state.last_cookie_click_ms = now;
+            if self.game.prefs.numbers {
+                // REAL `main.js:4787`: centered `+Beautify(amount, 1)` floating straight up (`xd=0`)
+                let jx = (self.effects_rng.next_f64() - 0.5) * 0.8;
+                let jy = (self.effects_rng.next_f64() - 0.5) * 0.5 - 0.4;
+                self.state.click_particles.push(ClickParticle {
+                    text: format!("+{}", fmt(&self.game, gained, 1)),
+                    x: Some(term_x as f64 + jx),
+                    y: Some(term_y as f64 + jy),
+                    vx: 0.0,
+                    created_at_ms: now,
+                });
+                if self.state.click_particles.len() > 24 {
+                    self.state.click_particles.remove(0);
+                }
+            }
+            if self.game.prefs.particles && !self.screen.minimal {
+                // REAL `main.js:4785, 5979-5988`: pop a real rotating cookie icon from `[10, 0]` + owned cookie upgrades
+                let mut pool: Vec<[usize; 2]> = vec![[10, 0]];
+                for (id, st) in self.game.upgrades.iter().enumerate() {
+                    if st.bought && UPGRADES[id].pool == cookie_engine::data::Pool::Cookie {
+                        let ic = UPGRADES[id].icon;
+                        pool.push([ic[0] as usize, ic[1] as usize]);
+                    }
+                }
+                let mut icon = pool[(self.effects_rng.next_f64() * pool.len() as f64).floor() as usize % pool.len()];
+                if self.game.bakery_name.eq_ignore_ascii_case("ortiel")
+                    || self.effects_rng.next_f64() < 0.0001
+                {
+                    icon = [17, 5];
+                }
+                let vx = (self.effects_rng.next_f64() * 4.0 - 2.0) * 0.65;
+                let vy = -(self.effects_rng.next_f64() * 1.4 + 1.1);
+                let scale = 0.75 + self.effects_rng.next_f64() * 0.5;
+                let angle = self.effects_rng.next_f64() * std::f64::consts::TAU;
+                self.state.crumb_particles.push(CrumbParticle {
+                    x: term_x as f64,
+                    y: term_y as f64,
+                    vx,
+                    vy,
+                    ch: 'o',
+                    icon,
+                    scale,
+                    angle,
+                    created_at_ms: now,
+                });
+                if self.state.crumb_particles.len() > 36 {
+                    let excess = self.state.crumb_particles.len() - 36;
+                    self.state.crumb_particles.drain(0..excess);
+                }
+            }
+        }
+    }
+
+    pub fn save_and_quit(&mut self) {
+        if !self.game.on_ascend && !self.save_now() {
+            self.dirty = true;
+            return;
+        }
+        self.quit_requested = true;
+    }
+
+    /* ========================================================================
+       LAYOUT & RENDER PIPELINE
+       ======================================================================== */
+
+    pub fn compute_layout(&self) -> Layout {
+        let w = (self.screen.width as i32).max(1);
+        let h = (self.screen.height as i32).max(1);
+        if w < NARROW_TAB_THRESHOLD {
+            // Ultra-narrow terminal: full-width single-pane view beneath a 1-row tab bar
+            let pane = PanelRect { x: 0, y: 1.min(h - 1), w, h: (h - 1).max(1) };
+            return Layout {
+                left: pane,
+                left_beam_x: -1,
+                mid: pane,
+                right_beam_x: -1,
+                right: pane,
+            };
+        }
+        let beam_w = if !self.screen.minimal && w >= 90 { 2 } else { 1 };
+        let avail = (w - beam_w * 2).max(3);
+        let (left_w, right_w) = if w < 75 {
+            // Compact 3-column layout: all 3 Cookie Clicker panes remain live & resizable down to 36 cols!
+            let lw = (avail * 30 / 100).clamp(10, (avail - 20).max(10));
+            let rw = (avail * 35 / 100).clamp(11, (avail - lw - 10).max(1));
+            (lw, rw)
+        } else if self.screen.minimal {
+            let lw = (w * 28 / 100).clamp(24, 38);
+            let sw = (w / 3).clamp(25, 44);
+            let rw = sw.min((avail - lw - 24).max(1));
+            (lw, rw)
+        } else {
+            let (crate_w, _) = crate::ui::menu_style::crate_size(&self.screen);
+            let shelf = (5 * crate_w + 1).max(25);
+            let lw = (w * 3 / 10).max(24);
+            let sw = ((w * 36 + 50) / 100).clamp(25, shelf);
+            let rw = sw.min((avail - lw - 24).max(1));
+            (lw, rw)
+        };
+        let mid_w = (avail - left_w - right_w).max(1);
+        let right_x = left_w + beam_w + mid_w + beam_w;
+        Layout {
+            left: PanelRect { x: 0, y: 0, w: left_w, h },
+            left_beam_x: left_w,
+            mid: PanelRect { x: left_w + beam_w, y: 0, w: mid_w, h },
+            right_beam_x: left_w + beam_w + mid_w,
+            right: PanelRect { x: right_x, y: 0, w: (w - right_x).max(1), h },
+        }
+    }
+
+    pub fn render_to_buffer(&mut self) {
+        self.screen.clear(THEME.bg_deep, THEME.text);
+        if !self.full_layout() {
+            self.dirty = false;
+            return;
+        }
+        self.state.cookie_dunked = false;
+
+        if self.game.on_ascend || self.game.ascend_timer > 0 {
+            render_ascension_screen(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
+        } else if (self.screen.width as i32) < NARROW_TAB_THRESHOLD {
+            // Ultra-narrow responsive single-pane mode: 1-row switcher bar + active pane full-width
+            let w = self.screen.width as i32;
+            let lay = self.compute_layout();
+            let labels = ["Cookie", "Empire", "Store"];
+            let tab_w = (w / 3).max(1);
+            for (idx, lbl) in labels.iter().enumerate() {
+                let tx = idx as i32 * tab_w;
+                let tw = if idx == 2 { (w - tx).max(1) } else { tab_w };
+                let active = self.state.narrow_tab == idx as u8;
+                let bg = if active { THEME.bg_active } else { THEME.bg_panel };
+                let fg = if active { THEME.gold } else { THEME.text_muted };
+                self.screen.fill_rect(tx, 0, tw, 1, ' ', fg, Some(bg), 0);
+                self.screen.draw_centered(tx, 0, tw, lbl, fg, Some(bg), if active { ATTR_BOLD } else { 0 });
+                let mut th = HitRegion::new(format!("narrowTab-{idx}"), tx, 0, tw, 1, 80);
+                th.on_click = Some(HitAction::NarrowTab(idx as u8));
+                self.screen.add_hit(th);
+            }
+            match self.state.narrow_tab {
+                1 => render_middle_panel(
+                    &mut self.screen,
+                    &mut self.state,
+                    &self.game,
+                    &mut self.sprites,
+                    lay.mid,
+                    render_minigame,
+                ),
+                2 => render_right_panel(
+                    &mut self.screen,
+                    &mut self.state,
+                    &self.game,
+                    &mut self.sprites,
+                    lay.right,
+                ),
+                _ => render_left_panel(
+                    &mut self.screen,
+                    &mut self.state,
+                    &self.game,
+                    &mut self.sprites,
+                    lay.left,
+                ),
+            }
+            render_choice_selector(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
+        } else {
+            let lay = self.compute_layout();
+            let beam_w = (lay.mid.x - lay.left_beam_x).max(1);
+            render_left_panel(&mut self.screen, &mut self.state, &self.game, &mut self.sprites, lay.left);
+            render_middle_panel(
+                &mut self.screen,
+                &mut self.state,
+                &self.game,
+                &mut self.sprites,
+                lay.mid,
+                render_minigame,
+            );
+            for x in [lay.left_beam_x, lay.right_beam_x] {
+                if self.screen.minimal {
+                    self.screen.draw_v_line(x, 0, lay.left.h, THEME.border_bright, Some(THEME.bg_deep), '│');
+                } else {
+                    self.screen.draw_real_wood_beam_v(&mut self.sprites, x, 0, beam_w, lay.left.h);
+                }
+            }
+            render_right_panel(&mut self.screen, &mut self.state, &self.game, &mut self.sprites, lay.right);
+            render_choice_selector(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
+        }
+        if self.state.cookie_dunked && !self.game.has_achiev("Cookie-dunker") {
+            self.game.win("Cookie-dunker");
+            self.drain_engine_events();
+        }
+
+        render_notifications(&mut self.screen, &self.state, &self.game, &mut self.sprites);
+        if !self.game.on_ascend && self.game.ascend_timer == 0 {
+            render_shimmers(&mut self.screen, &self.state, &self.game, &mut self.sprites);
+            render_popups(&mut self.screen, &self.state, &self.game);
+        }
+        render_drag_ghost(&mut self.screen, &self.state, &mut self.sprites);
+        render_sesame_panel(&mut self.screen, &self.state, &self.game, &mut self.sprites);
+
+        if self.game.timedout
+            || self.game.prompt_on
+            || self.state.custom_modal.is_some()
+            || self.state.show_help
+        {
+            self.state.drag_candidate = None;
+            self.state.active_slider = None;
+            self.state.dragging_god_id = None;
+            self.screen.hits.clear();
+            self.screen.dim_backdrop();
+        }
+        render_sleep_overlay(&mut self.screen, &self.state, &self.game, &mut self.sprites);
+        render_game_prompt(&mut self.screen, &mut self.state, &mut self.game, &mut self.sprites);
+        if self.state.custom_modal.is_some() {
+            self.screen.hits.clear();
+        }
+        render_custom_modal(&mut self.screen, &self.state, &mut self.sprites);
+        if self.state.show_help {
+            self.screen.hits.clear();
+        }
+        render_help_overlay(&mut self.screen, &mut self.state, &mut self.sprites);
+        if self.state.dragging_god_id.is_none() && !self.state.ascend_panning {
+            render_tooltip(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
+        }
+        self.screen.end_frame();
+        self.dirty = false;
+    }
+
+    /* ========================================================================
+       MOUSE & KEYBOARD DISPATCH
+       ======================================================================== */
+
+    pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if !self.full_layout() {
+            return;
+        }
+        // The first click can be delivered in the same batch as a resize.
+        if self.screen.hits.regions.is_empty() && matches!(ev.kind, MouseKind::Down | MouseKind::WheelUp | MouseKind::WheelDown) {
+            self.render_to_buffer();
+        }
+        self.touch_activity();
+        self.state.mouse.x = ev.x;
+        self.state.mouse.y = ev.y;
+
+        match ev.kind {
+            MouseKind::WheelUp | MouseKind::WheelDown => {
+                let dir = if ev.kind == MouseKind::WheelUp { -1 } else { 1 };
+                if let Some(act) = self
+                    .screen
+                    .hits
+                    .hit_test(ev.x, ev.y, |r| r.on_wheel.is_some())
+                    .and_then(|r| r.on_wheel.clone())
+                {
+                    self.dispatch_wheel(act, dir, ev.x, ev.y);
+                    self.dirty = true;
+                }
+            }
+            MouseKind::Down => {
+                self.state.active_slider = None;
+                self.game.mouse_x = (ev.x as f64 + 0.5) * self.game.window_w / self.screen.width as f64;
+                self.game.mouse_y = (ev.y as f64 + 0.5) * self.game.window_h / self.screen.height as f64;
+                self.state.drag_candidate = None;
+                self.state.ascend_panning = false;
+                self.state.ascend_pan_ready = false;
+                self.state.ascend_pending_node = None;
+                self.state.mouse.down = true;
+                self.state.mouse.drag_x = ev.x;
+                self.state.mouse.drag_y = ev.y;
+
+                if ev.button == 0 {
+                    let top = self
+                        .screen
+                        .hits
+                        .hit_test(ev.x, ev.y, |r| {
+                            r.on_click.is_some() || r.drag_god.is_some() || r.id == "ascendCanvasPan"
+                        })
+                        .cloned();
+                    let drag_src = self
+                        .screen
+                        .hits
+                        .hit_test(ev.x, ev.y, |r| r.drag_god.is_some())
+                        .cloned();
+
+                    if let Some(ref t) = top {
+                        self.state.ascend_pan_ready =
+                            t.id == "ascendCanvasPan" || t.id.starts_with("heavenlyNode-");
+                    }
+                    if let (Some(ds), Some(t)) = (drag_src, top.as_ref()) {
+                        if ds.id == t.id {
+                            if let Some(gid) = ds.drag_god {
+                                self.state.drag_candidate = Some(DragCandidate {
+                                    god_id: gid,
+                                    hit_id: ds.id.clone(),
+                                    from_slot: ds.id.starts_with("pantheonSlot-"),
+                                    x: ev.x,
+                                    y: ev.y,
+                                    active: false,
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    let hit = self
+                        .screen
+                        .hits
+                        .hit_test(ev.x, ev.y, |r| r.on_click.is_some())
+                        .cloned();
+                    if self.state.ascend_pan_ready {
+                        if let Some(h) = hit {
+                            if let Some(HitAction::AscendClickNode(uid)) = h.on_click {
+                                self.state.ascend_pending_node = Some((h.id, uid));
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(h) = hit {
+                        if let Some(HitAction::SlideVolume { start_x, len, music }) = h.on_slide {
+                            self.state.active_slider = Some(SliderTarget { start_x, len, music });
+                        }
+                        if let Some(act) = h.on_click {
+                            self.dispatch_action(act, ev.x, ev.y, ev.shift, ev.ctrl);
+                            self.dirty = true;
+                        }
+                    }
+                } else if ev.button == 2 {
+                    if let Some(act) = self
+                        .screen
+                        .hits
+                        .hit_test(ev.x, ev.y, |r| r.on_right_click.is_some())
+                        .and_then(|r| r.on_right_click.clone())
+                    {
+                        self.dispatch_action(act, ev.x, ev.y, ev.shift, ev.ctrl);
+                        self.dirty = true;
+                    }
+                }
+            }
+            MouseKind::Drag => {
+                if let Some(sl) = self.state.active_slider {
+                    let pct = ((ev.x - sl.start_x) as f64 * 100.0 / (sl.len - 1).max(1) as f64)
+                        .round()
+                        .clamp(0.0, 100.0);
+                    if sl.music {
+                        self.game.volume_music = pct;
+                        self.sync_music(true);
+                    } else {
+                        self.game.volume = pct;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if let Some(ref mut dc) = self.state.drag_candidate {
+                    if !dc.active && ((ev.x - dc.x).abs() >= 1 || (ev.y - dc.y).abs() >= 1) {
+                        dc.active = true;
+                        self.state.dragging_god_id = Some(dc.god_id);
+                        self.state.selected_god_id = Some(dc.god_id);
+                    }
+                    if dc.active {
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                if self.state.mouse.down
+                    && self.state.ascend_pan_ready
+                    && self.game.on_ascend
+                    && self.state.ascend_view != "list"
+                    && !self.game.prompt_on
+                {
+                    self.state.ascend_panning = true;
+                    self.state.ascend_pending_node = None;
+                    let dx = (ev.x - self.state.mouse.drag_x) as f64;
+                    let dy = (ev.y - self.state.mouse.drag_y) as f64;
+                    let z = self.state.ascend_cam.zoom.max(0.1);
+                    self.state.ascend_cam.x -= dx / (0.085 * z);
+                    self.state.ascend_cam.y -= dy / (0.044 * z);
+                    self.state.mouse.drag_x = ev.x;
+                    self.state.mouse.drag_y = ev.y;
+                    self.dirty = true;
+                }
+            }
+            MouseKind::Up => {
+                self.state.mouse.down = false;
+                self.state.active_slider = None;
+                let pending = self.state.ascend_pending_node.take();
+                self.state.ascend_pan_ready = false;
+                self.state.ascend_panning = false;
+                if let Some((nid, uid)) = pending {
+                    let same = self
+                        .screen
+                        .hits
+                        .hit_test(ev.x, ev.y, |r| r.on_click.is_some())
+                        .map(|r| r.id == nid)
+                        .unwrap_or(false);
+                    if same {
+                        self.dispatch_action(HitAction::AscendClickNode(uid), ev.x, ev.y, ev.shift, ev.ctrl);
+                        self.dirty = true;
+                    }
+                }
+                if let Some(dc) = self.state.drag_candidate.take() {
+                    if !dc.active {
+                        if let Some(h) = self
+                            .screen
+                            .hits
+                            .hit_test(ev.x, ev.y, |r| r.on_click.is_some())
+                            .cloned()
+                        {
+                            if h.id == dc.hit_id {
+                                if let Some(act) = h.on_click {
+                                    self.dispatch_action(act, dc.x, dc.y, ev.shift, ev.ctrl);
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let drop_slot = self
+                            .screen
+                            .hits
+                            .hit_test(ev.x, ev.y, |r| r.drop_slot.is_some())
+                            .and_then(|r| r.drop_slot);
+                        if let Some(s) = drop_slot {
+                            self.game.pantheon_place_god(dc.god_id, s as i32);
+                            self.state.selected_god_id = None;
+                            self.drain_engine_events();
+                        } else if dc.from_slot {
+                            self.game.pantheon_place_god(dc.god_id, -1);
+                            self.state.selected_god_id = None;
+                            self.drain_engine_events();
+                        }
+                        self.state.dragging_god_id = None;
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                self.state.dragging_god_id = None;
+            }
+            MouseKind::Move => {
+                if !self.running {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn dispatch_wheel(&mut self, act: WheelAction, dir: i32, x: i32, y: i32) {
+        match act {
+            WheelAction::BigCookieTriggerFinger => {
+                if self.game.ascension_mode == 2 {
+                    self.click_big_cookie(x, y);
+                }
+            }
+            WheelAction::Scroll { key, step, max } => {
+                if key == "__prompt__" {
+                    let cur = self.state.prompt_input.scroll as i64;
+                    self.state.prompt_input.scroll = (cur + (dir * step) as i64).clamp(0, max as i64) as usize;
+                } else {
+                    self.state.scroll_by(&key, dir * step, max);
+                }
+            }
+            WheelAction::Volume { music } => {
+                if music {
+                    self.game.volume_music = (self.game.volume_music - dir as f64 * 5.0).clamp(0.0, 100.0);
+                    self.sync_music(true);
+                } else {
+                    self.game.volume = (self.game.volume - dir as f64 * 5.0).clamp(0.0, 100.0);
+                }
+            }
+            WheelAction::AscendZoom => {
+                let old = self.state.ascend_cam.zoom;
+                let factor = if dir < 0 { 1.18 } else { 1.0 / 1.18 };
+                self.state.ascend_cam.zoom = (old * factor).clamp(0.35, 2.5);
+                let w = self.screen.width as f64;
+                let h = (self.screen.height as f64 - 4.0).max(4.0);
+                self.state.ascend_cam.x += (x as f64 - w / 2.0) * (1.0 / old - 1.0 / self.state.ascend_cam.zoom) / 0.085;
+                self.state.ascend_cam.y += (y as f64 - 3.0 - h / 2.0) * (1.0 / old - 1.0 / self.state.ascend_cam.zoom) / 0.044;
+            }
+        }
+    }
+
+    pub fn dispatch_action(&mut self, act: HitAction, click_x: i32, click_y: i32, shift: bool, ctrl: bool) {
+        self.last_click_term = Some((click_x, click_y));
+        match act {
+            HitAction::Noop => {}
+            HitAction::ClickBigCookie => {
+                self.click_big_cookie(click_x, click_y);
+                return;
+            }
+            HitAction::OpenRenameBakery => self.open_name_bakery_prompt(),
+            HitAction::ClickWrinkler(id) => {
+                if ctrl && id < self.game.wrinklers.len() {
+                    self.game.wrinklers[id].hp = 0.0;
+                }
+                self.game.click_wrinkler(id);
+            }
+            HitAction::ToggleSpecialTab(tab) => {
+                if self.game.special_tab == tab {
+                    self.game.special_tab.clear();
+                } else {
+                    self.game.special_tab = tab;
+                }
+            }
+            HitAction::CloseSpecialTab => self.game.special_tab.clear(),
+            HitAction::UpgradeSanta => {
+                self.game.upgrade_santa();
+            }
+            HitAction::UpgradeDragon => {
+                self.game.upgrade_dragon();
+            }
+            HitAction::SelectDragonAura(slot) => {
+                self.game.selecting_dragon_aura = if slot == 0 {
+                    self.game.dragon_aura
+                } else {
+                    self.game.dragon_aura2
+                };
+                self.game.open_prompt(
+                    "PickDragonAura",
+                    "<h3>Select Dragon Aura</h3>".into(),
+                    vec![PromptOption {
+                        label: "Confirm".into(),
+                        action: format!("aura:{slot}"),
+                    }],
+                    false,
+                );
+            }
+            HitAction::ClickSpecialPic => {
+                self.game.click_special_pic();
+            }
+            HitAction::ShowMenu(m) => {
+                if self.game.on_menu == m {
+                    self.game.on_menu.clear();
+                } else {
+                    self.game.on_menu = m;
+                }
+            }
+            HitAction::OpenAscendPrompt => {
+                self.open_ascend_prompt();
+            }
+            HitAction::ClickTicker => {
+                self.game.click_ticker();
+            }
+            HitAction::ClickLump => {
+                self.game.click_lump();
+            }
+            HitAction::WinElfGrandma => {
+                self.game.win("Baby it's old outside");
+            }
+            HitAction::MuteBuilding(bid, muted) => {
+                if bid < self.game.buildings.len() {
+                    self.game.buildings[bid].muted = muted;
+                }
+            }
+            HitAction::LevelUpBuilding(bid) => {
+                if self.game.prefs.ask_lumps && self.game.lumps >= (self.game.buildings[bid].level + 1) as f64 {
+                    let cost = self.game.buildings[bid].level + 1;
+                    let bname = BUILDINGS[bid].name;
+                    self.game.open_prompt(
+                        "SpendLump",
+                        format!("<h3>Spend sugar lumps</h3>Spend <b>{cost}</b> sugar lump{} to level up <b>{bname}</b> to Lv.{}?", if cost == 1 { "" } else { "s" }, cost),
+                        vec![
+                            PromptOption { label: "Yes".into(), action: format!("levelUp:{bid}") },
+                            PromptOption { label: "No".into(), action: "close".into() },
+                        ],
+                        false,
+                    );
+                } else {
+                    self.game.level_up_building(bid, false);
+                }
+            }
+            HitAction::ToggleMinigame(name) => {
+                if let Some(bid) = BUILDINGS.iter().position(|b| b.name == name) {
+                    if self.state.open_minigame.as_deref() == Some(name.as_str()) {
+                        self.state.open_minigame = None;
+                        self.game.buildings[bid].on_minigame = false;
+                    } else {
+                        for b in &mut self.game.buildings {
+                            b.on_minigame = false;
+                        }
+                        self.state.open_minigame = Some(name);
+                        self.game.buildings[bid].on_minigame = true;
+                    }
+                }
+            }
+            HitAction::CloseMinigame => {
+                self.state.open_minigame = None;
+                for b in &mut self.game.buildings {
+                    b.on_minigame = false;
+                }
+            }
+            HitAction::OpenCustomizeYou => {
+                self.game.open_prompt("CustomizeYou", "<h3>Customize Your Clones</h3>".into(), vec![], false);
+            }
+            HitAction::OptionsJump(anchor) => {
+                self.state.options_jump = anchor.clone();
+                if let Some(&(_, row_idx)) = self.state.options_anchors.iter().find(|(id, _)| *id == anchor) {
+                    self.state.scroll_set("options", row_idx);
+                }
+            }
+            HitAction::TogglePref(k) => {
+                let p = &mut self.game.prefs;
+                match k.as_str() {
+                    "particles" => {
+                        p.particles = !p.particles;
+                        if !p.particles { self.state.crumb_particles.clear(); }
+                    }
+                    "numbers" => {
+                        p.numbers = !p.numbers;
+                        if !p.numbers { self.state.click_particles.clear(); }
+                    }
+                    "autosave" => p.autosave = !p.autosave,
+                    "milk" => p.milk = !p.milk,
+                    "fancy" => p.fancy = !p.fancy,
+                    "warn" => p.warn = !p.warn,
+                    "cursors" => p.cursors = !p.cursors,
+                    "format" => {
+                        p.format = !p.format;
+                        self.game.refresh_store();
+                        self.game.upgrades_to_rebuild = true;
+                    }
+                    "notifs" => p.notifs = !p.notifs,
+                    "wobbly" => p.wobbly = !p.wobbly,
+                    "monospace" => p.monospace = !p.monospace,
+                    "cookiesound" => p.cookiesound = !p.cookiesound,
+                    "crates" => p.crates = !p.crates,
+                    "showBackupWarning" => p.show_backup_warning = !p.show_backup_warning,
+                    "extraButtons" => p.extra_buttons = !p.extra_buttons,
+                    "askLumps" => p.ask_lumps = !p.ask_lumps,
+                    "customGrandmas" => p.custom_grandmas = !p.custom_grandmas,
+                    "timeout" => p.timeout = !p.timeout,
+                    "bgMusic" => {
+                        p.bg_music = !p.bg_music;
+                        self.sync_music(true);
+                    }
+                    "notScary" => p.not_scary = !p.not_scary,
+                    _ => {}
+                }
+            }
+            HitAction::ToggleDisplay => self.toggle_display(),
+            HitAction::ToggleResolution => self.toggle_resolution(),
+            HitAction::AdjustVolume(d) => {
+                self.game.volume = (self.game.volume + d as f64).clamp(0.0, 100.0);
+            }
+            HitAction::AdjustVolumeMusic(d) => {
+                self.game.volume_music = (self.game.volume_music + d as f64).clamp(0.0, 100.0);
+                self.sync_music(true);
+            }
+            HitAction::SlideVolume { start_x, len, music } => {
+                let pct = ((click_x - start_x) as f64 * 100.0 / (len - 1).max(1) as f64)
+                    .round()
+                    .clamp(0.0, 100.0);
+                if music {
+                    self.game.volume_music = pct;
+                    self.sync_music(true);
+                } else {
+                    self.game.volume = pct;
+                }
+            }
+            HitAction::SaveNow => {
+                if self.save_now() {
+                    let p = self.save_path.display().to_string();
+                    self.game.notify("Game saved", &format!("Saved to {p}"), [16, 5], 3.0);
+                }
+            }
+            HitAction::SaveAndQuit => self.save_and_quit(),
+            HitAction::ExportSave => self.open_export_save_prompt(),
+            HitAction::ImportSave => self.open_import_save_prompt(),
+            HitAction::OpenSaveFileModal => {
+                let p = self.save_path.display().to_string();
+                let cur = p.chars().count();
+                self.state.custom_modal = Some(CustomModalState {
+                    mode: "saveFile".into(),
+                    title: "Save to File (.txt / .cki)".into(),
+                    hint: String::new(),
+                    value: p,
+                    cursor: cur,
+                    error: String::new(),
+                });
+            }
+            HitAction::OpenLoadFileModal => {
+                let p = self
+                    .paths
+                    .steam_save_path
+                    .as_ref()
+                    .unwrap_or(&self.save_path)
+                    .display()
+                    .to_string();
+                let cur = p.chars().count();
+                self.state.custom_modal = Some(CustomModalState {
+                    mode: "loadFile".into(),
+                    title: "Load Real Cookie Clicker Save File (.txt / .cki)".into(),
+                    hint: String::new(),
+                    value: p,
+                    cursor: cur,
+                    error: String::new(),
+                });
+            }
+            HitAction::ImportSteamSave => {
+                if self.import_steam_save() {
+                    let b = self.game.bakery_name.clone();
+                    self.game.notify(
+                        "Steam Save Imported!",
+                        &format!("Loaded {b}'s bakery (read-only copy)."),
+                        [16, 5],
+                        5.0,
+                    );
+                }
+            }
+            HitAction::ShowLangSelection => {
+                self.game.open_prompt("ChangeLanguage", "<h3>Change Language</h3>".into(), vec![], false);
+            }
+            HitAction::CheckModData => {
+                self.game.open_prompt("ModData", "<h3>Mod Save Data</h3>".into(), vec![], false);
+            }
+            HitAction::ToggleHelp => {
+                self.state.show_help = !self.state.show_help;
+            }
+            HitAction::ScrollHelp(d) => {
+                self.state.scroll_by("help", d, 200);
+            }
+            HitAction::HelpClose => {
+                self.state.show_help = false;
+                self.state.scroll_set("help", 0);
+            }
+            HitAction::TriggerHardReset => {
+                self.game.open_prompt(
+                    "WipeSave",
+                    "<h3>Wipe save</h3>Do you REALLY want to wipe your save?<br><small>You will lose your progress, your achievements, and your prestige!</small>".into(),
+                    vec![
+                        PromptOption { label: "Yes!".into(), action: "wipe2".into() },
+                        PromptOption { label: "No".into(), action: "close".into() },
+                    ],
+                    false,
+                );
+            }
+            HitAction::OpenGiftSend => {
+                self.game.open_prompt("GiftSend", "<h3>Send a gift</h3>".into(), vec![], false);
+            }
+            HitAction::OpenGiftRedeem => {
+                self.game.open_prompt("GiftRedeem", "<h3>Redeem a gift</h3>".into(), vec![], false);
+            }
+            HitAction::SpawnSesameGolden => {
+                self.game.spawn_shimmer("golden", "", None, false, false);
+            }
+            HitAction::ToggleSesamePanel => {
+                self.state.show_sesame = !self.state.show_sesame;
+            }
+            HitAction::StatsTab(tab) => {
+                self.state.stats_tab = tab;
+                self.state.scroll_set("stats", 0);
+                self.state.stats_selected_key = None;
+                self.state.stats_selected_id = None;
+            }
+            HitAction::StatsFilter(is_upg, f) => {
+                if is_upg {
+                    self.state.stats_upg_filter = f;
+                } else {
+                    self.state.stats_ach_filter = f;
+                }
+                self.state.scroll_set("stats", 0);
+                self.state.stats_selected_key = None;
+                self.state.stats_selected_id = None;
+            }
+            HitAction::ClickTinyCookie => {
+                self.game.click_tiny_cookie();
+            }
+            HitAction::ClickAchievCrate(aid) => {
+                self.state.stats_selected_key = Some(format!("achievs:{aid}"));
+                self.state.stats_selected_id = Some(aid);
+                if cookie_engine::data::ACHIEVEMENTS[aid].name == "Here you go" {
+                    self.game.win("Here you go");
+                }
+            }
+            HitAction::ClickUpgradeCrate(uid) => {
+                self.state.stats_selected_key = Some(format!("upgrades:{uid}"));
+                self.state.stats_selected_id = Some(uid);
+                if self.game.has("Neuromancy")
+                    || (self.game.sesame && UPGRADES[uid].pool == cookie_engine::data::Pool::Debug)
+                {
+                    self.game.toggle_upgrade_cheat(uid);
+                }
+            }
+            HitAction::InfoJump(pos) => {
+                self.state.scroll_set("info", pos);
+            }
+            HitAction::WinOldenDays => {
+                self.game.win("Olden days");
+            }
+            HitAction::StoreBuyAll => {
+                self.game.store_buy_all();
+            }
+            HitAction::ToggleShelfExpand(which) => match which.as_str() {
+                "switches" => self.state.switches_expanded = !self.state.switches_expanded,
+                "vault" => self.state.vault_expanded = !self.state.vault_expanded,
+                "upgrades" => self.state.upgrades_expanded = !self.state.upgrades_expanded,
+                _ => {}
+            },
+            HitAction::ToggleCompactStore => {
+                self.state.compact_store = !self.state.compact_store;
+            }
+            HitAction::StoreBulk(id) => {
+                self.game.store_bulk_button(id);
+            }
+            HitAction::ClickUpgradeStore(uid) => {
+                let u = &UPGRADES[uid];
+                if shift && self.game.has("Inspired checklist") && !matches!(u.pool, cookie_engine::data::Pool::Toggle | cookie_engine::data::Pool::Tech) {
+                    self.game.toggle_vault(uid);
+                } else if uid == 452
+                    && self.game.prefs.ask_lumps
+                    && self.game.upgrade_can_buy(uid)
+                    && !self.game.upgrades[uid].bought
+                {
+                    self.game.open_prompt(
+                        "SpendLump",
+                        "<h3>Spend sugar lumps</h3>Do you want to spend <b>1 sugar lump</b> to trigger <b>Sugar frenzy</b> (CpS x3 for 1 hour)?".into(),
+                        vec![
+                            PromptOption { label: "Yes".into(), action: "lump:sugarFrenzy".into() },
+                            PromptOption { label: "No".into(), action: "close".into() },
+                        ],
+                        false,
+                    );
+                } else if self.game.buy_upgrade(uid, false) && self.game.choice_selector_on == uid as i32 {
+                    self.state.scroll_set("choiceSel", 0);
+                }
+            }
+            HitAction::BuyBuilding(bid) => {
+                let saved_bulk = self.game.buy_bulk;
+                if shift {
+                    self.game.buy_bulk = 100;
+                } else if ctrl {
+                    self.game.buy_bulk = 10;
+                }
+                if self.game.buy_mode == 1 {
+                    self.game.buy_building(bid, Some(self.game.buy_bulk));
+                } else {
+                    self.game.sell_building(bid, Some(self.game.buy_bulk));
+                }
+                self.game.buy_bulk = saved_bulk;
+                self.game.refresh_store();
+            }
+            HitAction::SellBuilding(bid) => {
+                if self.game.buildings[bid].amount > 0 {
+                    let amt = if shift { 100 } else if ctrl { 10 } else { 1 };
+                    self.game.sell_building(bid, Some(amt));
+                    self.game.refresh_store();
+                }
+            }
+            HitAction::ToggleMinigameExpand => {
+                self.state.minigame_expanded = !self.state.minigame_expanded;
+            }
+            HitAction::GardenClickTile(px, py) => {
+                let tile = self.game.garden_get_tile(px as isize, py as isize);
+                if ctrl && tile[0] > 0 {
+                    self.game.garden_harvest_all(Some((tile[0] - 1) as usize), true, false);
+                } else {
+                    self.game.garden_click_tile(px, py, shift);
+                }
+            }
+            HitAction::GardenClickSeed(pid) => {
+                if self.game.garden.seed_selected == pid as i32 {
+                    self.game.garden.seed_selected = -1;
+                } else {
+                    self.game.garden.seed_selected = pid as i32;
+                }
+            }
+            HitAction::GardenSwitchSoil(sid) => {
+                self.game.garden_switch_soil(sid);
+            }
+            HitAction::GardenToggleFreeze => {
+                self.game.garden_toggle_freeze();
+            }
+            HitAction::GardenHarvestAll => {
+                self.game.garden_harvest_all(None, ctrl && shift, ctrl && shift);
+            }
+            HitAction::GardenRefillLump => {
+                if self.game.prefs.ask_lumps && self.game.can_refill_lump() {
+                    self.game.open_prompt(
+                        "SpendLump",
+                        "<h3>Spend sugar lumps</h3>Spend <b>1 sugar lump</b> to instantly finish the next Garden tick (with 3x spread &amp; mutation)?".into(),
+                        vec![
+                            PromptOption { label: "Yes".into(), action: "lump:garden".into() },
+                            PromptOption { label: "No".into(), action: "close".into() },
+                        ],
+                        false,
+                    );
+                } else {
+                    self.game.garden_refill_lump();
+                }
+            }
+            HitAction::GardenAskConvert => {
+                self.game.open_prompt(
+                    "SacrificeGarden",
+                    "<h3>Sacrifice garden</h3>Do you REALLY want to sacrifice your garden to the sugar hornets?<br>You will lose all your crops and seed logs (except Baker's wheat), and gain <b>10 sugar lumps</b> + permanent bonuses!".into(),
+                    vec![
+                        PromptOption { label: "Yes!".into(), action: "gardenConvert".into() },
+                        PromptOption { label: "No".into(), action: "close".into() },
+                    ],
+                    false,
+                );
+            }
+            HitAction::MarketChartMode => {
+                self.game.market.graph_lines = if self.game.market.graph_lines != 0 { 0 } else { 1 };
+            }
+            HitAction::MarketGraphCols => {
+                self.game.market.graph_cols = if self.game.market.graph_cols != 0 { 0 } else { 1 };
+            }
+            HitAction::MarketShowAll => {
+                for gd in &mut self.game.market.goods {
+                    gd.hidden = false;
+                }
+            }
+            HitAction::MarketUpgradeOffice => {
+                self.game.market_upgrade_office();
+            }
+            HitAction::MarketBuyBroker => {
+                self.game.market_buy_broker();
+            }
+            HitAction::MarketTakeLoan(lid) => {
+                self.game.market_take_loan(lid);
+            }
+            HitAction::MarketSelectGood(gid) => {
+                self.state.selected_stock_id = gid;
+            }
+            HitAction::MarketToggleHide(gid) => {
+                if shift {
+                    let all_others_hidden = self
+                        .game
+                        .market
+                        .goods
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, gd)| gd.active)
+                        .all(|(id, gd)| id == gid || gd.hidden);
+                    for (id, gd) in self.game.market.goods.iter_mut().enumerate() {
+                        if gd.active {
+                            gd.hidden = if id == gid { false } else { !all_others_hidden };
+                        }
+                    }
+                } else if gid < self.game.market.goods.len() {
+                    self.game.market.goods[gid].hidden = !self.game.market.goods[gid].hidden;
+                }
+            }
+            HitAction::MarketTrade(gid, n) => {
+                self.state.selected_stock_id = gid;
+                if n > 0 {
+                    self.game.market_buy_good(gid, n as u32);
+                } else {
+                    self.game.market_sell_good(gid, (-n) as u32);
+                }
+            }
+            HitAction::PantheonClickGod(gid) => {
+                if self.state.selected_god_id == Some(gid) {
+                    self.state.selected_god_id = None;
+                } else {
+                    self.state.selected_god_id = Some(gid);
+                }
+            }
+            HitAction::PantheonClickSlot(s) => {
+                if let Some(sel) = self.state.selected_god_id.take() {
+                    self.game.pantheon_place_god(sel, s as i32);
+                } else {
+                    let gid = self.game.pantheon.slot[s];
+                    if gid >= 0 {
+                        self.game.pantheon_place_god(gid as usize, -1);
+                    }
+                }
+            }
+            HitAction::PantheonUnslot(gid) => {
+                self.game.pantheon_place_god(gid, -1);
+                self.state.selected_god_id = None;
+            }
+            HitAction::PantheonRefillLump => {
+                if self.game.prefs.ask_lumps && self.game.pantheon.swaps < 3 && self.game.can_refill_lump() {
+                    self.game.open_prompt(
+                        "SpendLump",
+                        "<h3>Spend sugar lumps</h3>Spend <b>1 sugar lump</b> to refill all <b>3 worship swaps</b>?".into(),
+                        vec![
+                            PromptOption { label: "Yes".into(), action: "lump:pantheon".into() },
+                            PromptOption { label: "No".into(), action: "close".into() },
+                        ],
+                        false,
+                    );
+                } else {
+                    self.game.pantheon_refill_lump();
+                }
+            }
+            HitAction::GrimoireCastSpell(sid) => {
+                self.game.grimoire_cast_spell(sid, None, None, false);
+            }
+            HitAction::GrimoireRefillLump => {
+                if self.game.prefs.ask_lumps && self.game.grimoire.magic < self.game.grimoire.magic_m && self.game.can_refill_lump() {
+                    self.game.open_prompt(
+                        "SpendLump",
+                        "<h3>Spend sugar lumps</h3>Spend <b>1 sugar lump</b> to refill <b>+100 Magic</b>?".into(),
+                        vec![
+                            PromptOption { label: "Yes".into(), action: "lump:grimoire".into() },
+                            PromptOption { label: "No".into(), action: "close".into() },
+                        ],
+                        false,
+                    );
+                } else {
+                    self.game.grimoire_refill_lump();
+                }
+            }
+            HitAction::AscendToggleView => {
+                self.state.ascend_view = if self.state.ascend_view == "list" {
+                    "map".into()
+                } else {
+                    "list".into()
+                };
+            }
+            HitAction::AscendRefocus => {
+                self.state.ascend_cam.x = 0.0;
+                self.state.ascend_cam.y = 0.0;
+                self.state.ascend_cam.zoom = 1.0;
+            }
+            HitAction::AscendZoom(mult) => {
+                self.state.ascend_cam.zoom = (self.state.ascend_cam.zoom * mult).clamp(0.35, 2.5);
+            }
+            HitAction::AscendListFilter(f) => {
+                self.state.ascend_list_filter = f;
+                self.state.scroll_set("ascendList", 0);
+            }
+            HitAction::AscendPickChallenge => {
+                self.game.open_prompt("PickChallengeMode", "<h3>Select Challenge Mode</h3>".into(), vec![], false);
+            }
+            HitAction::AscendReincarnate => {
+                self.open_reincarnate_prompt();
+            }
+            HitAction::AscendClickNode(uid) => {
+                if self.game.upgrades[uid].bought {
+                    if let Some(rest) = UPGRADES[uid].name.strip_prefix("Permanent upgrade slot ") {
+                        let slot = match rest {
+                            "I" => Some(0),
+                            "II" => Some(1),
+                            "III" => Some(2),
+                            "IV" => Some(3),
+                            "V" => Some(4),
+                            _ => None,
+                        };
+                        if let Some(si) = slot {
+                            self.game.selecting_permanent_upgrade = self.game.permanent_upgrades[si];
+                            self.game.open_prompt(
+                                "PickPermaUpgrade",
+                                "<h3>Permanent Upgrade Slot</h3>".into(),
+                                vec![PromptOption {
+                                    label: "Confirm".into(),
+                                    action: format!("perma:{si}"),
+                                }],
+                                false,
+                            );
+                        }
+                    }
+                } else {
+                    self.game.purchase_heavenly_upgrade(uid);
+                }
+            }
+            HitAction::ClickShimmer(id) => {
+                self.game.pop_shimmer(id);
+            }
+            HitAction::CloseNote(id) => {
+                self.game.close_note(id);
+            }
+            HitAction::CloseAllNotes => {
+                self.game.close_notes();
+            }
+            HitAction::ResumeSleep => {
+                self.game.resume_from_timeout();
+            }
+            HitAction::CloseChoiceSelector => self.game.close_choice_selector(),
+            HitAction::ChoicePick(uid, cid) => {
+                let uname = UPGRADES.get(uid).map(|u| u.name).unwrap_or("");
+                match uname {
+                    "Milk selector" => self.game.milk_type = cid.max(0) as usize,
+                    "Background selector" => self.game.bg_type = cid.max(0) as usize,
+                    "Golden cookie sound selector" => {
+                        self.game.chime_type = cid.max(0) as usize;
+                        self.game.play_golden_cookie_chime();
+                    }
+                    _ => {}
+                }
+                self.game.choice_selector_on = -1;
+            }
+            HitAction::JukeboxTrackDelta(delta) => {
+                self.game.jukebox.track_auto = false;
+                self.state.jukebox_paused = false;
+                let n = MUSIC_TRACKS.len() as i32;
+                self.game.jukebox.on_track = (self.game.jukebox.on_track as i32 + delta).rem_euclid(n) as usize;
+                self.sync_music(true);
+            }
+            HitAction::JukeboxTogglePause => {
+                self.state.jukebox_paused = !self.state.jukebox_paused;
+                self.sync_music(true);
+            }
+            HitAction::JukeboxToggleAuto => {
+                self.game.jukebox.track_auto = !self.game.jukebox.track_auto;
+                self.sync_music(true);
+            }
+            HitAction::JukeboxToggleLoop => {
+                self.game.jukebox.track_looped = !self.game.jukebox.track_looped;
+                self.sync_music(true);
+            }
+            HitAction::JukeboxSetSound(idx) => {
+                let n = JUKEBOX_SOUNDS.len() as i32;
+                let clamped = idx.rem_euclid(n) as usize;
+                self.game.jukebox.on_sound = clamped;
+                self.game.play_sound(&format!("snd/{}.mp3", JUKEBOX_SOUNDS[clamped]), 1.0);
+            }
+            HitAction::JukeboxRandomSound => {
+                let pick = self.effects_rng.next_usize(JUKEBOX_SOUNDS.len());
+                self.game.jukebox.on_sound = pick;
+                self.game.play_sound(&format!("snd/{}.mp3", JUKEBOX_SOUNDS[pick]), 1.0);
+            }
+            HitAction::ClosePrompt => {
+                self.game.close_prompt();
+            }
+            HitAction::PromptOption(idx) => {
+                let opt = self
+                    .game
+                    .active_prompt
+                    .as_ref()
+                    .and_then(|p| p.options.get(idx))
+                    .cloned();
+                let pid = self
+                    .game
+                    .active_prompt
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
+                if let Some(opt) = opt {
+                    self.execute_prompt_option(&pid, &opt.action);
+                } else {
+                    self.game.close_prompt();
+                }
+            }
+            HitAction::NameBakeryConfirm => {
+                let val = self.state.prompt_input.value.clone();
+                if !val.trim().is_empty() {
+                    self.game.bakery_name_set(&val);
+                    self.game.win("What's in a name");
+                }
+                self.game.close_prompt();
+            }
+            HitAction::NameBakeryRandom => {
+                let r = random_bakery_name(&mut self.game.rng);
+                self.state.prompt_input.cursor = r.chars().count();
+                self.state.prompt_input.value = r;
+            }
+            HitAction::ExportCopyClip => {
+                let s = self.state.prompt_input.value.clone();
+                copy_to_clipboard(&s);
+                self.game.notify("Copied!", "Save string copied to clipboard.", [16, 5], 3.0);
+            }
+            HitAction::ExportSaveFile => {
+                self.game.close_prompt();
+                self.dispatch_action(HitAction::OpenSaveFileModal, click_x, click_y, shift, ctrl);
+            }
+            HitAction::ImportPasteClip => {
+                let clip = read_from_clipboard();
+                if !clip.is_empty() {
+                    self.state.prompt_input.cursor = clip.chars().count();
+                    self.state.prompt_input.value = clip;
+                    self.state.prompt_input.error.clear();
+                } else {
+                    self.state.prompt_input.error =
+                        "Clipboard empty (try pasting directly into terminal).".into();
+                }
+            }
+            HitAction::ImportLoadFile => {
+                self.game.close_prompt();
+                self.dispatch_action(HitAction::OpenLoadFileModal, click_x, click_y, shift, ctrl);
+            }
+            HitAction::ImportSteamFromPrompt => {
+                if self.import_steam_save() {
+                    let b = self.game.bakery_name.clone();
+                    self.game
+                        .notify("Steam Save Loaded!", &format!("{b}'s bakery imported."), [16, 5], 4.0);
+                }
+            }
+            HitAction::ImportSaveSubmit => {
+                let val = self.state.prompt_input.value.clone();
+                if self.import_save_str(&val) {
+                    let b = self.game.bakery_name.clone();
+                    self.game
+                        .notify("Save Loaded!", &format!("Welcome back, {b}!"), [16, 5], 4.0);
+                } else {
+                    self.state.prompt_input.error = "Invalid Cookie Clicker save code!".into();
+                }
+            }
+            HitAction::AscendConfirm => {
+                self.game.close_prompt();
+                self.game.ascend(true);
+            }
+            HitAction::GiftSendField(f) => {
+                self.state.prompt_input.field = f;
+                let len = if f == 1 {
+                    self.state.prompt_input.message.chars().count()
+                } else {
+                    self.state.prompt_input.amount.chars().count()
+                };
+                self.state.prompt_input.cursor = len;
+            }
+            HitAction::GiftBoxStep(d) => {
+                let n = GIFT_BOX_DESIGNS.len() as i32;
+                self.state.prompt_input.box_idx = ((self.state.prompt_input.box_idx as i32 + d).rem_euclid(n)) as usize;
+            }
+            HitAction::GiftSendWrap => {
+                let amt: u64 = self.state.prompt_input.amount.trim().parse().unwrap_or(1).clamp(1, 1000);
+                let msg = self.state.prompt_input.message.clone();
+                let bidx = self.state.prompt_input.box_idx;
+                match self.game.wrap_gift(amt, &msg, bidx) {
+                    Ok(code) => {
+                        self.game.open_prompt("GiftSendReady", code, vec![], false);
+                    }
+                    Err(e) => {
+                        self.state.prompt_input.error = e.to_string();
+                    }
+                }
+            }
+            HitAction::GiftCopyCode => {
+                let code = self.state.prompt_input.value.clone();
+                copy_to_clipboard(&code);
+                self.game.notify("Gift Code Copied!", "Share it with any Cookie Clicker player.", [34, 6], 4.0);
+            }
+            HitAction::GiftRedeemPaste => {
+                let clip = read_from_clipboard();
+                if !clip.is_empty() {
+                    self.state.prompt_input.cursor = clip.chars().count();
+                    self.state.prompt_input.value = clip;
+                    self.validate_gift_redeem();
+                }
+            }
+            HitAction::GiftRedeemSubmit => {
+                let code = self.state.prompt_input.value.clone();
+                match self.game.redeem_gift(&code) {
+                    Ok(gift) => {
+                        let msg = if gift.message.is_empty() {
+                            format!("<h3>Gift Redeemed!</h3>You received <b>{}</b> cookies!", fmt(&self.game, gift.cookies as f64, 0))
+                        } else {
+                            format!("<h3>Gift Redeemed!</h3>You received <b>{}</b> cookies!<div class=\"line\"></div><q>{}</q>", fmt(&self.game, gift.cookies as f64, 0), gift.message)
+                        };
+                        self.game.open_prompt("GiftRedeemed", msg, vec![PromptOption { label: "Awesome!".into(), action: "close".into() }], false);
+                    }
+                    Err(e) => {
+                        self.state.prompt_input.error = e.to_string();
+                    }
+                }
+            }
+            HitAction::ModDelete(mk) => {
+                self.game.mod_save_data.remove(&mk);
+            }
+            HitAction::ModDeleteAll => {
+                self.game.mod_save_data.clear();
+            }
+            HitAction::PermaPick(uid, slot) => {
+                self.game.put_upgrade_in_permanent_slot(uid as i32, slot);
+            }
+            HitAction::PermaConfirm(slot) => {
+                self.game.permanent_upgrades[slot] = self.game.selecting_permanent_upgrade;
+                self.game.build_ascend_tree();
+                self.game.close_prompt();
+            }
+            HitAction::PermaClear(slot) => {
+                self.game.put_upgrade_in_permanent_slot(-1, slot);
+            }
+            HitAction::AuraPick(id, slot) => {
+                self.game.selecting_dragon_aura = id;
+                let _ = slot;
+            }
+            HitAction::AuraConfirm(slot) => {
+                let pick = self.game.selecting_dragon_aura;
+                self.game.set_dragon_aura(pick, slot);
+                self.game.close_prompt();
+            }
+            HitAction::ChallengeModePick(m) => {
+                self.game.next_ascension_mode = m;
+            }
+            HitAction::LangPick(code) => {
+                self.switch_language(&code);
+            }
+            HitAction::YouGeneStep(idx, delta) => {
+                if idx < 7 {
+                    let len = YOU_GENE_LENS[idx] as i32;
+                    let cur = self.game.you_customizer.genes[idx];
+                    self.game.you_customizer.genes[idx] = (cur + delta).rem_euclid(len);
+                }
+            }
+            HitAction::YouRandomize => {
+                for i in 0..7 {
+                    let len = YOU_GENE_LENS[i] as f64;
+                    self.game.you_customizer.genes[i] = (self.game.rng.next_f64() * len).floor() as i32;
+                }
+            }
+            HitAction::YouExport => {
+                let code = self.game.you_customizer.save();
+                self.game.open_prompt(
+                    "YouExport",
+                    format!("<h3>Export Clone Genes</h3>Your clone gene code: <b>{code}</b>"),
+                    vec![PromptOption { label: "Done".into(), action: "close".into() }],
+                    false,
+                );
+            }
+            HitAction::YouImport => {
+                self.game.open_prompt(
+                    "YouImport",
+                    "<h3>Import Clone Genes</h3>Enter 7 comma-separated gene numbers:".into(),
+                    vec![
+                        PromptOption { label: "Load".into(), action: "youImport".into() },
+                        PromptOption { label: "Cancel".into(), action: "close".into() },
+                    ],
+                    false,
+                );
+            }
+            HitAction::YouCopyGenes => {
+                copy_to_clipboard(&self.state.prompt_input.value);
+                self.game.notify("Copied!", "Clone genes copied to clipboard.", [0, 0], 3.0);
+            }
+            HitAction::CustomModalConfirm => self.execute_custom_modal(),
+            HitAction::CustomModalCancel => self.state.custom_modal = None,
+            HitAction::CustomModalUseSteam => {
+                if let (Some(ref mut m), Some(ref sp)) = (&mut self.state.custom_modal, &self.paths.steam_save_path) {
+                    let s = sp.display().to_string();
+                    m.cursor = s.chars().count();
+                    m.value = s;
+                    m.error.clear();
+                }
+            }
+            HitAction::NarrowTab(tab) => {
+                self.state.narrow_tab = tab.min(2);
+            }
+            HitAction::SesameTab(t) => self.state.sesame_tab = t,
+            HitAction::SesameClose => self.state.show_sesame = false,
+            HitAction::SesameAction(key) => self.execute_sesame_action(&key),
+        }
+        self.drain_engine_events();
+        self.last_click_term = None;
+    }
+
+    fn execute_prompt_option(&mut self, pid: &str, action: &str) {
+        if action == "close" {
+            self.game.close_prompt();
+        } else if action == "ascend" || (pid == "Ascend" && action != "cancel") {
+            self.game.close_prompt();
+            self.game.ascend(true);
+        } else if action == "reincarnate" || (pid == "Reincarnate" && action != "cancel") {
+            self.game.close_prompt();
+            self.game.reincarnate(true);
+        } else if action == "wipe2" {
+            self.game.open_prompt(
+                "ReallyWipeSave",
+                "<h3>Really wipe save?</h3>Are you 100% sure you want to permanently erase your bakery?".into(),
+                vec![
+                    PromptOption { label: "Yes, wipe it!".into(), action: "wipeFinal".into() },
+                    PromptOption { label: "Cancel".into(), action: "close".into() },
+                ],
+                false,
+            );
+        } else if action == "wipeFinal" {
+            self.game.hard_reset_execute();
+            self.game.close_prompt();
+            self.post_load_refresh();
+        } else if action == "gardenConvert" {
+            self.game.garden_convert();
+            self.game.close_prompt();
+        } else if action == "youImport" {
+            let v = self.state.prompt_input.value.clone();
+            self.game.you_customizer.load(&v);
+            self.game.close_prompt();
+        } else if action == "quit" {
+            self.game.close_prompt();
+            self.save_and_quit();
+        } else if let Some(slot_s) = action.strip_prefix("aura:") {
+            if let Ok(slot) = slot_s.parse::<usize>() {
+                let pick = self.game.selecting_dragon_aura;
+                self.game.set_dragon_aura(pick, slot);
+            }
+            self.game.close_prompt();
+        } else if let Some(lump_kind) = action.strip_prefix("lump:") {
+            match lump_kind {
+                "sugarFrenzy" => {
+                    self.game.buy_upgrade(452, false);
+                }
+                "garden" => {
+                    self.game.garden_refill_lump();
+                }
+                "pantheon" => {
+                    self.game.pantheon_refill_lump();
+                }
+                "grimoire" => {
+                    self.game.grimoire_refill_lump();
+                }
+                _ => {}
+            }
+            self.game.close_prompt();
+        } else if let Some(bid_s) = action.strip_prefix("levelUp:") {
+            if let Ok(bid) = bid_s.parse::<usize>() {
+                self.game.level_up_building(bid, false);
+            }
+            self.game.close_prompt();
+        } else {
+            self.game.close_prompt();
+        }
+    }
+
+    fn execute_sesame_action(&mut self, key: &str) {
+        if let Some(force) = key.strip_prefix("force:") {
+            self.game.spawn_shimmer("golden", force, None, false, false);
+            return;
+        }
+        match key {
+            "gc" => { self.game.spawn_shimmer("golden", "", None, false, false); }
+            "wrath" => { self.game.spawn_shimmer("golden", "", Some(true), false, false); }
+            "reindeer" => { self.game.spawn_shimmer("reindeer", "", None, false, false); }
+            "wrinkler" => { self.game.spawn_wrinkler(None); }
+            "popWrinklers" => { self.game.collect_wrinklers(); }
+            "ascend" => { self.game.ascend(true); }
+            "x10" => {
+                self.game.cookies = (self.game.cookies * 10.0).max(10.0);
+                self.game.cookies_earned = (self.game.cookies_earned * 10.0).max(10.0);
+            }
+            "d10" => {
+                self.game.cookies /= 10.0;
+                self.game.cookies_earned /= 10.0;
+            }
+            "x1000" => {
+                self.game.cookies = (self.game.cookies * 1000.0).max(1000.0);
+                self.game.cookies_earned = (self.game.cookies_earned * 1000.0).max(1000.0);
+            }
+            "d1000" => {
+                self.game.cookies /= 1000.0;
+                self.game.cookies_earned /= 1000.0;
+            }
+            "buy100" => {
+                for bid in 0..BUILDINGS.len() {
+                    self.game.get_free_building(bid, 100);
+                }
+            }
+            "sell100" => {
+                for bid in 0..BUILDINGS.len() {
+                    self.game.sell_building(bid, Some(100));
+                }
+            }
+            "lumps10" => self.game.gain_lumps(10.0),
+            "lumps1k" => self.game.gain_lumps(1000.0),
+            "resetLevels" => {
+                for b in &mut self.game.buildings {
+                    b.level = 0;
+                    b.on_minigame = false;
+                }
+                self.game.recalculate_gains = true;
+            }
+            "hc1k" => {
+                let target = self.game.heavenly_chips.max(1.0) * 1000.0;
+                self.game.cookies_reset += how_many_cookies_reset(target);
+                self.game.earn_heavenly_chips(0.0, true);
+                self.game.recalculate_gains = true;
+            }
+            "ruin" => self.game.ruin_the_fun(true),
+            "allDebugs" => self.game.get_all_debugs(),
+            "noUpgrades" => self.game.set_all_upgrades(false),
+            "allUpgrades" => self.game.set_all_upgrades(true),
+            "noAchievs" => self.game.set_all_achievs(false),
+            "allAchievs" => self.game.set_all_achievs(true),
+            "resetSpecials" => {
+                self.game.santa_level = 0;
+                self.game.dragon_level = 0;
+            }
+            "maxSpecials" => self.game.max_specials(),
+            "resetRefills" => self.game.lump_refill = 0.0,
+            "reseed" => self.game.seed = make_seed(&mut self.game.rng),
+            "maxHeralds" => {
+                self.game.heralds = 100.0;
+                self.game.recalculate_gains = true;
+            }
+            "mgLv10" => {
+                for bid in [2, 5, 6, 7] {
+                    if self.game.buildings[bid].level < 10 {
+                        self.game.buildings[bid].level = 10;
+                    }
+                }
+                self.game.recalculate_gains = true;
+            }
+            "wipe" => self.game.sesame_reset(),
+            _ => {}
+        }
+        self.game.calculate_gains();
+        self.game.refresh_store();
+        self.game.rebuild_upgrades();
+    }
+
+    fn execute_custom_modal(&mut self) {
+        let Some(m) = self.state.custom_modal.clone() else {
+            return;
+        };
+        let path_str = m.value.trim().to_string();
+        if path_str.is_empty() {
+            if let Some(ref mut cm) = self.state.custom_modal {
+                cm.error = "Please enter a file path.".into();
+            }
+            return;
+        }
+        let path = PathBuf::from(&path_str);
+        if m.mode == "saveFile" {
+            match self.save_to_file(&path) {
+                Ok(saved) => {
+                    self.game.notify("Saved to File!", &saved, [16, 5], 5.0);
+                    self.state.custom_modal = None;
+                }
+                Err(e) => {
+                    if let Some(ref mut cm) = self.state.custom_modal {
+                        cm.error = e;
+                    }
+                }
+            }
+        } else {
+            match self.import_save_from_file(&path) {
+                Ok(true) => {
+                    let b = self.game.bakery_name.clone();
+                    self.game
+                        .notify("Loaded from File!", &format!("Loaded {b}'s bakery."), [16, 5], 5.0);
+                    self.state.custom_modal = None;
+                }
+                Ok(false) => {
+                    if let Some(ref mut cm) = self.state.custom_modal {
+                        cm.error = "File is not a valid Cookie Clicker save!".into();
+                    }
+                }
+                Err(e) => {
+                    if let Some(ref mut cm) = self.state.custom_modal {
+                        cm.error = e;
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_name_bakery_prompt(&mut self) {
+        self.game.open_prompt(
+            "NameBakery",
+            "<h3>Name your bakery</h3>What should your bakery's name be?".into(),
+            vec![],
+            false,
+        );
+    }
+
+    fn open_export_save_prompt(&mut self) {
+        self.game.open_prompt(
+            "ExportSave",
+            "<h3>Export save</h3>Copy this text and keep it somewhere safe!".into(),
+            vec![PromptOption { label: "All done!".into(), action: "close".into() }],
+            false,
+        );
+    }
+
+    fn open_import_save_prompt(&mut self) {
+        self.game.open_prompt(
+            "ImportSave",
+            "<h3>Import save</h3>Please paste in the code that was given to you on save export.".into(),
+            vec![],
+            false,
+        );
+    }
+
+    fn open_ascend_prompt(&mut self) {
+        let total = self.game.cookies_reset + self.game.cookies_earned;
+        let new_prestige = cookie_engine::gains::how_much_prestige(total).floor().max(0.0);
+        let gain = (new_prestige - self.game.prestige).max(0.0);
+        let body = if gain > 0.0 {
+            format!(
+                "<h3>Ascend</h3>Do you REALLY want to ascend?<br>You will lose your progress and start over from scratch, keeping your achievements, sugar lumps, and heavenly upgrades.<br><br>You will gain <b>+{}</b> prestige level{} and heavenly chip{}!",
+                fmt(&self.game, gain, 0),
+                if gain == 1.0 { "" } else { "s" },
+                if gain == 1.0 { "" } else { "s" },
+            )
+        } else {
+            "<h3>Ascend</h3>Do you REALLY want to ascend?<br>You will lose your progress and start over from scratch.<br><br><small>You have not baked enough cookies to gain any new prestige levels yet.</small>".into()
+        };
+        self.game.open_prompt(
+            "Ascend",
+            body,
+            vec![
+                PromptOption { label: "Ascend!".into(), action: "ascend".into() },
+                PromptOption { label: "Cancel".into(), action: "close".into() },
+            ],
+            false,
+        );
+    }
+
+    fn open_reincarnate_prompt(&mut self) {
+        self.game.open_prompt(
+            "Reincarnate",
+            "<h3>Reincarnate</h3>Are you ready to return to the mortal world with your newly-acquired heavenly upgrades?".into(),
+            vec![
+                PromptOption { label: "Yes!".into(), action: "reincarnate".into() },
+                PromptOption { label: "Cancel".into(), action: "close".into() },
+            ],
+            false,
+        );
+    }
+
+    fn validate_gift_redeem(&mut self) {
+        let code = self.state.prompt_input.value.trim().to_string();
+        if code.is_empty() {
+            self.state.prompt_input.error.clear();
+            return;
+        }
+        match self.game.decode_gift_code(&code) {
+            Ok(_) => self.state.prompt_input.error.clear(),
+            Err(e) => self.state.prompt_input.error = e.to_string(),
+        }
+    }
+
+    /* ========================================================================
+       TEXT INPUT & KEYBOARD HANDLING
+       ======================================================================== */
+
+    fn has_active_text_input(&self) -> bool {
+        if self.state.custom_modal.is_some() {
+            return true;
+        }
+        self.game.prompt_on && self.game.active_prompt.is_some() && self.state.prompt_input.editable
+    }
+
+    fn edit_active_text_insert(&mut self, s: &str) {
+        if let Some(ref mut m) = self.state.custom_modal {
+            insert_at_char(&mut m.value, &mut m.cursor, s);
+            m.error.clear();
+            return;
+        }
+        let pid = self.game.active_prompt.as_ref().map(|p| p.id.as_str()).unwrap_or("");
+        if pid == "GiftSend" {
+            if self.state.prompt_input.field == 1 {
+                insert_at_char(&mut self.state.prompt_input.message, &mut self.state.prompt_input.cursor, s);
+                self.state.prompt_input.message = self.state.prompt_input.message.chars().take(100).collect();
+                self.state.prompt_input.cursor = self.state.prompt_input.cursor.min(self.state.prompt_input.message.chars().count());
+            } else {
+                let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                insert_at_char(&mut self.state.prompt_input.amount, &mut self.state.prompt_input.cursor, &digits);
+                self.state.prompt_input.amount = self.state.prompt_input.amount.chars().take(4).collect();
+                self.state.prompt_input.cursor = self.state.prompt_input.cursor.min(self.state.prompt_input.amount.chars().count());
+            }
+            self.state.prompt_input.error.clear();
+            return;
+        }
+        insert_at_char(&mut self.state.prompt_input.value, &mut self.state.prompt_input.cursor, s);
+        self.state.prompt_input.error.clear();
+        if pid == "GiftRedeem" {
+            self.validate_gift_redeem();
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        self.touch_activity();
+        let cleaned: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let trimmed = cleaned.trim();
+        if self.has_active_text_input() && !trimmed.is_empty() {
+            self.edit_active_text_insert(trimmed);
+            self.dirty = true;
+        }
+    }
+
+    fn scroll_active_panel(&mut self, delta: i32) {
+        if self.game.prompt_on {
+            let cur = self.state.prompt_input.scroll as i64;
+            self.state.prompt_input.scroll = (cur + delta as i64).max(0) as usize;
+            return;
+        }
+        if self.game.choice_selector_on >= 0 {
+            let uid = self.game.choice_selector_on as usize;
+            let key = if UPGRADES.get(uid).map(|u| u.name) == Some("Jukebox") {
+                "jukebox"
+            } else {
+                "choiceSel"
+            };
+            self.state.scroll_by(key, delta, 1000);
+            return;
+        }
+        if self.game.on_ascend && self.state.ascend_view == "list" {
+            self.state.scroll_by("ascendList", delta, 1000);
+            return;
+        }
+        match self.game.on_menu.as_str() {
+            "prefs" => self.state.scroll_by("options", delta, 1000),
+            "stats" => self.state.scroll_by("stats", delta, 1000),
+            "log" => self.state.scroll_by("info", delta, 10000),
+            _ => match self.state.open_minigame.as_deref() {
+                Some("Bank") => self.state.scroll_by("market", delta, 100),
+                Some("Farm") => self.state.scroll_by("gardenSeeds", delta, 100),
+                Some("Temple") => self.state.scroll_by("pantheon", delta, 100),
+                Some("Wizard tower") => self.state.scroll_by("grimoire", delta, 100),
+                _ => {
+                    let lay = self.compute_layout();
+                    if self.state.mouse.x >= lay.mid.x && self.state.mouse.x < lay.mid.x + lay.mid.w {
+                        self.state.scroll_by("centerBuildings", delta, 100);
+                    } else {
+                        self.state.scroll_by("buildings", delta, 100);
+                    }
+                }
+            },
+        }
+    }
+
+    fn toggle_minigame_by_index(&mut self, idx: usize) {
+        const BIDS: [usize; 4] = [2, 5, 6, 7];
+        const LABELS: [&str; 4] = ["Garden", "Stock Market", "Pantheon", "Grimoire"];
+        let bid = BIDS[idx];
+        if self.game.ascension_mode == 1 {
+            self.game.notify("Minigame Disabled", "Minigames are disabled in Born Again challenge mode.", [16, 5], 3.0);
+            return;
+        }
+        if !self.game.is_minigame_ready(bid) {
+            let bname = BUILDINGS[bid].name;
+            self.game.notify(
+                &format!("{} Locked", LABELS[idx]),
+                &format!("Upgrade {bname} to Level 1 with a Sugar Lump to unlock {}.", LABELS[idx]),
+                [29, 14],
+                3.0,
+            );
+            return;
+        }
+        self.game.on_menu.clear();
+        let name = BUILDINGS[bid].name.to_string();
+        self.dispatch_action(HitAction::ToggleMinigame(name), 0, 0, false, false);
+    }
+
+    pub fn handle_key(&mut self, ev: KeyEvent) {
+        self.touch_activity();
+        let name = ev.name.to_lowercase();
+
+        if ev.ctrl && name == "c" {
+            self.save_and_quit();
+            return;
+        }
+        if !self.full_layout() {
+            return;
+        }
+        if name == "f7" {
+            self.toggle_display();
+            return;
+        }
+        if (ev.ctrl && name == "l") || name == "f6" {
+            if name == "f6" {
+                self.toggle_resolution();
+            }
+            self.screen.force_full_redraw = true;
+            self.dirty = true;
+            return;
+        }
+        if self.game.timedout {
+            if matches!(name.as_str(), "enter" | "space" | "escape") {
+                self.game.resume_from_timeout();
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.game.ascend_timer > 0 && !self.game.on_ascend && name == "escape" {
+            self.game.ascend_timer = self.game.ascend_duration;
+            self.dirty = true;
+            return;
+        }
+        if self.state.show_help {
+            if matches!(name.as_str(), "escape" | "space" | "enter" | "h" | "f1") || ev.ch == "?" {
+                self.state.show_help = false;
+            } else {
+                match name.as_str() {
+                    "up" => self.state.scroll_by("help", -1, 200),
+                    "down" => self.state.scroll_by("help", 1, 200),
+                    "pageup" => self.state.scroll_by("help", -8, 200),
+                    "pagedown" => self.state.scroll_by("help", 8, 200),
+                    "home" => self.state.scroll_set("help", 0),
+                    "end" => self.state.scroll_set("help", 200),
+                    _ => {}
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
+        // Ensure prompt input synced before key handling
+        if self.game.prompt_on {
+            sync_prompt_input_state(&mut self.state, &mut self.game);
+        }
+
+        // Route typing to active text input modal
+        if self.has_active_text_input() {
+            self.handle_text_input_key(&ev, &name);
+            self.dirty = true;
+            return;
+        }
+
+        // Tooltip scrolling with `[` and `]`
+        if self.state.tooltip_rect.is_some() && (ev.ch == "[" || ev.ch == "]") {
+            let cur = self.state.tip_scroll as i64;
+            let delta = if ev.ch == "[" { -3 } else { 3 };
+            self.state.tip_scroll = (cur + delta).max(0) as usize;
+            self.dirty = true;
+            return;
+        }
+
+        // Non-editable Game Prompt navigation
+        if self.game.prompt_on {
+            let no_close = self.game.active_prompt.as_ref().map(|p| p.no_close).unwrap_or(false);
+            match name.as_str() {
+                "escape" => {
+                    if !no_close {
+                        self.game.close_prompt();
+                    }
+                }
+                "tab" => {
+                    let count = self
+                        .screen
+                        .hits
+                        .regions
+                        .iter()
+                        .filter(|r| r.id.starts_with("promptBtn-"))
+                        .count()
+                        .max(1);
+                    let cur = self.game.prompt_option_focus;
+                    self.game.prompt_option_focus = if ev.shift {
+                        (cur + count - 1) % count
+                    } else {
+                        (cur + 1) % count
+                    };
+                }
+                "enter" | "space" => {
+                    let focus = self.game.prompt_option_focus;
+                    let target = format!("promptBtn-{focus}");
+                    if let Some(act) = self
+                        .screen
+                        .hits
+                        .find_by_id(&target)
+                        .and_then(|r| r.on_click.clone())
+                    {
+                        self.dispatch_action(act, 0, 0, ev.shift, ev.ctrl);
+                    } else if !no_close {
+                        self.game.close_prompt();
+                    }
+                }
+                "up" => self.scroll_active_panel(-1),
+                "down" => self.scroll_active_panel(1),
+                "pageup" => self.scroll_active_panel(-6),
+                "pagedown" => self.scroll_active_panel(6),
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+
+        // Global Escape cascade
+        if name == "escape" {
+            if self.state.drag_candidate.is_some() {
+                self.state.drag_candidate = None;
+                self.state.dragging_god_id = None;
+                self.state.selected_god_id = None;
+            } else if self.state.show_help {
+                self.state.show_help = false;
+            } else if self.state.custom_modal.is_some() {
+                self.state.custom_modal = None;
+            } else if self.game.choice_selector_on >= 0 {
+                self.dispatch_action(HitAction::CloseChoiceSelector, 0, 0, false, false);
+            } else if self.state.show_sesame {
+                self.state.show_sesame = false;
+            } else if !self.game.special_tab.is_empty() {
+                self.game.special_tab.clear();
+            } else if !self.game.on_menu.is_empty() {
+                self.game.on_menu.clear();
+            } else if self.state.selected_god_id.is_some() {
+                self.state.selected_god_id = None;
+            } else if self.game.garden.seed_selected >= 0 {
+                self.game.garden.seed_selected = -1;
+            }
+            self.dirty = true;
+            return;
+        }
+
+        // Ctrl shortcuts
+        if ev.ctrl && name == "s" {
+            self.dispatch_action(HitAction::SaveNow, 0, 0, false, false);
+            self.dirty = true;
+            return;
+        }
+        if ev.ctrl && name == "o" {
+            self.open_import_save_prompt();
+            self.dirty = true;
+            return;
+        }
+        if ev.ctrl && name == "e" {
+            self.open_export_save_prompt();
+            self.dirty = true;
+            return;
+        }
+
+        if name == "q" {
+            if self.game.prefs.warn {
+                self.game.open_prompt(
+                    "TuiQuit",
+                    "<h3>Save and quit?</h3>Save your bakery and close the terminal game?".into(),
+                    vec![
+                        PromptOption { label: "Cancel".into(), action: "close".into() },
+                        PromptOption { label: "Save and quit".into(), action: "quit".into() },
+                    ],
+                    false,
+                );
+                self.game.prompt_option_focus = 0;
+                self.dirty = true;
+            } else {
+                self.save_and_quit();
+            }
+            return;
+        }
+
+        if ev.ch == "?" || name == "f1" {
+            self.state.show_help = !self.state.show_help;
+            self.dirty = true;
+            return;
+        }
+
+        // Hover X / V / Z modifier click emulation (for Windows Terminal!)
+        if !ev.ctrl && !ev.alt && matches!(name.as_str(), "x" | "v" | "z") && !self.game.on_ascend {
+            let (mx, my) = (self.state.mouse.x, self.state.mouse.y);
+            if let Some(hit) = self.screen.hits.hit_test(mx, my, |r| r.on_click.is_some()).cloned() {
+                let allowed = hit.id.starts_with("product-")
+                    || hit.id.starts_with("upgrade-")
+                    || hit.id.starts_with("wrinkler-")
+                    || hit.id.starts_with("gardenTile-")
+                    || hit.id.starts_with("gardenSeedBtn-")
+                    || hit.id == "gardenToolBtn-2"
+                    || hit.id.starts_with("mktHide-");
+                if allowed {
+                    let shift = name != "v";
+                    let ctrl = name != "x";
+                    if let Some(act) = hit.on_click {
+                        self.dispatch_action(act, mx, my, shift, ctrl);
+                        self.dirty = true;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Ascension screen navigation
+        if self.game.on_ascend {
+            if name == "tab" {
+                self.dispatch_action(HitAction::AscendToggleView, 0, 0, false, false);
+            } else if name == "a" && self.state.ascend_view == "list" {
+                self.open_reincarnate_prompt();
+            } else if self.state.ascend_view == "list" {
+                match name.as_str() {
+                    "up" => self.scroll_active_panel(-1),
+                    "down" => self.scroll_active_panel(1),
+                    "pageup" => self.scroll_active_panel(-8),
+                    "pagedown" => self.scroll_active_panel(8),
+                    "home" => self.state.scroll_set("ascendList", 0),
+                    "r" => self.open_reincarnate_prompt(),
+                    _ => {}
+                }
+            } else {
+                let step = 120.0 / self.state.ascend_cam.zoom.max(0.1);
+                match name.as_str() {
+                    "left" | "a" => self.state.ascend_cam.x -= step,
+                    "right" | "d" => self.state.ascend_cam.x += step,
+                    "up" | "w" => self.state.ascend_cam.y -= step,
+                    "down" | "s" => self.state.ascend_cam.y += step,
+                    "r" => {
+                        self.state.ascend_cam.x = 0.0;
+                        self.state.ascend_cam.y = 0.0;
+                        self.state.ascend_cam.zoom = 1.0;
+                    }
+                    _ if ev.ch == "+" || ev.ch == "=" => {
+                        self.state.ascend_cam.zoom = (self.state.ascend_cam.zoom * 1.2).min(2.5);
+                    }
+                    _ if ev.ch == "-" => {
+                        self.state.ascend_cam.zoom = (self.state.ascend_cam.zoom * 0.8).max(0.35);
+                    }
+                    _ => {}
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+
+        // Scroll navigation keys
+        match name.as_str() {
+            "up" => { self.scroll_active_panel(-1); self.dirty = true; return; }
+            "down" => { self.scroll_active_panel(1); self.dirty = true; return; }
+            "pageup" => { self.scroll_active_panel(-6); self.dirty = true; return; }
+            "pagedown" => { self.scroll_active_panel(6); self.dirty = true; return; }
+            "home" => { self.scroll_active_panel(-100_000); self.dirty = true; return; }
+            "end" => { self.scroll_active_panel(100_000); self.dirty = true; return; }
+            _ => {}
+        }
+
+        if name == "tab" && self.game.on_menu == "prefs" {
+            let order = ["save", "audio", "view", "play"];
+            let idx = order.iter().position(|&s| s == self.state.options_jump).unwrap_or(0);
+            let next = if ev.shift { (idx + order.len() - 1) % order.len() } else { (idx + 1) % order.len() };
+            self.dispatch_action(HitAction::OptionsJump(order[next].to_string()), 0, 0, false, false);
+            self.dirty = true;
+            return;
+        }
+        if name == "tab" && self.game.on_menu == "stats" {
+            let order = ["overview", "upgrades", "achievs"];
+            let idx = order.iter().position(|&s| s == self.state.stats_tab).unwrap_or(0);
+            let next = if ev.shift { (idx + order.len() - 1) % order.len() } else { (idx + 1) % order.len() };
+            self.dispatch_action(HitAction::StatsTab(order[next].to_string()), 0, 0, false, false);
+            self.dirty = true;
+            return;
+        }
+
+        // Core Gameplay Hotkeys
+        match name.as_str() {
+            "space" | "enter" => {
+                if let Some(hit) = self.screen.hits.find_by_id("bigCookie") {
+                    self.click_big_cookie(hit.x + hit.w / 2, hit.y + hit.h / 2);
+                } else {
+                    let left = self.compute_layout().left;
+                    self.click_big_cookie(left.w / 2, left.h * 2 / 5);
+                }
+            }
+            "s" => self.dispatch_action(HitAction::SaveNow, 0, 0, false, false),
+            "e" => self.open_export_save_prompt(),
+            "o" => self.dispatch_action(HitAction::ShowMenu("prefs".into()), 0, 0, false, false),
+            "t" => self.dispatch_action(HitAction::ShowMenu("stats".into()), 0, 0, false, false),
+            "i" => self.dispatch_action(HitAction::ShowMenu("log".into()), 0, 0, false, false),
+            "a" => self.open_ascend_prompt(),
+            "n" => self.open_name_bakery_prompt(),
+            "g" => {
+                if let Some(sh) = self.game.shimmers.first().cloned() {
+                    let lay = self.compute_layout();
+                    self.dispatch_action(
+                        HitAction::ClickShimmer(sh.id),
+                        self.screen.width as i32 / 2,
+                        (lay.mid.h as f64 * 0.4) as i32,
+                        false,
+                        false,
+                    );
+                } else {
+                    self.game.notify(
+                        "No Golden Cookies",
+                        "No Golden Cookie, Wrath Cookie, or Reindeer is currently on screen.",
+                        [10, 14],
+                        2.0,
+                    );
+                }
+            }
+            "u" => {
+                if self.game.can_lumps() {
+                    self.game.click_lump();
+                }
+            }
+            "b" => {
+                self.game.store_bulk_button(if self.game.buy_mode == 1 { 1 } else { 0 });
+            }
+            "c" => self.state.compact_store = !self.state.compact_store,
+            "m" => {
+                if self.game.volume > 0.0 {
+                    self.state.prev_vol = self.game.volume;
+                    self.game.volume = 0.0;
+                } else {
+                    self.game.volume = if self.state.prev_vol > 0.0 { self.state.prev_vol } else { 75.0 };
+                }
+            }
+            "h" => self.state.show_help = !self.state.show_help,
+            _ => match ev.ch.as_str() {
+                "1" => self.toggle_minigame_by_index(0),
+                "2" => self.toggle_minigame_by_index(1),
+                "3" => self.toggle_minigame_by_index(2),
+                "4" => self.toggle_minigame_by_index(3),
+                _ => {}
+            },
+        }
+        self.drain_engine_events();
+        self.dirty = true;
+    }
+
+    fn handle_text_input_key(&mut self, ev: &KeyEvent, name: &str) {
+        let is_custom = self.state.custom_modal.is_some();
+        let pid = self.game.active_prompt.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+
+        match name {
+            "escape" => {
+                if is_custom {
+                    self.state.custom_modal = None;
+                } else {
+                    self.game.close_prompt();
+                }
+                return;
+            }
+            "tab" if !is_custom && pid == "GiftSend" => {
+                let next_f = if self.state.prompt_input.field == 0 { 1 } else { 0 };
+                self.dispatch_action(HitAction::GiftSendField(next_f), 0, 0, false, false);
+                return;
+            }
+            "enter" => {
+                if is_custom {
+                    self.execute_custom_modal();
+                } else {
+                    match pid.as_str() {
+                        "NameBakery" => self.dispatch_action(HitAction::NameBakeryConfirm, 0, 0, false, false),
+                        "ImportSave" => self.dispatch_action(HitAction::ImportSaveSubmit, 0, 0, false, false),
+                        "GiftSend" => self.dispatch_action(HitAction::GiftSendWrap, 0, 0, false, false),
+                        "GiftRedeem" => self.dispatch_action(HitAction::GiftRedeemSubmit, 0, 0, false, false),
+                        _ => self.dispatch_action(HitAction::PromptOption(0), 0, 0, false, false),
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if ev.ctrl && name == "v" {
+            let clip = read_from_clipboard();
+            if !clip.is_empty() {
+                let clean: String = clip.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                self.edit_active_text_insert(&clean);
+            }
+            return;
+        }
+
+        let (val_ref, cur_ref): (&mut String, &mut usize) = if let Some(ref mut m) = self.state.custom_modal {
+            (&mut m.value, &mut m.cursor)
+        } else if pid == "GiftSend" && self.state.prompt_input.field == 1 {
+            (&mut self.state.prompt_input.message, &mut self.state.prompt_input.cursor)
+        } else if pid == "GiftSend" {
+            (&mut self.state.prompt_input.amount, &mut self.state.prompt_input.cursor)
+        } else {
+            (&mut self.state.prompt_input.value, &mut self.state.prompt_input.cursor)
+        };
+
+        let char_len = val_ref.chars().count();
+        *cur_ref = (*cur_ref).min(char_len);
+        match name {
+            "backspace" => {
+                if *cur_ref > 0 {
+                    remove_char_at(val_ref, *cur_ref - 1);
+                    *cur_ref -= 1;
+                }
+            }
+            "delete" => {
+                if *cur_ref < char_len {
+                    remove_char_at(val_ref, *cur_ref);
+                }
+            }
+            "left" => *cur_ref = cur_ref.saturating_sub(1),
+            "right" => *cur_ref = (*cur_ref + 1).min(char_len),
+            "home" => *cur_ref = 0,
+            "end" => *cur_ref = char_len,
+            "a" if ev.ctrl => *cur_ref = 0,
+            "e" if ev.ctrl => *cur_ref = char_len,
+            "u" if ev.ctrl => {
+                val_ref.clear();
+                *cur_ref = 0;
+            }
+            _ if !ev.ctrl && !ev.alt && !ev.ch.is_empty() && name != "tab" => {
+                let s = ev.ch.clone();
+                self.edit_active_text_insert(&s);
+                return;
+            }
+            _ => return,
+        }
+        if !is_custom && pid == "GiftRedeem" {
+            self.validate_gift_redeem();
+        }
+    }
+}
+
+fn check_destination(paths: &AppPaths, path: &Path) -> Result<(), String> {
+    assert_safe_save_path(path, paths.steam_save_path.as_deref())?;
+    let settings = &paths.storage_path;
+    let resolve = |p: &Path| fs::canonicalize(p).or_else(|_| std::path::absolute(p));
+    let same_file = match (resolve(path), resolve(settings)) {
+        (Ok(a), Ok(b)) => a == b || (cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())),
+        _ => path == settings,
+    };
+    if same_file {
+        return Err(format!("Cannot save a bakery over preferences: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn insert_at_char(s: &mut String, cursor: &mut usize, ins: &str) {
+    let mut chars: Vec<char> = s.chars().collect();
+    let pos = (*cursor).min(chars.len());
+    let ins_chars: Vec<char> = ins.chars().collect();
+    let added = ins_chars.len();
+    chars.splice(pos..pos, ins_chars);
+    *s = chars.into_iter().collect();
+    *cursor = pos + added;
+}
+
+fn remove_char_at(s: &mut String, idx: usize) {
+    let mut chars: Vec<char> = s.chars().collect();
+    if idx < chars.len() {
+        chars.remove(idx);
+        *s = chars.into_iter().collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::input::{InputEvent, InputParser};
+    use crate::tui::richtext::{decode_entities, parse_rich_html, strip_html, RichLine};
+    use cookie_engine::data::ACHIEVEMENTS;
+    use cookie_engine::state::upgrade_id_by_name;
+
+    fn make_fresh_app(cols: usize, rows: usize, high_res: bool) -> App {
+        let opts = AppOptions {
+            fresh: true,
+            headless: true,
+            ephemeral: true,
+            no_audio: true,
+            high_res: Some(high_res),
+            cols,
+            rows,
+            ..Default::default()
+        };
+        App::new(opts).expect("fresh App::new should succeed")
+    }
+
+    #[test]
+    fn input_parser_sgr_mouse_wheel_paste_da1_kitty_and_csiu() {
+        let mut p = InputParser::new();
+
+        // SGR mouse down, up, drag, wheel up, wheel down
+        p.feed_bytes(b"\x1b[<0;15;8M\x1b[<0;15;8m\x1b[<32;20;9M\x1b[<64;10;5M\x1b[<65;10;5M");
+        let evs = p.drain_events();
+        assert_eq!(evs.len(), 5);
+        assert_eq!(
+            evs[0],
+            InputEvent::Mouse(MouseEvent {
+                kind: MouseKind::Down,
+                button: 0,
+                x: 14,
+                y: 7,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            })
+        );
+        assert!(matches!(evs[1], InputEvent::Mouse(MouseEvent { kind: MouseKind::Up, button: 0, .. })));
+        assert!(matches!(evs[2], InputEvent::Mouse(MouseEvent { kind: MouseKind::Drag, x: 19, y: 8, .. })));
+        assert!(matches!(evs[3], InputEvent::Mouse(MouseEvent { kind: MouseKind::WheelUp, .. })));
+        assert!(matches!(evs[4], InputEvent::Mouse(MouseEvent { kind: MouseKind::WheelDown, .. })));
+
+        // Bracketed paste
+        p.feed_bytes(b"\x1b[200~hello\nworld\x1b[201~");
+        let evs = p.drain_events();
+        assert_eq!(evs, vec![InputEvent::Paste("hello\nworld".into())]);
+
+        // DA1 Sixel + CSI 16t cell size + Kitty reply + Focus In/Out (ignored)
+        p.feed_bytes(b"\x1b[?62;4;22c\x1b[6;20;10t\x1b_Gi=31;OK\x1b\\\x1b[I\x1b[O");
+        let evs = p.drain_events();
+        assert_eq!(evs.len(), 3);
+        assert_eq!(
+            evs[0],
+            InputEvent::Graphics(GraphicsReport {
+                sixel: Some(true),
+                kitty: None,
+                width: None,
+                height: None,
+            })
+        );
+        assert_eq!(
+            evs[1],
+            InputEvent::Graphics(GraphicsReport {
+                sixel: None,
+                kitty: None,
+                width: Some(10),
+                height: Some(20),
+            })
+        );
+        assert_eq!(
+            evs[2],
+            InputEvent::Graphics(GraphicsReport {
+                sixel: None,
+                kitty: Some(true),
+                width: None,
+                height: None,
+            })
+        );
+
+        // CSI-u Shift+Enter & Ctrl+A, modifyOtherKeys Ctrl+S, split UTF-8 ("é")
+        p.feed_bytes(b"\x1b[13;2u\x1b[97;5u\x1b[27;5;115~");
+        p.feed_bytes(&[0xc3]);
+        p.feed_bytes(&[0xa9]);
+        let evs = p.drain_events();
+        assert_eq!(evs.len(), 4);
+        assert!(matches!(&evs[0], InputEvent::Key(k) if k.name == "enter" && k.shift));
+        assert!(matches!(&evs[1], InputEvent::Key(k) if k.name == "a" && k.ctrl));
+        assert!(matches!(&evs[2], InputEvent::Key(k) if k.name == "s" && k.ctrl));
+        assert!(matches!(&evs[3], InputEvent::Key(k) if k.ch == "é"));
+    }
+
+    #[test]
+    fn richtext_parse_entities_and_wrap() {
+        assert_eq!(decode_entities("A &amp; B &lt;3&gt; &quot;hi&quot; &#39;ok&#39;"), "A & B <3> \"hi\" 'ok'");
+        assert_eq!(strip_html("<b>Cookie</b> <i>Clicker</i> &mdash; v2.053"), "Cookie Clicker — v2.053");
+
+        let lines = parse_rich_html(
+            "<b>Pointier hats</b><div class=\"line\"></div>Wizard towers are <b>twice</b> as efficient.<q>Test quote.</q>",
+            24,
+        );
+        assert!(lines.len() >= 4);
+        assert!(lines.iter().any(|l| matches!(l, RichLine::Divider)));
+    }
+
+    #[test]
+    fn cosmetic_options_do_not_change_event_rolls_or_leave_stale_effects() {
+        let mut plain = make_fresh_app(80, 24, false);
+        let mut animated = make_fresh_app(80, 24, false);
+        plain.game.prefs.particles = false;
+        plain.game.prefs.numbers = false;
+        for app in [&mut plain, &mut animated] {
+            app.game.rng = SeedRng::from_seed("presentation");
+            app.game.now_override = Some(100_000.0);
+            app.click_big_cookie(12, 10);
+            app.click_big_cookie(12, 10);
+            assert_eq!(app.game.cookie_clicks, 1);
+        }
+        assert!(plain.state.click_particles.is_empty() && plain.state.crumb_particles.is_empty());
+        assert_eq!(animated.state.click_particles.len(), 1);
+        assert!(!animated.state.crumb_particles.is_empty());
+        animated.dispatch_action(HitAction::TogglePref("particles".into()), 0, 0, false, false);
+        assert!(animated.state.crumb_particles.is_empty() && !animated.state.click_particles.is_empty());
+        animated.dispatch_action(HitAction::TogglePref("numbers".into()), 0, 0, false, false);
+        assert!(animated.state.click_particles.is_empty());
+        animated.dispatch_action(HitAction::JukeboxRandomSound, 0, 0, false, false);
+        let spawn = |app: &mut App| {
+            app.game.spawn_shimmer("golden", "", None, false, false);
+            let s = &app.game.shimmers[0];
+            (s.x, s.y, s.wrath)
+        };
+        assert_eq!(spawn(&mut plain), spawn(&mut animated));
+    }
+
+    // Hash only visible pixels or terminal cells. Unmasked compositor storage can
+    // legitimately contain pixels left over from a previous frame.
+    fn left_scene(app: &mut App, rows: std::ops::Range<usize>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let rect = app.compute_layout().left;
+        let screen = &mut app.screen;
+        screen.clear(THEME.bg_deep, THEME.text);
+        render_left_panel(screen, &mut app.state, &app.game, &mut app.sprites, rect);
+        screen.end_frame();
+        let mut hash = DefaultHasher::new();
+        for row in rows {
+            for x in 0..rect.w as usize {
+                let i = row * screen.width + x;
+                if let Some(p) = screen.pixels.as_ref().filter(|p| p.mask[i] != 0) {
+                    p.colors[i * p.size..(i + 1) * p.size].hash(&mut hash);
+                } else {
+                    (screen.codes[i], screen.fg[i], screen.bg[i]).hash(&mut hash);
+                }
+            }
+        }
+        hash.finish()
+    }
+
+    #[test]
+    fn selectable_backgrounds_and_milks_reach_both_renderers() {
+        use crate::ui::overlays::choice_selector_items;
+        use cookie_engine::data::{ALL_BGS, ALL_MILKS};
+        for high in [false, true] {
+            let mut app = make_fresh_app(80, 36, high);
+            app.game.prefs.fancy = false;
+            app.game.prefs.wobbly = false;
+            app.game.prefs.particles = false;
+            app.game.achievements_owned = 600;
+            app.game.calculate_gains();
+            app.game.milk_hd = app.game.milk_h;
+            let baseline = left_scene(&mut app, 0..36);
+            for (selector, count) in [("Background selector", ALL_BGS.len()), ("Milk selector", ALL_MILKS.len())] {
+                let uid = upgrade_id_by_name(selector).unwrap();
+                let mut frames = std::collections::HashSet::new();
+                for (id, name) in choice_selector_items(&app.game, uid).into_iter().skip(1) {
+                    app.dispatch_action(HitAction::ChoicePick(uid, id), 0, 0, false, false);
+                    assert!(frames.insert(left_scene(&mut app, 0..36)), "duplicate {name}, high={high}");
+                }
+                assert_eq!(frames.len(), count - 1);
+                app.dispatch_action(HitAction::ChoicePick(uid, 0), 0, 0, false, false);
+                assert_eq!(left_scene(&mut app, 0..36), baseline);
+                println!("high={high}: {} distinct {selector} frames", frames.len());
+            }
+            app.game.bg_type = 8;
+            let scary = left_scene(&mut app, 0..36);
+            assert_ne!(scary, baseline);
+            app.dispatch_action(HitAction::TogglePref("notScary".into()), 0, 0, false, false);
+            assert_eq!(left_scene(&mut app, 0..36), baseline);
+            app.game.bg_type = 2;
+            app.game.milk_type = 11;
+            app.game.ascension_mode = 1;
+            assert_eq!(left_scene(&mut app, 0..36), baseline);
+        }
+    }
+
+    #[test]
+    fn milk_rises_over_ticks_moves_and_disappears_when_disabled() {
+        for high in [false, true] {
+            let mut app = make_fresh_app(80, 36, high);
+            app.game.prefs.fancy = false;
+            app.game.prefs.particles = false;
+            let dry = left_scene(&mut app, 26..31);
+            app.game.achievements_owned = 25;
+            app.tick_logic();
+            assert_eq!(left_scene(&mut app, 26..31), dry);
+            for _ in 0..150 { app.tick_logic(); }
+            assert_ne!(left_scene(&mut app, 26..31), dry);
+            let settled = left_scene(&mut app, 20..33);
+            assert_eq!(left_scene(&mut app, 20..33), settled);
+            app.game.t += 24;
+            assert_ne!(left_scene(&mut app, 20..33), settled);
+            app.dispatch_action(HitAction::TogglePref("milk".into()), 0, 0, false, false);
+            assert_eq!(left_scene(&mut app, 26..31), dry);
+            app.game.hard_reset_execute();
+            assert_eq!(app.game.milk_hd, 0.0);
+        }
+
+        // Regression test: scrolling milk tiles must never open a 1px vertical seam
+        // across odd/even ticks (previously `(-X.5).round()` vs `(+Y.5).round()` left a 1px slit).
+        let mut app = make_fresh_app(100, 36, true);
+        app.game.prefs.fancy = false;
+        app.game.prefs.particles = false;
+        app.game.achievements_owned = 100; // Plain/Chocolate milk tall enough to span several rows
+        app.game.milk_progress = 4.0;
+        app.game.milk_hd = 0.35;
+        let sample_row = 30usize; // Deep inside the solid milk band, above bottom badges
+        let left_cols = app.compute_layout().left.w as usize;
+        for tick in 0..32u64 {
+            app.game.t = tick;
+            app.render_to_buffer();
+            let (pw, _ph, rgba) = app.screen.render_to_rgba();
+            let cw = app.screen.pixels.as_ref().unwrap().cw;
+            let ch = app.screen.pixels.as_ref().unwrap().ch;
+            let py = sample_row * ch + ch / 2;
+            let max_px = (left_cols * cw).min(pw).saturating_sub(2);
+            // Check horizontal continuity across the entire left-panel milk interior:
+            // no single pixel column may suddenly drop to the blue wallpaper behind the milk.
+            for px in 4..max_px {
+                let i = (py * pw + px) * 4;
+                let l = (py * pw + px - 1) * 4;
+                let r = (py * pw + px + 1) * 4;
+                let avg_b = (rgba[l + 2] as i32 + rgba[r + 2] as i32) / 2;
+                let avg_r = (rgba[l] as i32 + rgba[r] as i32) / 2;
+                let spike = (rgba[i] as i32 - avg_r).abs() + (rgba[i + 2] as i32 - avg_b).abs();
+                assert!(
+                    spike < 40,
+                    "vertical milk seam detected at tick={tick}, px={px}: left=({},{},{}), mid=({},{},{}), right=({},{},{})",
+                    rgba[l], rgba[l + 1], rgba[l + 2],
+                    rgba[i], rgba[i + 1], rgba[i + 2],
+                    rgba[r], rgba[r + 1], rgba[r + 2],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn faded_events_do_not_intercept_clicks_and_moving_events_follow_the_frame() {
+        for (high, minimal) in [(false, false), (true, false), (true, true)] {
+            let mut app = make_fresh_app(80, 24, high);
+            if minimal { app.toggle_display(); }
+            let id = app.game.spawn_shimmer("golden", "frenzy", Some(false), false, false);
+            let key = format!("shimmer-{id}");
+            app.game.shimmers[0].opacity = 0.01;
+            app.render_to_buffer();
+            assert!(app.screen.hits.find_by_id(&key).is_none());
+            let event = &mut app.game.shimmers[0];
+            event.life *= 0.5;
+            event.opacity = 1.0;
+            app.render_to_buffer();
+            let hit = app.screen.hits.find_by_id(&key).unwrap();
+            app.handle_mouse(mouse(MouseKind::Down, hit.x + hit.w / 2, hit.y + hit.h / 2));
+            assert_eq!(app.game.golden_clicks, 1);
+            assert!(app.game.has_buff("Frenzy").is_some());
+            let id = app.game.spawn_shimmer("reindeer", "", None, false, false);
+            let key = format!("shimmer-{id}");
+            app.render_to_buffer();
+            let before = app.screen.hits.find_by_id(&key).unwrap().x;
+            app.game.shimmers[0].life *= 0.5;
+            app.render_to_buffer();
+            let hit = app.screen.hits.find_by_id(&key).unwrap();
+            assert!(hit.x > before + 20);
+            app.handle_mouse(mouse(MouseKind::Down, hit.x + hit.w / 2, hit.y + hit.h / 2));
+            assert!(app.game.shimmers.is_empty());
+        }
+    }
+
+    #[test]
+    fn fresh_gameplay_clicks_particles_store_and_wizard_tower_upgrade() {
+        let mut app = make_fresh_app(140, 40, true);
+        app.render_to_buffer();
+
+        // Click Big Cookie via keyboard Space + mouse click
+        app.click_big_cookie(15, 18);
+        assert!(app.game.cookies >= 1.0);
+        assert_eq!(app.game.cookie_clicks, 1);
+        assert!(!app.state.click_particles.is_empty());
+        assert!(!app.state.crumb_particles.is_empty());
+
+        // Grant cookies, buy Cursor, Grandma, Wizard tower (bid=7) with 1, Ctrl=10, Shift=100, Right-Click sell
+        app.game.earn(1e12);
+        app.dispatch_action(HitAction::BuyBuilding(0), 0, 0, false, false);
+        assert_eq!(app.game.buildings[0].amount, 1);
+        app.dispatch_action(HitAction::BuyBuilding(0), 0, 0, false, true); // Ctrl = 10
+        assert_eq!(app.game.buildings[0].amount, 11);
+        app.dispatch_action(HitAction::BuyBuilding(7), 0, 0, false, true); // 10 Wizard towers
+        assert_eq!(app.game.buildings[7].amount, 10);
+        app.dispatch_action(HitAction::SellBuilding(7), 0, 0, false, false); // Right-click sell 1
+        assert_eq!(app.game.buildings[7].amount, 9);
+
+        // Specifically verify clicking a Wizard tower upgrade ("Pointier hats") works cleanly!
+        let wiz_uid = upgrade_id_by_name("Pointier hats").expect("Pointier hats upgrade exists");
+        app.game.unlock("Pointier hats");
+        app.game.rebuild_upgrades();
+        let before_owned = app.game.upgrades_owned;
+        app.dispatch_action(HitAction::ClickUpgradeStore(wiz_uid), 0, 0, false, false);
+        assert!(app.game.has("Pointier hats"), "Wizard tower upgrade should be purchased cleanly");
+        assert_eq!(app.game.upgrades_owned, before_owned + 1);
+
+        // Test Vaulting with Inspired checklist + Shift+Click
+        let insp_uid = upgrade_id_by_name("Inspired checklist").expect("Inspired checklist exists");
+        app.game.earn_upgrade(insp_uid);
+        let beard_uid = upgrade_id_by_name("Beardlier beards").expect("Beardlier beards exists");
+        app.game.unlock("Beardlier beards");
+        app.dispatch_action(HitAction::ClickUpgradeStore(beard_uid), 0, 0, true, false);
+        assert!(app.game.is_vaulted(beard_uid), "Shift+click should vault upgrade");
+        app.dispatch_action(HitAction::ClickUpgradeStore(beard_uid), 0, 0, true, false);
+        assert!(!app.game.is_vaulted(beard_uid), "Second Shift+click should unvault upgrade");
+
+        // Test Choice Selector toggle upgrades (Milk selector, Jukebox)
+        let juke_uid = upgrade_id_by_name("Jukebox").expect("Jukebox exists");
+        app.dispatch_action(HitAction::ClickUpgradeStore(juke_uid), 0, 0, false, false);
+        assert_eq!(app.game.choice_selector_on, juke_uid as i32);
+        app.render_to_buffer();
+        app.dispatch_action(HitAction::ClickUpgradeStore(juke_uid), 0, 0, false, false);
+        assert_eq!(app.game.choice_selector_on, -1);
+    }
+
+    #[test]
+    fn menus_secret_achievements_bakery_rename_and_open_sesame() {
+        let mut app = make_fresh_app(140, 40, true);
+
+        // Options menu & pref toggle & volume slider
+        app.dispatch_action(HitAction::ShowMenu("prefs".into()), 0, 0, false, false);
+        assert_eq!(app.game.on_menu, "prefs");
+        let prev_fancy = app.game.prefs.fancy;
+        app.dispatch_action(HitAction::TogglePref("fancy".into()), 0, 0, false, false);
+        assert_ne!(app.game.prefs.fancy, prev_fancy);
+        app.dispatch_action(HitAction::AdjustVolume(-15), 0, 0, false, false);
+        app.render_to_buffer();
+
+        // Stats tabs & secret achievement "Here you go"
+        app.dispatch_action(HitAction::ShowMenu("stats".into()), 0, 0, false, false);
+        app.dispatch_action(HitAction::StatsTab("achievs".into()), 0, 0, false, false);
+        let hyg = ACHIEVEMENTS.iter().position(|a| a.name == "Here you go").expect("Here you go");
+        app.dispatch_action(HitAction::ClickAchievCrate(hyg), 0, 0, false, false);
+        assert!(app.game.has_achiev("Here you go"));
+        app.render_to_buffer();
+
+        // Info menu & secret achievement "Olden days"
+        app.dispatch_action(HitAction::ShowMenu("log".into()), 0, 0, false, false);
+        app.dispatch_action(HitAction::WinOldenDays, 0, 0, false, false);
+        assert!(app.game.has_achiev("Olden days"));
+        app.render_to_buffer();
+
+        // Tiny cookie, Tabloid addiction (50 clicks), & Stifling the press (narrow window <= 850px)
+        app.dispatch_action(HitAction::ClickTinyCookie, 0, 0, false, false);
+        assert!(app.game.has_achiev("Tiny cookie"));
+        app.game.window_w = 800.0;
+        for _ in 0..55 {
+            app.dispatch_action(HitAction::ClickTicker, 0, 0, false, false);
+        }
+        assert!(app.game.has_achiev("Stifling the press"));
+        assert!(app.game.has_achiev("Tabloid addiction"));
+
+        // Bakery rename to "saysopensesame" activates Open Sesame dev panel
+        app.open_name_bakery_prompt();
+        app.render_to_buffer();
+        app.state.prompt_input.value = "Ethan saysopensesame".into();
+        app.dispatch_action(HitAction::NameBakeryConfirm, 0, 0, false, false);
+        assert!(app.game.sesame, "Bakery name containing 'saysopensesame' should enable Open Sesame");
+        app.render_to_buffer();
+    }
+
+    #[test]
+    fn shimmers_wrinklers_gifts_and_sleep_mode() {
+        let mut app = make_fresh_app(140, 40, true);
+        app.game.earn(1e9);
+
+        // Spawn & click Golden Cookie
+        let sid = app.game.spawn_shimmer("golden", "frenzy", Some(false), false, false);
+        app.render_to_buffer();
+        app.dispatch_action(HitAction::ClickShimmer(sid), 50, 15, false, false);
+        assert_eq!(app.game.golden_clicks, 1);
+        assert!(app.game.shimmers.is_empty());
+
+        // Spawn & pop a Wrinkler
+        app.game.elder_wrath = 1;
+        app.game.wrinklers[0].phase = 2;
+        app.game.wrinklers[0].sucked = 5000.0;
+        app.game.wrinklers[0].hp = 1.0;
+        let before = app.game.cookies;
+        app.dispatch_action(HitAction::ClickWrinkler(0), 20, 20, false, false);
+        assert!(app.game.cookies > before);
+
+        // Wrapping paper: wrap -> decode -> clear cooldown -> redeem
+        let wrap_uid = upgrade_id_by_name("Wrapping paper").expect("Wrapping paper exists");
+        app.game.earn_upgrade(wrap_uid);
+        let code = app.game.wrap_gift(500, "Have some cookies!", 0).expect("wrap_gift");
+        let decoded = app.game.decode_gift_code(&code).expect("decode_gift_code");
+        assert_eq!(decoded.cookies, 500);
+        assert_eq!(decoded.message, "Have some cookies!");
+        app.game.buffs.clear();
+        let redeemed = app.game.redeem_gift(&code).expect("redeem_gift");
+        assert_eq!(redeemed.cookies, 500);
+        assert!(app.game.has_achiev("No time like the present"));
+
+        // Sleep mode overlay & Enter to resume
+        app.game.timedout = true;
+        app.render_to_buffer();
+        app.handle_key(KeyEvent {
+            name: "enter".into(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+            ch: String::new(),
+        });
+        assert!(!app.game.timedout);
+    }
+
+    #[test]
+    fn all_four_minigames_interactive_flows() {
+        let mut app = make_fresh_app(140, 40, true);
+        app.game.earn(1e15);
+        for bid in 0..8 {
+            app.game.get_free_building(bid, 50);
+            app.game.buildings[bid].level = 5;
+        }
+        app.game.gain_lumps(10.0);
+        app.game.calculate_gains();
+        for _ in 0..10 {
+            app.tick_logic();
+        }
+
+        // 1. Garden: select Baker's wheat (0), plant at (1,1), switch soil, freeze, harvest all
+        app.state.open_minigame = Some("Farm".into());
+        app.dispatch_action(HitAction::GardenClickSeed(0), 0, 0, false, false);
+        assert_eq!(app.game.garden.seed_selected, 0);
+        app.dispatch_action(HitAction::GardenClickTile(1, 1), 0, 0, false, false);
+        assert_eq!(app.game.garden_get_tile(1, 1)[0], 1);
+        app.dispatch_action(HitAction::GardenSwitchSoil(1), 0, 0, false, false);
+        app.dispatch_action(HitAction::GardenToggleFreeze, 0, 0, false, false);
+        assert!(app.game.garden.freeze);
+        app.render_to_buffer();
+        app.dispatch_action(HitAction::GardenHarvestAll, 0, 0, true, true);
+
+        // 2. Stock Market: toggle chart, buy stock, advance 1 market tick, sell stock, buy broker, hide/solo
+        app.state.open_minigame = Some("Bank".into());
+        app.dispatch_action(HitAction::MarketChartMode, 0, 0, false, false);
+        app.dispatch_action(HitAction::MarketTrade(0, 5), 0, 0, false, false);
+        assert_eq!(app.game.market.goods[0].stock, 5);
+        // Authentic Cookie Clicker rule: cannot sell on the exact same market tick you bought (`last == 1`)
+        app.dispatch_action(HitAction::MarketTrade(0, -2), 0, 0, false, false);
+        assert_eq!(app.game.market.goods[0].stock, 5);
+        app.game.market_tick();
+        app.dispatch_action(HitAction::MarketTrade(0, -2), 0, 0, false, false);
+        assert_eq!(app.game.market.goods[0].stock, 3);
+        app.dispatch_action(HitAction::MarketBuyBroker, 0, 0, false, false);
+        assert!(app.game.market.brokers >= 1);
+        app.dispatch_action(HitAction::MarketToggleHide(0), 0, 0, true, false); // Solo CRL
+        assert!(!app.game.market.goods[0].hidden);
+        assert!(app.game.market.goods[1].hidden);
+        app.dispatch_action(HitAction::MarketShowAll, 0, 0, false, false);
+        assert!(!app.game.market.goods[1].hidden);
+        app.render_to_buffer();
+
+        // 3. Pantheon: select god 0 -> click slot 0 -> unslot
+        app.state.open_minigame = Some("Temple".into());
+        app.dispatch_action(HitAction::PantheonClickGod(0), 0, 0, false, false);
+        app.dispatch_action(HitAction::PantheonClickSlot(0), 0, 0, false, false);
+        assert_eq!(app.game.pantheon.slot[0], 0);
+        app.render_to_buffer();
+        app.dispatch_action(HitAction::PantheonUnslot(0), 0, 0, false, false);
+        assert_eq!(app.game.pantheon.slot[0], -1);
+
+        // 4. Grimoire: cast Conjure Baked Goods (0) and Gambler's Fever Dream (6) + tick 35 frames
+        app.state.open_minigame = Some("Wizard tower".into());
+        app.game.grimoire.magic = app.game.grimoire.magic_m;
+        let cast_before = app.game.grimoire.spells_cast;
+        app.dispatch_action(HitAction::GrimoireCastSpell(0), 0, 0, false, false);
+        assert!(app.game.grimoire.spells_cast > cast_before);
+        app.game.grimoire.magic = app.game.grimoire.magic_m;
+        app.dispatch_action(HitAction::GrimoireCastSpell(6), 0, 0, false, false);
+        for _ in 0..35 {
+            app.tick_logic();
+        }
+        assert!(app.game.grimoire.pending_gambler_spell.is_none(), "Gambler delayed cast should resolve within 35 ticks");
+        app.render_to_buffer();
+    }
+
+    #[test]
+    fn ascension_constellation_pan_zoom_and_reincarnate() {
+        let mut app = make_fresh_app(140, 40, true);
+        app.game.earn(1e15);
+        app.game.on_ascend = true;
+        app.game.build_ascend_tree();
+        app.render_to_buffer();
+
+        let prev_zoom = app.state.ascend_cam.zoom;
+        app.dispatch_action(HitAction::AscendZoom(1.2), 0, 0, false, false);
+        assert!(app.state.ascend_cam.zoom > prev_zoom);
+        app.dispatch_action(HitAction::AscendRefocus, 0, 0, false, false);
+        assert_eq!(app.state.ascend_cam.zoom, 1.0);
+
+        app.dispatch_action(HitAction::AscendReincarnate, 0, 0, false, false);
+        // Confirm reincarnate prompt (Option 0 = Yes)
+        app.dispatch_action(HitAction::PromptOption(0), 0, 0, false, false);
+        assert!(!app.game.on_ascend);
+        app.render_to_buffer();
+    }
+
+    #[test]
+    fn startup_refuses_invalid_profiles_and_preserves_import_sources() {
+        let dir = std::env::temp_dir().join(format!("cookie-profile-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        let steam = dir.join("save.cki");
+        let local = dir.join("save.txt");
+        let paths = AppPaths {
+            custom_assets_dir: None,
+            steam_save_path: Some(steam.clone()),
+            tui_data_dir: dir.clone(),
+            default_save_path: local.clone(),
+            storage_path: dir.join("storage.json"),
+        };
+        let mut opts = AppOptions { headless: true, ..Default::default() };
+        let mut original = GameState::new();
+        original.bakery_name = "Test bakery".into();
+        original.earn(1e30);
+        // Use a purchase so its building achievements are awarded before export.
+        assert_eq!(original.buy_building(19, Some(5)), 5);
+        original.earn_upgrade(0);
+        original.win_id(0);
+        original.calculate_gains();
+        let exported = original.write_save(1);
+        fs::write(&steam, &exported).unwrap();
+        fs::write(&local, "damaged").unwrap();
+        assert!(App::with_paths(opts.clone(), paths.clone()).is_err());
+        opts.import_save_file = Some(dir.join("missing.txt"));
+        assert!(App::with_paths(opts.clone(), paths.clone()).is_err());
+        opts.import_save_file = Some(local.clone());
+        assert!(App::with_paths(opts.clone(), paths.clone()).is_err());
+        assert_eq!(fs::read_to_string(&local).unwrap(), "damaged");
+        assert!(!paths.storage_path.exists());
+
+        opts.import_save_file = None;
+        opts.import_steam = true;
+        let mut app = App::with_paths(opts.clone(), paths.clone()).unwrap();
+        assert_eq!(app.game.bakery_name, original.bakery_name);
+        assert_eq!(app.game.buildings[19].amount, 5);
+        assert_eq!(app.game.upgrades_owned, original.upgrades_owned);
+        assert_eq!(app.game.achievements_owned, original.achievements_owned);
+        assert!(app.game.cookies_ps > 0.0);
+        assert!(app.save_to_file(&steam).is_err());
+        assert!(app.save_to_file(&paths.storage_path).is_err());
+        assert!(app.save_now());
+        assert_eq!(fs::read_to_string(&steam).unwrap(), exported);
+        opts.import_steam = false;
+        let mut resumed = App::with_paths(opts, paths).unwrap();
+        assert_eq!(resumed.game.bakery_name, app.game.bakery_name);
+        assert_eq!(resumed.game.upgrades_owned, app.game.upgrades_owned);
+        assert_eq!(resumed.game.achievements_owned, app.game.achievements_owned);
+        resumed.save_path = local.join("cannot-write-here");
+        resumed.handle_key(KeyEvent {
+            name: "c".into(), ctrl: true, shift: false, alt: false, ch: String::new(),
+        });
+        assert!(!resumed.quit_requested, "a failed save must leave the game open");
+        assert!(resumed.game.notes.iter().any(|note| note.title == "Save Error"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn mouse(kind: MouseKind, x: i32, y: i32) -> MouseEvent {
+        MouseEvent { kind, x, y, button: 0, shift: false, alt: false, ctrl: false }
+    }
+
+    fn target(app: &App, id: &str) -> (i32, i32) {
+        let hit = app.screen.hits.find_by_id(id).unwrap_or_else(|| panic!("missing {id}"));
+        (hit.x + hit.w / 2, hit.y + hit.h / 2)
+    }
+
+    #[test]
+    fn minimal_keeps_hover_and_purchases_after_reflow_and_restores_full() {
+        let mut app = make_fresh_app(120, 36, true);
+        app.game.earn(1e15);
+        app.game.refresh_store();
+        for id in 0..35 { app.game.unlock_id(id); }
+        app.game.rebuild_upgrades();
+        app.game.notes.clear();
+        app.render_to_buffer();
+        app.screen.render_diff();
+        app.handle_key(KeyEvent { name: "f7".into(), ch: String::new(), ctrl: false, shift: false, alt: false });
+        app.handle_graphics_report(GraphicsReport { sixel: Some(true), width: Some(9), height: Some(19), ..Default::default() });
+        app.state.upgrades_expanded = true;
+        for (cols, rows, compact) in [(75, 18, false), (80, 24, true), (140, 40, false)] {
+            app.handle_resize(cols, rows);
+            app.state.compact_store = compact;
+            app.render_to_buffer();
+            let out = app.screen.render_diff();
+            assert!(app.screen.pixels.is_none() && out.contains("Cursor"));
+            let (x, y) = target(&app, "product-0");
+            app.handle_mouse(mouse(MouseKind::Move, x, y));
+            app.render_to_buffer();
+            let tip = app.state.tooltip_rect.expect("building tooltip");
+            assert!(!tip.contains(x, y));
+            let before = app.game.buildings[0].amount;
+            app.handle_mouse(MouseEvent { ctrl: true, ..mouse(MouseKind::Down, x, y) });
+            assert_eq!(app.game.buildings[0].amount, before + 10);
+            app.handle_mouse(MouseEvent { button: 2, ..mouse(MouseKind::Down, x, y) });
+            assert_eq!(app.game.buildings[0].amount, before + 9);
+            app.game.notes.clear();
+        }
+        let (x, y) = target(&app, "bigCookie");
+        app.handle_mouse(mouse(MouseKind::Down, x, y));
+        assert_eq!(app.game.cookie_clicks, 1);
+        let (x, y) = target(&app, "navPrefs");
+        app.handle_mouse(mouse(MouseKind::Down, x, y));
+        app.render_to_buffer();
+        let (x, y) = target(&app, "optionsSection-view");
+        app.handle_mouse(mouse(MouseKind::Down, x, y));
+        app.render_to_buffer();
+        let (x, y) = target(&app, "displayToggle");
+        app.handle_mouse(mouse(MouseKind::Down, x, y));
+        app.render_to_buffer();
+        assert!(app.screen.pixels.is_some());
+        assert_eq!(app.game.on_menu, "prefs");
+        assert_eq!(app.game.cookie_clicks, 1);
+        assert_eq!(app.game.buildings[0].amount, 27);
+    }
+
+    #[test]
+    fn minimal_crowded_bakery_keeps_individual_wrinklers_and_special_tabs_clickable() {
+        for (cols, rows) in [(75, 18), (80, 24)] {
+            let mut app = make_fresh_app(cols, rows, false);
+            app.toggle_display();
+            app.game.elder_wrath = 3;
+            app.game.special_tabs = vec!["santa".into(), "dragon".into()];
+            app.game.dragon_level = cookie_engine::data::DRAGON_LEVELS.len() - 1;
+            app.game.gain_buff("frenzy", 77.0, 7.0, 0.0, 0.0);
+            app.game.gain_buff("click frenzy", 13.0, 777.0, 0.0, 0.0);
+            for wrinkler in &mut app.game.wrinklers {
+                wrinkler.phase = 2;
+                wrinkler.close = 1.0;
+            }
+            app.game.notes.clear();
+            app.render_to_buffer();
+            for id in 0..app.game.wrinklers.len() {
+                let hit = app.screen.hits.regions.iter().find(|r| matches!(r.on_click, Some(HitAction::ClickWrinkler(i)) if i == id)).unwrap();
+                app.handle_mouse(mouse(MouseKind::Down, hit.x + hit.w / 2, hit.y + hit.h / 2));
+                assert_eq!(app.game.wrinklers[id].clicks, 1);
+            }
+            for tab in ["dragon", "santa"] {
+                let hit = app.screen.hits.regions.iter().find(|r| matches!(&r.on_click, Some(HitAction::ToggleSpecialTab(t)) if t == tab)).unwrap();
+                app.handle_mouse(mouse(MouseKind::Down, hit.x, hit.y));
+                assert_eq!(app.game.special_tab, tab);
+                app.render_to_buffer();
+                let close = app.screen.hits.regions.iter().find(|r| matches!(r.on_click, Some(HitAction::CloseSpecialTab))).unwrap();
+                app.handle_mouse(mouse(MouseKind::Down, close.x, close.y));
+                assert!(app.game.special_tab.is_empty());
+                app.render_to_buffer();
+            }
+        }
+    }
+
+    #[test]
+    fn shrink_restore_discards_stale_hits_and_keeps_viewport_coordinates() {
+        let mut app = make_fresh_app(92, 70, true);
+        app.game.spawn_shimmer("golden", "frenzy", Some(false), false, false);
+        app.game.shimmers[0].x = 460.0;
+        app.game.shimmers[0].y = 700.0;
+        app.game.shimmers[0].opacity = 1.0;
+        app.render_to_buffer();
+        assert!(app.screen.render_diff().contains("\x1b[2J"));
+        let hit = app.screen.hits.find_by_id("bigCookie").unwrap();
+        let center = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+        assert!(hit.w >= app.compute_layout().left.w - 2 && center.1 < 32);
+        app.state.mouse.down = true;
+        app.state.ascend_pending_node = Some(("node".into(), 0));
+        for (cols, rows) in [(12, 6), (1, 1), (74, 40), (120, 17)] {
+            app.handle_resize(cols, rows);
+            assert!(app.screen.hits.regions.is_empty());
+            assert!(!app.state.mouse.down && app.state.ascend_pending_node.is_none());
+            app.render_to_buffer();
+            assert_eq!((app.screen.width, app.screen.height), (cols, rows));
+            assert!(app.screen.render_diff().contains("\x1b[2J"));
+            let before_clicks = app.game.cookie_clicks;
+            let on_live_cookie = app
+                .screen
+                .hits
+                .find_by_id("bigCookie")
+                .is_some_and(|h| center.0 >= h.x && center.0 < h.x + h.w && center.1 >= h.y && center.1 < h.y + h.h);
+            app.handle_mouse(mouse(MouseKind::Down, center.0, center.1));
+            assert_eq!(app.game.cookie_clicks, before_clicks + u64::from(on_live_cookie));
+        }
+        let clicks_before_restore = app.game.cookie_clicks;
+        app.handle_resize(92, 70);
+        app.handle_mouse(mouse(MouseKind::Down, center.0, center.1));
+        assert_eq!(app.game.cookie_clicks, clicks_before_restore + 1);
+        assert!(app.screen.render_diff().contains("\x1b[2J"));
+        app.handle_graphics_report(GraphicsReport { width: Some(8), height: Some(20), ..Default::default() });
+        assert_eq!((app.game.window_w, app.game.window_h), (736.0, 1400.0));
+        assert!((app.game.shimmers[0].x - 368.0).abs() < 0.001);
+        assert!((app.game.shimmers[0].y - 700.0).abs() < 0.001);
+        app.handle_mouse(mouse(MouseKind::Down, 1, 1));
+        assert_eq!((app.game.mouse_x, app.game.mouse_y), (12.0, 30.0));
+        app.toggle_resolution();
+        app.render_to_buffer();
+        let cookie = app.screen.hits.find_by_id("bigCookie").unwrap();
+        assert!((cookie.w * 8 - cookie.h * 20).abs() <= 10);
+        app.toggle_resolution();
+        app.handle_graphics_report(GraphicsReport { width: Some(65), ..Default::default() });
+        assert!(app.screen.pixels.is_none());
+        app.render_to_buffer();
+        assert!(app.screen.render_diff().contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn store_and_stats_crates_stay_square_and_clickable_after_reflow() {
+        let mut app = make_fresh_app(90, 70, true);
+        app.game.earn(1e20);
+        app.game.earn_upgrade(0);
+        for id in 1..35 {
+            app.game.unlock_id(id);
+        }
+        app.game.rebuild_upgrades();
+        app.game.store_bulk_button(1);
+        app.game.notes.clear();
+        for (cols, rows, cw, ch) in [(90, 70, 10, 20), (75, 18, 8, 20), (125, 32, 12, 18), (80, 24, 9, 18)] {
+            app.handle_resize(cols, rows);
+            app.handle_graphics_report(GraphicsReport { width: Some(cw), height: Some(ch), ..Default::default() });
+            app.state.upgrades_expanded = true;
+            app.game.on_menu = "stats".into();
+            for tab in ["upgrades", "achievs"] {
+                app.state.stats_tab = tab.into();
+                app.render_to_buffer();
+                let hits = &app.screen.hits;
+                let shelf = hits.regions.iter().find(|r| r.id.starts_with("upgrade-store-")).unwrap();
+                let tile = hits.regions.iter().find(|r| r.id.starts_with("crate-")).unwrap();
+                assert_eq!((tile.w, tile.h), (shelf.w, shelf.h));
+                assert!((shelf.w * cw as i32 - shelf.h * ch as i32).abs() <= cw as i32 / 2);
+                let controls = hits.find_by_id("storeBulk-All").unwrap();
+                let product = hits.find_by_id("product-0").unwrap();
+                assert!(product.y > controls.y && product.y + product.h <= rows as i32);
+                for r in hits.regions.iter().filter(|r| r.id.starts_with("upgrade-store-") || r.id.starts_with("crate-")) {
+                    assert_eq!((r.w, r.h), (tile.w, tile.h), "partially visible {}", r.id);
+                    let target = hits.hit_test(r.x + r.w / 2, r.y + r.h / 2, |hit| hit.on_click.is_some()).unwrap();
+                    assert_eq!(target.id, r.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resized_minigames_keep_controls_inside_the_center_pane() {
+        let mut app = make_fresh_app(75, 18, false);
+        for bid in 0..20 {
+            app.game.get_free_building(bid, 15);
+            app.game.buildings[bid].level = 10;
+        }
+        app.game.garden.unlocked_seeds.fill(true);
+        for good in &mut app.game.market.goods {
+            good.active = true;
+        }
+        app.game.market.office_level = 5;
+        app.game.notes.clear();
+        app.state.save_path_display = "測試/é/".repeat(25);
+        for (cols, rows, minimal) in [
+            (75, 18, false), (80, 24, false), (92, 70, false), (212, 32, false), (75, 18, false),
+            (75, 18, true), (80, 24, true), (92, 70, true), (212, 32, true), (75, 18, true),
+        ] {
+            if app.screen.minimal != minimal { app.toggle_display(); }
+            app.handle_resize(cols, rows);
+            let mid = app.compute_layout().mid;
+            assert!(mid.w >= 24);
+            for (name, target) in [("Farm", "gardenTile-5-5"), ("Bank", "mktAct-0--10000"),
+                                   ("Temple", "pantheonSlot-2"), ("Wizard tower", "grimoireSpellBtn-0")] {
+                app.state.open_minigame = Some(name.into());
+                app.state.scroll_set("market", 0);
+                app.render_to_buffer();
+                for id in ["mgClose", "mgExpand", target] {
+                    let region = app.screen.hits.find_by_id(id).unwrap_or_else(|| panic!("missing {id} at {cols}x{rows}"));
+                    assert!(mid.contains(region.x, region.y) && mid.contains(region.x + region.w - 1, region.y + region.h - 1));
+                }
+                if name == "Bank" && cols == 75 {
+                    let hit = app.screen.hits.find_by_id("marketScroll").unwrap();
+                    app.handle_mouse(mouse(MouseKind::WheelDown, hit.x, hit.y));
+                    app.render_to_buffer();
+                    assert!(app.screen.hits.find_by_id("mktAct-1--10000").is_some());
+                }
+                if name == "Farm" {
+                    assert_eq!(app.screen.hits.regions.iter().filter(|r| r.id.starts_with("gardenTile-")).count(), 36);
+                }
+            }
+            app.state.open_minigame = None;
+            app.game.on_menu = "prefs".into();
+            app.render_to_buffer();
+            assert!(app.screen.hits.find_by_id("optionsScrollArea").is_some());
+            app.game.on_menu.clear();
+        }
+    }
+
+    #[test]
+    fn responsive_layout_sixel_halfblock_and_minimal_rendering() {
+        for &(cols, rows) in &[(75usize, 18usize), (80, 24), (120, 36), (180, 50)] {
+            for (high_res, minimal) in [(true, false), (false, false), (true, true)] {
+                let mut app = make_fresh_app(cols, rows, high_res);
+                if minimal { app.toggle_display(); }
+                app.game.earn(1e12);
+                for bid in 0..8 {
+                    app.game.get_free_building(bid, 15);
+                }
+                for bid in [2, 5, 6, 7] {
+                    app.game.buildings[bid].level = 2;
+                }
+                app.game.calculate_gains();
+
+                // Main, Options, Stats, Info, Help, Ascension
+                for menu in ["", "prefs", "stats", "log"] {
+                    app.game.on_menu = menu.into();
+                    app.render_to_buffer();
+                    let out = app.screen.render_diff();
+                    assert!(!out.is_empty(), "render_diff should emit bytes for {cols}x{rows} high_res={high_res} menu={menu}");
+                }
+                app.game.on_menu.clear();
+                app.state.show_help = true;
+                app.render_to_buffer();
+                assert!(!app.screen.render_diff().is_empty());
+                app.state.show_help = false;
+
+                app.game.on_ascend = true;
+                app.game.build_ascend_tree();
+                app.render_to_buffer();
+                assert!(!app.screen.render_diff().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn resizable_tiny_windows_and_parity_regressions() {
+        // 1. Fully resizable terminals down to ultra-small sizes (no "Resize to 75x18" lockout!)
+        for &(cols, rows) in &[(20usize, 10usize), (35, 15), (45, 18), (60, 14), (74, 17)] {
+            for (high_res, minimal) in [(true, false), (false, false), (true, true)] {
+                let mut app = make_fresh_app(cols, rows, high_res);
+                if minimal { app.toggle_display(); }
+                app.game.earn(1e12);
+                for bid in 0..8 {
+                    app.game.get_free_building(bid, 15);
+                }
+                for bid in [2, 5, 6, 7] {
+                    app.game.buildings[bid].level = 2;
+                }
+                app.game.calculate_gains();
+
+                // Main screen, menus, all 4 minigames, ascension, and narrow pane switching never panic
+                for tab in 0..3u8 {
+                    app.state.narrow_tab = tab;
+                    app.screen.force_full_redraw = true;
+                    app.render_to_buffer();
+                    assert!(!app.screen.render_diff().is_empty());
+                }
+                app.state.narrow_tab = 0;
+                app.render_to_buffer();
+                assert!(app.screen.hits.find_by_id("bigCookie").is_some(), "bigCookie clickable at {cols}x{rows}");
+
+                app.state.narrow_tab = 1;
+                for mg in ["garden", "market", "pantheon", "grimoire"] {
+                    app.state.open_minigame = Some(mg.into());
+                    app.screen.force_full_redraw = true;
+                    app.render_to_buffer();
+                    assert!(!app.screen.render_diff().is_empty());
+                }
+                app.state.open_minigame = None;
+                for menu in ["prefs", "stats", "log"] {
+                    app.game.on_menu = menu.into();
+                    app.screen.force_full_redraw = true;
+                    app.render_to_buffer();
+                    assert!(!app.screen.render_diff().is_empty());
+                }
+                app.game.on_menu.clear();
+                app.game.on_ascend = true;
+                app.game.build_ascend_tree();
+                app.screen.force_full_redraw = true;
+                app.render_to_buffer();
+                assert!(!app.screen.render_diff().is_empty());
+            }
+        }
+
+        // 2. Cookie-dunker triggers on short window with milk!
+        let mut dunk_app = make_fresh_app(80, 16, true);
+        dunk_app.game.achievements_owned = 400;
+        dunk_app.game.calculate_gains();
+        dunk_app.game.milk_hd = 0.65;
+        dunk_app.render_to_buffer();
+        assert!(dunk_app.game.has_achiev("Cookie-dunker"));
+
+        // 3. Reindeer leaps all the way past the right edge before vanishing
+        let mut r_app = make_fresh_app(80, 24, true);
+        let rid = r_app.game.spawn_shimmer("reindeer", "", None, false, false);
+        r_app.game.shimmers[0].opacity = 1.0;
+        r_app.game.shimmers[0].life = 2.0; // almost done -> exiting right edge!
+        r_app.render_to_buffer();
+        let hit = r_app.screen.hits.find_by_id(&format!("shimmer-{rid}")).expect("reindeer still visible while exiting right edge");
+        assert!(hit.x > 70, "reindeer should reach right edge before disappearing (x={})", hit.x);
+
+        // 4. Confirm quit Enter option + ask_lumps confirmation on minigames & Santa exact-cost
+        let mut q_app = make_fresh_app(80, 24, true);
+        q_app.game.cookies = 1.0; // exact cost for Santa level 0 -> 1 is 1^1 = 1
+        assert!(q_app.game.upgrade_santa());
+        q_app.game.lumps = 5.0;
+        q_app.game.prefs.ask_lumps = true;
+        q_app.dispatch_action(HitAction::GardenRefillLump, 0, 0, false, false);
+        assert!(q_app.game.prompt_on);
+        assert_eq!(q_app.game.lumps, 5.0);
+        q_app.execute_prompt_option("SpendLump", "lump:garden");
+        assert!(!q_app.game.prompt_on);
+        assert_eq!(q_app.game.lumps, 4.0);
+    }
+}

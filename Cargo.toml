@@ -1,28 +1,30 @@
 [package]
-name = "cookie-terminal"
-version = "0.2.0"
+name = "cookie-clicker-tui"
+version = "1.0.0"
 edition = "2021"
+description = "Standalone 100% pure-Rust terminal remake of Cookie Clicker v2.053 with Sixel/Kitty graphics, TrueColor block fallback, native audio, and all 4 minigames."
+license = "MIT"
 publish = false
 
 [lib]
+name = "cookie_terminal"
 path = "rust/lib.rs"
-crate-type = ["cdylib", "rlib"]
 
-[features]
-default = ["gpu"]
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+[[bin]]
+name = "cookie-clicker-tui"
+path = "src/main.rs"
 
 [dependencies]
-napi = { version = "3", default-features = false, features = ["napi8","dyn-symbols"] }
-napi-derive = "3"
-rayon = "1.11"
-wgpu = { version = "24", optional = true }
-pollster = { version = "0.4", optional = true }
-bytemuck = { version = "1", optional = true }
+arboard = { version = "3", default-features = false }
 base64 = "0.22"
+cookie-engine = { path = "engine" }
+crossterm = "0.29"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rayon = "1.11"
+rodio = { version = "0.20", default-features = false, features = ["mp3"] }
 
-[build-dependencies]
-napi-build = "2"
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
 
 [profile.release]
 opt-level = 3

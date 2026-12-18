@@ -1,0 +1,1755 @@
+//! Bakery counter, cookie, animated background and special tabs.
+
+use cookie_engine::data::{DRAGON_AURAS, DRAGON_LEVELS, SANTA_LEVELS};
+use cookie_engine::state::{now_ms, Buff, Wrinkler};
+use cookie_engine::GameState;
+
+use crate::tui::richtext::strip_html;
+use crate::tui::screen::{
+    display_width, lerp_color, truncate_text, BlitOpts, HitAction, HitRegion, ScreenBuffer,
+    TooltipSource, WheelAction, ATTR_BOLD, ATTR_ITALIC, THEME,
+};
+use crate::tui::sprites::SpriteAtlas;
+use crate::ui::helpers::{
+    fmt, fmt_seconds, get_background_theme, get_milk_visual, BgTheme, MilkVisual,
+};
+use crate::ui::menu_style::{
+    button, caption, crate_box_real, crate_size, dialog_framed, label_left, over, ButtonOpts,
+};
+use crate::ui::state::{PanelRect, UiState};
+
+#[allow(clippy::too_many_arguments)]
+fn paint_striped_wallpaper_with_rays(
+    screen: &mut ScreenBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bg_theme: BgTheme,
+    cookie_cx: f64,
+    cookie_cy: f64,
+    fancy: bool,
+    has_frenzy: bool,
+    has_clot: bool,
+    wrath: u8,
+    now: f64,
+) {
+    let rot1 = (now / 4200.0) % std::f64::consts::TAU;
+    let rot2 = -(now / 6500.0) % std::f64::consts::TAU;
+    let ray_color = if has_frenzy {
+        0xffe680
+    } else if has_clot {
+        0xff4d4d
+    } else if wrath >= 2 {
+        0xff5252
+    } else {
+        bg_theme.ray
+    };
+
+    for row in y..(y + h) {
+        for col in x..(x + w) {
+            let rel_x = col - x;
+            let is_stripe = (rel_x / 2) % 2 == 0;
+            let mut cell_bg = if is_stripe {
+                bg_theme.stripe
+            } else {
+                bg_theme.base
+            };
+
+            let edge_norm = ((rel_x as f64 / (w - 1).max(1) as f64) * 2.0 - 1.0).abs();
+            let vig_strength = edge_norm.powf(2.2) * 0.62;
+            if vig_strength > 0.02 {
+                cell_bg = lerp_color(cell_bg, bg_theme.vignette, vig_strength);
+            }
+
+            if fancy {
+                let dx = col as f64 - cookie_cx;
+                let dy = (row as f64 - cookie_cy) / screen.cell_aspect();
+                let dist = dx.hypot(dy);
+                let max_dist = (w as f64 * 0.68).max(10.0);
+                if dist < max_dist {
+                    let ang = dy.atan2(dx);
+                    let falloff = (1.0 - dist / max_dist).powf(1.5);
+                    let wave1 = (ang * 8.0 + rot1).sin().max(0.0).powi(3);
+                    let wave2 = (ang * 12.0 + rot2).sin().max(0.0).powi(4) * 0.65;
+                    let core_glow = if dist < max_dist * 0.45 {
+                        (1.0 - dist / (max_dist * 0.45)) * 0.35
+                    } else {
+                        0.0
+                    };
+                    let mult = if has_frenzy { 1.45 } else { 1.0 };
+                    let intensity = ((wave1 * 0.28 + wave2 * 0.20 + core_glow) * falloff * mult)
+                        .min(0.68);
+                    if intensity > 0.03 {
+                        cell_bg = lerp_color(cell_bg, ray_color, intensity);
+                    }
+                }
+            }
+
+            screen.set_cell(col, row, ' ', THEME.text, Some(cell_bg), 0);
+        }
+    }
+}
+
+fn paint_cookie_shower(
+    screen: &mut ScreenBuffer,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    x: i32,
+    y: i32,
+    w: i32,
+    milk_top_y: i32,
+) {
+    if !g.prefs.not_scary && g.elder_wrath >= 2 {
+        return;
+    }
+    let count = if g.cookies_ps >= 1000.0 {
+        16
+    } else if g.cookies_ps >= 500.0 {
+        10
+    } else if g.cookies_ps >= 50.0 {
+        6
+    } else if g.cookies_ps > 0.0 {
+        3
+    } else {
+        0
+    };
+    if count == 0 || w <= 4 {
+        return;
+    }
+    let span_y = (milk_top_y - y - 5).max(1) as f64;
+    for i in 0..count {
+        let col = x + ((i * 19 + 5) % (w - 3).max(1));
+        let t = g.t as f64 / (4.0 + (i % 4) as f64) + (i * 7) as f64;
+        let row = (y + 4) as f64 + (t % span_y);
+        if let Some(crumb) =
+            sprites.get_sprite("smallCookies.png", (i as usize % 8) * 64, 0, 64, 64, 2.0, 1.0)
+        {
+            let opts = BlitOpts {
+                alpha_scale: if i % 3 == 0 { 0.8 } else { 0.52 },
+                ..Default::default()
+            };
+            screen.blit_sprite(&crumb, col as f64, row, &opts);
+        }
+    }
+}
+
+fn paint_dual_layer_milk(
+    screen: &mut ScreenBuffer,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+    milk: MilkVisual,
+    height: f64,
+) {
+    // Keep a single raster size while the surface rises through fractional rows.
+    let tile_size = (rect.h as f64 * 0.50 + 2.0).ceil().max(24.0);
+    let tw_cells = tile_size as i32 * 2;
+    let Some(tile) = sprites.get_full_sprite(milk.pic, tw_cells as f64, tile_size) else {
+        let rows = height.round() as i32;
+        screen.fill_rect(
+            rect.x,
+            rect.y + rect.h - rows,
+            rect.w,
+            rows,
+            ' ',
+            milk.color,
+            Some(milk.color),
+            0,
+        );
+        return;
+    };
+    // REAL `main.js:15814-15821`: single crisp scrolling milk wave at 0.95 alpha!
+    // Step in exact integer pixels (pixel mode) or cells (half-block) so adjacent
+    // tiles abut seamlessly with zero 1px gap and zero 1px double-blended overlap.
+    let time = g.t as f64 * 0.125;
+    let top = (rect.y + rect.h) as f64 - height + 0.15 * (time / 3.0).sin();
+    let opts = BlitOpts {
+        alpha_scale: 0.95,
+        ..Default::default()
+    };
+    if let Some(cw) = screen.pixels.as_ref().map(|p| p.cw) {
+        let cw_i = cw.max(1) as i32;
+        let bw = tw_cells * cw_i;
+        let rem_px = ((time * cw_i as f64).floor() as i32).rem_euclid(bw);
+        let end_px = (rect.x + rect.w) * cw_i;
+        let mut ox = rect.x * cw_i + rem_px - bw;
+        while ox < end_px {
+            screen.blit_sprite(&tile, ox as f64 / cw_i as f64, top, &opts);
+            ox += bw;
+        }
+    } else {
+        let rem_cells = (time.floor() as i32).rem_euclid(tw_cells);
+        let mut dx = rect.x + rem_cells - tw_cells;
+        while dx < rect.x + rect.w {
+            screen.blit_sprite(&tile, dx as f64, top, &opts);
+            dx += tw_cells;
+        }
+    }
+}
+
+pub struct CursorPose {
+    pub ring: usize,
+    pub angle: f64,
+    pub distance: f64,
+    pub poke: f64,
+}
+
+pub fn cursor_pose(i: usize, tick: u64, fancy: bool) -> CursorPose {
+    let ring = i / 50;
+    let phase = ((i + ring * 12) % 25) as f64 * std::f64::consts::TAU / 25.0;
+    let wave = if fancy {
+        (tick as f64 * 0.025 + phase).sin()
+    } else {
+        0.0
+    };
+    let poke = if wave > 0.997 {
+        6.0
+    } else if wave > 0.994 {
+        2.0
+    } else {
+        0.0
+    };
+    let breath = if fancy {
+        ((ring as f64 + tick as f64 * 0.01) * std::f64::consts::FRAC_PI_2).sin() * 4.0
+    } else {
+        0.0
+    };
+    let angle = (((i % 50) as f64 + 1.5 + ring as f64 / 2.0) * 7.2
+        - if fancy { tick as f64 * 0.1 } else { 0.0 })
+        * std::f64::consts::PI
+        / 180.0;
+    CursorPose {
+        ring,
+        angle,
+        distance: 140.0 + ring as f64 * 16.0 + breath - poke,
+        poke,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hands(
+    screen: &mut ScreenBuffer,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    cx: f64,
+    cy: f64,
+    diameter: f64,
+    area_top: i32,
+    bottom: i32,
+    w: i32,
+) {
+    let hd = screen.pixels.is_some();
+    let scale = diameter / 256.0;
+    let side = if hd {
+        ((26.0 * scale * 2.0).round() / 2.0).max(1.5)
+    } else {
+        4.0
+    };
+    let step = if hd {
+        1usize
+    } else {
+        ((50.0 * 3.8 / (std::f64::consts::TAU * 140.0 * scale).max(1.0)).ceil() as usize).max(2)
+    };
+    let ratio = screen.cell_aspect();
+    // Tall panes can show the top and bottom arcs even when the sides are clipped.
+    let radius = (w as f64 * 0.5).max((cy - area_top as f64).max(bottom as f64 - cy) / ratio);
+    let max_rings = if hd {
+        (((radius / scale - 124.0) / 16.0).ceil() as usize).clamp(1, 10)
+    } else {
+        2
+    };
+    let amount = (g.buildings[0].amount as usize).min(max_rings * 50);
+    let has_dragon_buff =
+        g.has_buff("Dragonflight").is_some() || g.has_buff("Dragon Harvest").is_some();
+
+    screen.push_clip(0, area_top, w, (bottom - area_top).max(0));
+    for i in 0..amount {
+        if (i % 50) % step != 0 || (!hd && i % 50 > 50 - step) {
+            continue;
+        }
+        let pose = cursor_pose(i, g.t, g.prefs.fancy);
+        let radius = if hd {
+            pose.distance * scale
+        } else {
+            diameter / 2.0
+                + 2.0
+                + pose.ring as f64 * 3.4
+                + (pose.distance - 140.0 - pose.ring as f64 * 16.0) * 0.19
+        };
+        let px = cx + pose.angle.cos() * 16.0 * scale - pose.angle.sin() * radius - side / 2.0;
+        let py = cy
+            + (pose.angle.sin() * 16.0 * scale + pose.angle.cos() * radius - side / 2.0) * ratio;
+        if px >= w as f64 || px + side <= 0.0 || py >= bottom as f64 || py + side * ratio <= area_top as f64 {
+            continue;
+        }
+        if let Some(hand) =
+            sprites.get_rotated_sprite("cursor.png", 0, 0, 32, 32, side, side * ratio, pose.angle)
+        {
+            let opts = BlitOpts {
+                brightness: if hd { 1.0 } else { 1.35 },
+                alpha_scale: if has_dragon_buff { 0.25 } else { 1.0 },
+                tint: if pose.poke > 0.0 {
+                    Some([255.0, 198.0, 65.0, 0.42])
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
+            screen.blit_sprite(&hand, px, py, &opts);
+        }
+    }
+    screen.pop_clip();
+}
+
+fn add_bakery_hit(screen: &mut ScreenBuffer, g: &GameState, x: i32, y: i32, w: i32) {
+    let mut hit = HitRegion::new("bakeryName", x, y, w, 1, 18);
+    hit.on_click = Some(HitAction::OpenRenameBakery);
+    hit.tooltip = Some(TooltipSource::Static(format!(
+        "<div class=\"name\">{}'s bakery</div><div class=\"line\"></div>Click to rename your bakery.",
+        g.bakery_name
+    )));
+    screen.add_hit(hit);
+}
+
+fn add_cookie_hit(screen: &mut ScreenBuffer, x: i32, y: i32, w: i32, h: i32) {
+    let mut hit = HitRegion::new("bigCookie", x, y, w, h, 14);
+    hit.on_click = Some(HitAction::ClickBigCookie);
+    hit.on_wheel = Some(WheelAction::BigCookieTriggerFinger);
+    screen.add_hit(hit);
+}
+
+fn add_wrinkler_hit(screen: &mut ScreenBuffer, g: &GameState, wr: &Wrinkler, rect: PanelRect) {
+    let title = if wr.kind == 1 { "Shiny Wrinkler" } else { "Wrinkler" };
+    let sucked_line = if g.has("Eye of the wrinkler") || g.sesame {
+        format!("<br>Swallowed: <b>{}</b> cookies", fmt(g, wr.sucked, 0))
+    } else {
+        "<br>Withers 5% CpS — bursts for <b>&gt;110%</b> cookies when popped!".to_string()
+    };
+    let mut hit = HitRegion::new(format!("wrinkler-{}", wr.id), rect.x, rect.y, rect.w, rect.h, 24);
+    hit.on_click = Some(HitAction::ClickWrinkler(wr.id));
+    hit.tooltip = Some(TooltipSource::Static(format!(
+        "<div class=\"name\">{title} #{}</div><div class=\"line\"></div>HP: <b>{:.1}</b>{sucked_line}<br><small>Click repeatedly to pop!</small>",
+        wr.id + 1,
+        wr.hp
+    )));
+    screen.add_hit(hit);
+}
+
+fn add_tab_hit(screen: &mut ScreenBuffer, g: &GameState, tab: &str, rect: PanelRect) {
+    let mut hit = HitRegion::new(format!("specialTab-{tab}"), rect.x, rect.y, rect.w, rect.h, 28);
+    hit.on_click = Some(HitAction::ToggleSpecialTab(tab.to_string()));
+    hit.tooltip = Some(TooltipSource::Static(if tab == "dragon" {
+        let dname = DRAGON_LEVELS[g.dragon_level.min(DRAGON_LEVELS.len() - 1)].name;
+        format!("<div class=\"name\">{dname}</div><div class=\"line\"></div>Click to manage Krumblor, pet, train, and set Dragon Auras.")
+    } else {
+        let sname = SANTA_LEVELS[g.santa_level.min(SANTA_LEVELS.len() - 1)];
+        format!("<div class=\"name\">{sname}</div><div class=\"line\"></div>Click to evolve Santa and unlock festive upgrades.")
+    }));
+    screen.add_hit(hit);
+}
+
+fn buff_name(buff: &Buff) -> &str {
+    if buff.dname.is_empty() { &buff.name } else { &buff.dname }
+}
+
+fn harmful_buff(buff: &Buff) -> bool {
+    matches!(buff.name.as_str(), "Clot" | "Cursed finger" | "Ruin")
+        || buff.mult_cps.is_some_and(|m| m < 1.0)
+}
+
+fn buff_details(buff: &Buff, time: &str) -> String {
+    format!(
+        "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>{time} remaining</small>",
+        buff_name(buff), buff.desc
+    )
+}
+
+fn render_minimal_buffs(screen: &mut ScreenBuffer, state: &UiState, g: &GameState, area: PanelRect) {
+    let PanelRect { x, y, w, h } = area;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut buffs = g.buffs.values().filter(|b| b.visible).peekable();
+    let mut row = y;
+    while let Some(buff) = buffs.next() {
+        if row >= y + h {
+            break;
+        }
+        let time = fmt_seconds(buff.time / g.fps);
+        let mut details = buff_details(buff, &time);
+        if over(state, x, row, w, 1) {
+            screen.fill_rect(x, row, w, 1, ' ', THEME.text, Some(THEME.bg_hover), 0);
+        }
+        let mut hit = HitRegion::new(format!("buff-{}", buff.name), x, row, w, 1, 19);
+        if row == y + h - 1 && buffs.peek().is_some() {
+            // Keep every description and remaining time accessible on a crowded panel.
+            let mut count = 1;
+            for extra in buffs.by_ref() {
+                details.push_str("<br>");
+                details.push_str(&buff_details(extra, &fmt_seconds(extra.time / g.fps)));
+                count += 1;
+            }
+            screen.draw_centered(x, row, w, &format!("+{count} more effects"), THEME.cyan, None, 0);
+        } else {
+            let name_w = (w as usize).saturating_sub(time.len() + 1).max(1);
+            let fg = if harmful_buff(buff) { THEME.red } else { THEME.gold };
+            screen.draw_text(x, row, buff_name(buff), fg, None, 0, name_w);
+            screen.draw_right(x, row, w, &time, THEME.text, None, 0);
+        }
+        hit.tooltip = Some(TooltipSource::Static(details));
+        screen.add_hit(hit);
+        row += 1;
+    }
+}
+
+// Keep the magnitude visible even when the user's number format exceeds the column.
+fn compact_amount(g: &GameState, value: f64, decimals: usize, width: i32) -> String {
+    let text = fmt(g, value, decimals);
+    if text.len() > width.max(1) as usize { format!("{value:.4e}") } else { text }
+}
+
+fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameState, rect: PanelRect, now: f64) {
+    let x = rect.x + i32::from(rect.w > 2);
+    let w = (rect.w - if rect.w > 2 { 2 } else { 0 }).max(1);
+    let y = rect.y;
+    let bottom = y + rect.h;
+    let name = truncate_text(&g.bakery_name, (w - 9).max(1) as usize);
+    let hover = over(state, x, y, w, 1);
+    let bg = if hover { THEME.bg_hover } else { THEME.bg_panel };
+    screen.fill_rect(x, y, w, 1, ' ', THEME.text, Some(bg), 0);
+    screen.draw_centered(x, y, w, &format!("{name}'s bakery"), THEME.gold, None, ATTR_BOLD);
+    add_bakery_hit(screen, g, x, y, w);
+
+    let counter_y = y + if rect.h >= 22 { 2 } else { 1 };
+    let unit = if g.cookies == 1.0 { "cookie" } else { "cookies" };
+    let value = compact_amount(g, g.cookies, 0, (w - unit.len() as i32 - 1).max(4));
+    let cps = compact_amount(g, g.cookies_ps * (1.0 - g.cps_sucked), 1, (w - 5).max(4));
+    let rate_color = if g.cps_sucked > 0.0 { THEME.red } else { THEME.cyan };
+    screen.draw_centered(x, counter_y, w, &format!("{value} {unit}"), THEME.text, None, ATTR_BOLD);
+    screen.draw_centered(x, counter_y + 1, w, &format!("CpS: {cps}"), rate_color, None, 0);
+
+    let bake_y = (y + rect.h / 4).max(counter_y + 2);
+    let hover = over(state, x, bake_y, w, 3);
+    let pressed = hover && state.mouse.down || now - state.last_cookie_click_ms < 180.0;
+    let bg = if hover { THEME.bg_hover } else { THEME.bg_panel_alt };
+    let fg = if pressed { THEME.green } else if hover { THEME.cyan } else { THEME.gold };
+    screen.fill_rect(x, bake_y, w, 3, ' ', THEME.text, Some(bg), 0);
+    screen.draw_centered(x, bake_y, w, "[ Bake cookie ]", fg, None, ATTR_BOLD);
+    screen.draw_centered(x, bake_y + 1, w, "Click or press Space", THEME.text, None, 0);
+    if let Some(click) = state.click_particles.last() {
+        screen.draw_centered(x, bake_y + 2, w, &click.text, THEME.green, None, ATTR_BOLD);
+    } else {
+        let gain = compact_amount(g, g.computed_mouse_cps, 1, (w - 11).max(4));
+        screen.draw_centered(x, bake_y + 2, w, &format!("+{gain} per click"), THEME.text_muted, None, 0);
+    }
+    add_cookie_hit(screen, x, bake_y, w, 3);
+
+    let milk = get_milk_visual(g);
+    let percent = format!("{:.0}%", g.milk_progress * 100.0);
+    if bottom - 3 > bake_y + 2 {
+        screen.draw_text(x, bottom - 3, milk.name, THEME.text, None, 0, (w as usize).saturating_sub(percent.len()).max(1));
+        screen.draw_right(x, bottom - 3, w, &percent, THEME.cyan, None, 0);
+    }
+    if bottom - 2 > bake_y + 2 {
+        screen.draw_text(x, bottom - 2, "Cursors", THEME.text, None, 0, w as usize);
+        screen.draw_right(x, bottom - 2, w, &g.buildings[0].amount.to_string(), THEME.text, None, 0);
+    }
+
+    let mut end = (bottom - 3).max(bake_y + 3);
+    if !g.special_tabs.is_empty() && end > bake_y + 3 {
+        end -= 1;
+        let n = g.special_tabs.len() as i32;
+        for (i, tab) in g.special_tabs.iter().enumerate() {
+            let left = x + (w + 1) * i as i32 / n;
+            let width = (x + (w + 1) * (i as i32 + 1) / n - left - 1).max(1);
+            let label = if tab == "dragon" {
+                format!("Dragon L{}", g.dragon_level)
+            } else {
+                format!("Santa L{}", g.santa_level)
+            };
+            let hover = over(state, left, end, width, 1);
+            let bg = if hover { THEME.bg_hover } else { THEME.bg_panel_alt };
+            let fg = if g.special_tab == *tab { THEME.gold } else { THEME.cyan };
+            screen.fill_rect(left, end, width, 1, ' ', fg, Some(bg), 0);
+            screen.draw_centered(left, end, width, &label, fg, None, ATTR_BOLD);
+            add_tab_hit(screen, g, tab, PanelRect { x: left, y: end, w: width, h: 1 });
+        }
+    }
+
+    let count = g.wrinklers.iter().filter(|wr| wr.phase != 0).count();
+    if count > 0 {
+        // Fixed slots keep the next wrinkler from moving under a repeated click.
+        let cols = (w / 3).max(1);
+        let needed = 1 + (g.wrinklers.len() as i32 + cols - 1) / cols;
+        if end - needed >= bake_y + 3 {
+            end -= needed;
+            screen.draw_text(x, end, &format!("Wrinklers: {count}"), THEME.text_muted, None, 0, w as usize);
+            for wr in g.wrinklers.iter().filter(|wr| wr.phase != 0) {
+                let wx = x + wr.id as i32 % cols * 3;
+                let wy = end + 1 + wr.id as i32 / cols;
+                let hover = over(state, wx, wy, 3, 1);
+                let bg = if hover { THEME.bg_hover } else { THEME.bg_panel };
+                let fg = if wr.hurt > 0.15 { THEME.red } else if wr.kind == 1 { THEME.gold } else { THEME.text };
+                let marker = if wr.kind == 1 { '*' } else { 'W' };
+                screen.draw_text(wx, wy, &format!("{marker}{:<2}", wr.id + 1), fg, Some(bg), ATTR_BOLD, 3);
+                add_wrinkler_hit(screen, g, wr, PanelRect { x: wx, y: wy, w: 3, h: 1 });
+            }
+        }
+    }
+    let start = bake_y + if rect.h >= 22 { 4 } else { 3 };
+    render_minimal_buffs(screen, state, g, PanelRect { x, y: start, w, h: end - start });
+}
+
+fn render_full_bakery(
+    screen: &mut ScreenBuffer,
+    state: &mut UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+    now: f64,
+) -> bool {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    let mouse = state.mouse;
+
+    let bg_theme = get_background_theme(g);
+    let milk_vis = get_milk_visual(g);
+    let has_clot = g.has_buff("Clot").is_some() || g.has_buff("Elder frenzy").is_some();
+    let has_frenzy = !has_clot
+        && (g.has_buff("Frenzy").is_some()
+            || g.has_buff("Click frenzy").is_some()
+            || g.has_buff("Dragonflight").is_some()
+            || g.has_buff("Dragon Harvest").is_some());
+    let intro = if g.reincarnate_timer > 0 && g.reincarnate_duration > 0 {
+        g.reincarnate_timer as f64 / g.reincarnate_duration as f64
+    } else {
+        1.0
+    };
+
+    let has_special_tabs = !g.special_tabs.is_empty();
+    let pixel_mode = screen.pixels.is_some();
+    let (cw, ch) = screen.pixels.as_ref()
+        .map_or((1.0, 1.0 / screen.cell_aspect()), |p| (p.cw as f64, p.ch as f64));
+    let (tab_w, tab_h) = crate_size(screen);
+    let tall = h >= 36;
+    let name_y = y + if tall { (h / 14).min(6) } else { 0 };
+    let counter_y = name_y + if tall { 2 } else { 1 };
+    let value = fmt(g, g.cookies, 0);
+    let unit = if g.cookies == 1.0 { "cookie" } else { "cookies" };
+    let counter = format!("{value} {unit}");
+    let wrap_count = tall && display_width(&counter) > (w - 2) as usize * 3 / 4;
+    let line_step = if tall && pixel_mode { 1.5 } else { 1.0 };
+    let count_rows = (line_step * if wrap_count { 2.0_f64 } else { 1.0 }).ceil() as i32;
+    let counter_end = counter_y + count_rows + 1;
+    let buff_y = if tall { y } else { counter_end };
+    let cookie_area_top = if !tall && g.buffs.values().any(|b| b.visible) {
+        buff_y + 2
+    } else {
+        counter_end + 1
+    };
+    let bottom_reserved = if has_special_tabs { tab_h + 1 } else { 2 }.min((h / 3).max(1));
+    let cookie_area_h = (y + h - bottom_reserved - cookie_area_top).max(2);
+    let resting = (((w - 1).clamp(4, 32) as f64) * cw)
+        .min((cookie_area_h as f64) * ch * 0.82)
+        .max(cw.min(ch) * 2.0);
+    let base_w = (resting / cw).round().max(2.0) as i32;
+    let base_diam_h = (resting / ch).round().max(1.0) as i32;
+    let cookie_cx = x as f64 + w as f64 / 2.0;
+    let half_h = resting / ch / 2.0;
+    let cy_lo = cookie_area_top as f64 + half_h;
+    let cy_hi = (y + h - bottom_reserved) as f64 - half_h;
+    let cookie_cy = if cy_lo <= cy_hi {
+        (y as f64 + h as f64 * 0.40).clamp(cy_lo, cy_hi)
+    } else {
+        (y as f64 + h as f64 * 0.50).max(y as f64 + 2.0)
+    };
+
+    if pixel_mode {
+        // 1. REAL Cookie Clicker background (`main.js:15296`: bgBlue.jpg / grandmas1..3.jpg / chosen bg)
+        let bg_file = format!("{}.jpg", bg_theme.pic);
+        screen.draw_tiled_bg(sprites, &bg_file, x, y, w, h, 0, 0, 0.0, None);
+
+        // 2. REAL `#sectionLeft .blackGradient` + `.blackFiller` (`style.css:692-709`)
+        let grad_top = y as f64 + (h as f64 * 0.34);
+        let grad_h = (h as f64 * 0.66).max(2.0);
+        screen.draw_stretched_tex(
+            sprites,
+            "blackGradient.png",
+            x as f64,
+            grad_top,
+            w as f64,
+            grad_h,
+            &BlitOpts::default(),
+        );
+
+        // 3. REAL falling cookie rain + Christmas snow + Valentine hearts (`main.js:15331-15368`)
+        if g.prefs.particles {
+            let show_rain = g.elder_wrath == 0 || g.prefs.not_scary;
+            let rain_pic = if !show_rain {
+                ""
+            } else if g.cookies_ps >= 1000.0 {
+                "cookieShower3.png"
+            } else if g.cookies_ps >= 500.0 {
+                "cookieShower2.png"
+            } else if g.cookies_ps >= 50.0 {
+                "cookieShower1.png"
+            } else {
+                ""
+            };
+            if !rain_pic.is_empty() {
+                let scroll_y = ((g.t as i32) * 2) % 512;
+                screen.draw_tiled_overlay(
+                    sprites,
+                    rain_pic,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    scroll_y,
+                    &BlitOpts {
+                        alpha_scale: 0.9,
+                        ..Default::default()
+                    },
+                );
+            }
+            if g.season == "christmas" {
+                let scroll_y = (((g.t as f64) * 2.5) as i32) % 512;
+                screen.draw_tiled_overlay(
+                    sprites,
+                    "snow2.jpg",
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    scroll_y,
+                    &BlitOpts {
+                        alpha_scale: 0.48,
+                        additive: true,
+                        ..Default::default()
+                    },
+                );
+            } else if g.season == "valentines" {
+                let scroll_y = (((g.t as f64) * 2.5) as i32) % 512;
+                screen.draw_tiled_overlay(
+                    sprites,
+                    "heartStorm.png",
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    scroll_y,
+                    &BlitOpts::default(),
+                );
+            }
+        }
+
+        // 4. REAL dual counter-rotating `shine.png` / `shineGold.png` / `shineRed.png` (`main.js:15375-15397`)
+        let shine_pic = if has_frenzy {
+            "shineGold.png"
+        } else if has_clot {
+            "shineRed.png"
+        } else {
+            "shine.png"
+        };
+        let shine_px = resting * 1.95;
+        let shine_w = shine_px / cw;
+        let shine_h = shine_px / ch;
+        let rot = ((g.t as f64 * 0.5) % 360.0).to_radians();
+        let alpha_mult = if !has_frenzy
+            && !has_clot
+            && g.ascension_mode != 1
+            && (g.bg_type == 2 || g.bg_type == 4)
+        {
+            0.5
+        } else {
+            1.0
+        };
+        let add_shine = has_frenzy && g.prefs.fancy;
+        let (a1, a2) = if add_shine { (0.36, 0.18) } else { (0.48, 0.24) };
+        screen.draw_rotated_tex(
+            sprites,
+            shine_pic,
+            cookie_cx - shine_w * 0.5,
+            cookie_cy - shine_h * 0.5,
+            shine_w,
+            shine_h,
+            if g.prefs.particles { rot } else { 0.0 },
+            &BlitOpts {
+                alpha_scale: a1 * alpha_mult,
+                additive: add_shine,
+                ..Default::default()
+            },
+        );
+        if g.prefs.particles {
+            screen.draw_rotated_tex(
+                sprites,
+                shine_pic,
+                cookie_cx - shine_w * 0.5,
+                cookie_cy - shine_h * 0.5,
+                shine_w,
+                shine_h,
+                -rot,
+                &BlitOpts {
+                    alpha_scale: a2 * alpha_mult,
+                    additive: add_shine,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Dragonflight / Dragon Harvest background dragon (`main.js:15407-15414`)
+        if g.has_buff("Dragonflight").is_some() || g.has_buff("Dragon Harvest").is_some() {
+            let dw = resting * 1.9 / cw;
+            let dh = resting * 1.9 / ch;
+            screen.draw_stretched_tex(
+                sprites,
+                "dragonBG.png",
+                cookie_cx - dw * 0.5,
+                cookie_cy - dh * 0.68,
+                dw,
+                dh,
+                &BlitOpts::default(),
+            );
+        }
+    } else {
+        // Half-block fallback retains crisp striped wallpaper & shower
+        paint_striped_wallpaper_with_rays(
+            screen,
+            x,
+            y,
+            w,
+            h,
+            bg_theme,
+            cookie_cx,
+            cookie_cy,
+            g.prefs.fancy,
+            has_frenzy,
+            has_clot,
+            if g.prefs.not_scary { 0 } else { g.elder_wrath },
+            now,
+        );
+        if bg_theme.pic != "bgBlue" {
+            let bg_file = format!("{}.jpg", bg_theme.pic);
+            if let Some(bg) = sprites.get_full_sprite(&bg_file, 52.0, 26.0) {
+                let opts = BlitOpts {
+                    alpha_scale: 0.58,
+                    brightness: 0.78,
+                    ..Default::default()
+                };
+                let mut tx = x;
+                while tx < x + w {
+                    let mut ty = y;
+                    while ty < y + h {
+                        screen.blit_sprite(&bg, tx as f64, ty as f64, &opts);
+                        ty += 26;
+                    }
+                    tx += 52;
+                }
+            }
+        }
+        if g.prefs.particles {
+            let tmp_milk_h = if g.prefs.milk && g.milk_progress > 0.0 {
+                (g.milk_hd * h as f64 * (1.0 - (1.0 - intro).powi(2)) + 1.0).max(2.0)
+            } else {
+                0.0
+            };
+            let tmp_milk_top = y + h - tmp_milk_h.round() as i32;
+            paint_cookie_shower(screen, g, sprites, x, y, w, tmp_milk_top);
+        }
+    }
+
+    let milk_height = if g.prefs.milk && g.milk_progress > 0.0 {
+        (g.milk_hd * h as f64 * (1.0 - (1.0 - intro).powi(2)) + 1.0).max(2.0)
+    } else {
+        0.0
+    };
+    if g.milk_progress > 0.1 && milk_height > 0.0 && (cookie_cy + half_h) > (y + h) as f64 - milk_height + 0.5 {
+        state.cookie_dunked = true;
+    }
+
+    // Draw orbiting cursors BEFORE Big Cookie & Wrinklers (`#backgroundLeftCanvas` layer)
+    if g.prefs.cursors && g.buildings[0].amount > 0 && w >= 12 && intro > 0.35 {
+        draw_hands(
+            screen,
+            g,
+            sprites,
+            cookie_cx,
+            cookie_cy,
+            resting / cw,
+            y,
+            y + h,
+            w,
+        );
+    }
+
+    let base_left = (cookie_cx - base_w as f64 / 2.0).round() as i32;
+    let base_top = (cookie_cy - base_diam_h as f64 / 2.0).round() as i32;
+    let cookie_hover = mouse.x >= base_left
+        && mouse.x < base_left + base_w
+        && mouse.y >= base_top
+        && mouse.y < base_top + base_diam_h;
+
+    let scale = if g.prefs.wobbly {
+        state.step_cookie_spring(cookie_hover, mouse.down, now)
+    } else {
+        1.0
+    };
+    let desired = resting * scale * (1.0 - (1.0 - intro).powi(3));
+    let diameter = if pixel_mode {
+        ((desired / 2.0).round() * 2.0).max(2.0) as usize
+    } else {
+        desired.round().max(1.0) as usize
+    };
+    let frame = if pixel_mode {
+        diameter
+    } else {
+        (((base_w + 2) as f64 / 4.0).ceil() as usize) * 4
+    };
+    let cookie_left = cookie_cx - frame as f64 / (2.0 * cw);
+    let block_height = (!pixel_mode).then(|| (frame as f64 * 2.0 / ch).round() as usize);
+    let cookie_top = cookie_cy - block_height.map_or(frame as f64 / (2.0 * ch), |h| h as f64 / 4.0);
+
+    if g.prefs.fancy {
+        if let Some(shadow_sp) =
+            sprites.get_scaled_disc("cookieShadow.png", diameter, frame, block_height)
+        {
+            let opts = BlitOpts {
+                alpha_scale: 0.55,
+                ..Default::default()
+            };
+            screen.blit_sprite(
+                &shadow_sp,
+                cookie_left,
+                cookie_top + if pixel_mode { 0.4 } else { 1.0 },
+                &opts,
+            );
+        }
+    }
+
+    // Easter nest behind Big Cookie (`main.js:15450-15455`)
+    if pixel_mode && g.season == "easter" {
+        let nest_w = desired * 1.15 / cw;
+        let nest_h = desired * 0.61 / ch;
+        screen.draw_stretched_tex(
+            sprites,
+            "nest.png",
+            cookie_cx - nest_w * 0.5,
+            cookie_cy + desired * 0.16 / ch,
+            nest_w,
+            nest_h,
+            &BlitOpts::default(),
+        );
+    }
+
+    // REAL `main.js:15500`: Cookie Clicker v2.053 ALWAYS draws `perfectCookie.png`!
+    // (`imperfectCookie.png` is only an unused commented-out joke in `main.js:1227`.)
+    let cookie_file = "perfectCookie.png";
+    if let Some(cookie_sp) =
+        sprites.get_scaled_disc(cookie_file, diameter, frame, block_height)
+    {
+        let tint = if has_clot {
+            Some([240.0, 20.0, 18.0, 0.30])
+        } else if has_frenzy {
+            Some([255.0, 210.0, 60.0, 0.14])
+        } else {
+            None
+        };
+        let opts = BlitOpts {
+            brightness: (if cookie_hover { 1.06 } else { 1.0 }) * (if has_frenzy { 1.12 } else { 1.0 }),
+            alpha_scale: (intro * 3.0).min(1.0),
+            tint,
+            ..Default::default()
+        };
+        screen.blit_sprite(&cookie_sp, cookie_left, cookie_top, &opts);
+    }
+
+    // REAL `glint.png` golden sparkles around Big Cookie during good buffs (`main.js:15459-15470`)
+    if pixel_mode && has_frenzy && g.prefs.fancy {
+        for i in 0..4usize {
+            let phase = (g.t as f64 * 0.045 + i as f64 * 1.7) % 3.0;
+            if phase < 1.2 {
+                let ang = i as f64 * 1.57 + (g.t as f64 * 0.01);
+                let dist = resting * (0.42 + (i % 2) as f64 * 0.09);
+                let gx = cookie_cx + ang.cos() * dist / cw;
+                let gy = cookie_cy + ang.sin() * dist / ch;
+                let pulse = (phase / 1.2 * std::f64::consts::PI).sin();
+                let gs = (resting * 0.18 * pulse).max(4.0);
+                screen.draw_stretched_tex(
+                    sprites,
+                    "glint.png",
+                    gx - gs / (2.0 * cw),
+                    gy - gs / (2.0 * ch),
+                    gs / cw,
+                    gs / ch,
+                    &BlitOpts {
+                        additive: true,
+                        alpha_scale: 0.75 * pulse,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    // Shimmering veil aura + sparkles (`main.js:15836-15860`)
+    if pixel_mode && g.has("Shimmering veil [off]") {
+        let veil_s = desired * 1.18;
+        let vw = veil_s / cw;
+        let vh = veil_s / ch;
+        screen.draw_rotated_tex(
+            sprites,
+            "shimmeringVeil.png",
+            cookie_cx - vw * 0.5,
+            cookie_cy - vh * 0.5,
+            vw,
+            vh,
+            -(g.t as f64 * 0.01),
+            &BlitOpts {
+                alpha_scale: 0.85,
+                additive: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    add_cookie_hit(screen, base_left, base_top, base_w, base_diam_h);
+
+    // REAL Wrinklers (`main.js:14551-14615`): radially rotated toward cookie center,
+    // scaled proportionally to the cookie, with `wrinklerShadow.png` and `wrinklerGooglies.png`!
+    let max_w = g.get_wrinklers_max().max(1) as f64;
+    let is_winter = g.season == "christmas";
+    let mut hovered_wrinkler_sucked: Option<f64> = None;
+    for wr in &g.wrinklers {
+        if wr.phase == 0 {
+            continue;
+        }
+        let wiggle = if g.prefs.fancy {
+            (now / 260.0 + wr.id as f64 * 1.4).sin() * 0.07
+        } else {
+            0.0
+        };
+        let ang = (wr.id as f64 / max_w) * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2
+            + wiggle;
+        let wr_h_f = (resting / ch * 0.48).clamp(2.2, 5.2);
+        let wr_w_f = (wr_h_f * (ch / cw) * 0.52).max(2.0);
+        // Place wrinkler radially around the outer rim of the Big Cookie (never inside its center)
+        let rad_x = resting / (2.0 * cw) + wr_h_f * 0.24 * (ch / cw) + (1.0 - wr.close) * 3.0;
+        let rad_y = resting / (2.0 * ch) + wr_h_f * 0.24 + (1.0 - wr.close) * 1.5;
+        let wcx = cookie_cx + ang.cos() * rad_x;
+        let wcy = cookie_cy + ang.sin() * rad_y;
+        let wx_f = wcx - wr_w_f * 0.5;
+        let wy_f = wcy - wr_h_f * 0.5;
+        let wx = wx_f.round() as i32;
+        let wy = wy_f.round() as i32;
+        let wr_w = wr_w_f.ceil().max(2.0) as i32;
+        let wr_h = wr_h_f.ceil().max(2.0) as i32;
+
+        let is_shiny = wr.kind == 1;
+        let w_file = if is_shiny {
+            "shinyWrinkler.png"
+        } else if is_winter {
+            "winterWrinkler.png"
+        } else if g.prefs.not_scary {
+            "wrinklerGooglies.png"
+        } else {
+            "wrinkler.png"
+        };
+        let w_hover = mouse.x >= wx && mouse.x < wx + wr_w && mouse.y >= wy && mouse.y < wy + wr_h;
+        if w_hover {
+            hovered_wrinkler_sucked = Some(wr.sucked);
+        }
+        let rot_rad = ang + std::f64::consts::FRAC_PI_2;
+        if pixel_mode && g.prefs.fancy {
+            if let Some(sh_sp) = sprites.get_rotated_sprite(
+                "wrinklerShadow.png",
+                0,
+                0,
+                100,
+                200,
+                wr_w_f,
+                wr_h_f,
+                rot_rad,
+            ) {
+                screen.blit_sprite(
+                    &sh_sp,
+                    wx_f + 0.15,
+                    wy_f + 0.25,
+                    &BlitOpts {
+                        alpha_scale: 0.55,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if let Some(wr_sp) = sprites.get_rotated_sprite(w_file, 0, 0, 100, 200, wr_w_f, wr_h_f, rot_rad) {
+            let opts = BlitOpts {
+                brightness: if w_hover { 1.25 } else { 1.0 },
+                tint: if wr.hurt > 0.15 {
+                    Some([255.0, 60.0, 60.0, 0.55])
+                } else if is_shiny {
+                    Some([255.0, 225.0, 110.0, 0.20])
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
+            screen.blit_sprite(&wr_sp, wx_f, wy_f, &opts);
+        } else {
+            screen.draw_text(
+                wx,
+                wy,
+                if is_shiny { "*W*" } else { "~W~" },
+                if is_shiny { THEME.gold } else { THEME.red },
+                Some(0x3b1822),
+                ATTR_BOLD,
+                3,
+            );
+        }
+
+        let max_hp = if is_shiny {
+            g.wrinkler_hp * 3.0
+        } else {
+            g.wrinkler_hp
+        };
+        if wr.hp < max_hp - 0.1 {
+            let pips = "+".repeat((wr.hp.ceil() as usize).clamp(1, 4));
+            screen.draw_overlay_text(
+                wx as f64,
+                (wy + wr_h - 1) as f64,
+                &pips,
+                if is_shiny { THEME.gold } else { THEME.red },
+                wr_w as usize,
+                1.0,
+            );
+        }
+
+        add_wrinkler_hit(screen, g, wr, PanelRect { x: wx, y: wy, w: wr_w, h: wr_h });
+    }
+
+    // REAL `Eye of the wrinkler` centered readout over Big Cookie on hover (`main.js:14601-14610`)
+    if let Some(sucked) = hovered_wrinkler_sucked {
+        if g.has("Eye of the wrinkler") || g.sesame {
+            let label = format!("Swallowed: {}", fmt(g, sucked, 0));
+            let rw = (w - 2).max(8);
+            let ry = cookie_cy.round() as i32;
+            if pixel_mode {
+                screen.paint_rgba_surface(x + 1, ry, rw, 1, "eyeWrinkPill", &BlitOpts::default(), |_, _, _, _| [0, 0, 0, 170]);
+            }
+            caption(screen, (x + 1) as f64, ry as f64, rw as f64, &label, 0xffffff, 0.92, 1.0, true);
+        }
+    }
+
+    if milk_height > 0.0 {
+        paint_dual_layer_milk(screen, g, sprites, rect, milk_vis, milk_height);
+    }
+
+    // REAL Cookie Clicker inner vignette / golden Frenzy glow / red Clot border (`main.js:15869-15875`)
+    if pixel_mode {
+        let border_tex = if has_frenzy {
+            "shadedBordersGold.png"
+        } else if has_clot {
+            "shadedBordersRed.png"
+        } else {
+            "shadedBordersSoft.png"
+        };
+        screen.draw_stretched_tex(
+            sprites,
+            border_tex,
+            x as f64,
+            y as f64,
+            w as f64,
+            h as f64,
+            &BlitOpts {
+                additive: has_frenzy && g.prefs.fancy,
+                ..Default::default()
+            },
+        );
+    }
+
+    // `#bakeryName`, `#cookies`, `#buffs` float ON TOP of `#backgroundLeftCanvas` (`index.html:103-106`)
+    // so orbiting cursors & top wrinklers pass cleanly BEHIND the translucent dark counter strip!
+    let cur_y = name_y;
+    let bakery_label = format!("{}'s bakery", g.bakery_name);
+    let rib_w = ((w as f64 * 0.78).round() as i32).clamp(1, (w - 2).max(1));
+    let rib_x = x + (w - rib_w) / 2;
+    let name_hover = mouse.y == cur_y && mouse.x >= rib_x && mouse.x < rib_x + rib_w;
+    if pixel_mode {
+        let alpha = if name_hover { 148u8 } else { 124u8 };
+        let key = format!("bakeryPill/{alpha}");
+        screen.paint_rgba_surface(rib_x, cur_y, rib_w, 1, &key, &BlitOpts::default(), |i, j, ww, hh| {
+            let rad = (hh as f64 * 0.45).min(12.0);
+            let cx = (i as f64 - (ww as f64 - 1.0) * 0.5).abs() - (ww as f64 * 0.5 - rad);
+            let cy = (j as f64 - (hh as f64 - 1.0) * 0.5).abs() - (hh as f64 * 0.5 - rad);
+            let outside = cx.max(0.0).hypot(cy.max(0.0)) > rad;
+            if outside { [0, 0, 0, 0] } else { [0, 0, 0, alpha] }
+        });
+    } else {
+        let name_bg = if name_hover {
+            0x202020
+        } else {
+            lerp_color(bg_theme.vignette, 0x000000, 0.45)
+        };
+        screen.draw_plate(rib_x as f64, cur_y as f64, rib_w as usize, name_bg, 0.65);
+    }
+    caption(
+        screen,
+        (rib_x + 1) as f64,
+        cur_y as f64,
+        (rib_w - 2).max(1) as f64,
+        &bakery_label,
+        if name_hover { 0xffffff } else { 0xd8d8d8 },
+        if tall { 1.15 } else { 0.98 },
+        1.0,
+        !g.prefs.monospace,
+    );
+    add_bakery_hit(screen, g, rib_x, cur_y, rib_w);
+
+    let cps = fmt(g, g.cookies_ps * (1.0 - g.cps_sucked), 1);
+    let cps_str = if display_width(&cps) + 12 <= (w - 2).max(1) as usize {
+        format!("per second: {cps}")
+    } else {
+        format!("{cps}/s")
+    };
+    let mut cps_color = 0xffffff;
+    if g.cps_sucked > 0.0 {
+        cps_color = 0xff3333;
+    }
+    if has_frenzy {
+        cps_color = 0xffe484;
+    } else if has_clot {
+        cps_color = 0xff5555;
+    }
+    if g.has_buff("Click frenzy").is_some() {
+        cps_color = 0x66ddff;
+    }
+
+    if pixel_mode {
+        let band_h = (counter_end - counter_y).max(1);
+        screen.paint_rgba_surface(x, counter_y, w, band_h, "cookiesBand", &BlitOpts::default(), |_, _, _, _| {
+            [0, 0, 0, 128]
+        });
+    } else {
+        let counter_bg = lerp_color(bg_theme.vignette, 0x000000, 0.55);
+        for row in counter_y..counter_end {
+            screen.draw_plate(x as f64, row as f64, w as usize, counter_bg, 0.57);
+        }
+    }
+    let lines: &[&str] = if wrap_count {
+        &[&value, unit]
+    } else if !tall && display_width(&counter) > (w - 2).max(1) as usize {
+        &[&value]
+    } else {
+        &[&counter]
+    };
+    for (i, line) in lines.iter().enumerate() {
+        caption(
+            screen, (x + 1) as f64,
+            counter_y as f64 + (i as f64 + 0.5) * line_step - 0.5,
+            (w - 2).max(1) as f64, line, THEME.text_bright, line_step, 1.0, !g.prefs.monospace,
+        );
+    }
+    caption(
+        screen,
+        (x + 1) as f64,
+        (counter_end - 1) as f64,
+        (w - 2).max(1) as f64,
+        &cps_str,
+        cps_color,
+        0.96,
+        1.0,
+        !g.prefs.monospace,
+    );
+
+    if !g.buffs.is_empty() {
+        let mut bx = x + w - 1;
+        let by = buff_y;
+        for buff in g.buffs.values() {
+            if !buff.visible {
+                continue;
+            }
+            let is_bad = harmful_buff(buff);
+            let time_txt = fmt_seconds(buff.time / g.fps);
+            if pixel_mode {
+                let cw_cells = 5;
+                let ch_cells = 3;
+                bx -= cw_cells;
+                if bx < x + 1 {
+                    break;
+                }
+                let b_hover = mouse.y >= by && mouse.y < by + ch_cells && mouse.x >= bx && mouse.x < bx + cw_cells;
+                crate_box_real(screen, sprites, bx, by, cw_cells, ch_cells, true, b_hover, is_bad);
+                if let Some(icon_sp) = sprites.get_icon(buff.icon, 4.0, 2.0) {
+                    screen.blit_sprite(&icon_sp, bx as f64 + 0.5, by as f64 + 0.35, &BlitOpts::default());
+                }
+                caption(
+                    screen,
+                    bx as f64,
+                    (by + ch_cells - 1) as f64 + 0.15,
+                    cw_cells as f64,
+                    &time_txt,
+                    if is_bad { 0xff8888 } else { 0xffffff },
+                    0.72,
+                    1.0,
+                    false,
+                );
+                let mut bhit = HitRegion::new(format!("buff-{}", buff.name), bx, by, cw_cells, ch_cells, 19);
+                bhit.tooltip = Some(TooltipSource::Static(buff_details(buff, &time_txt)));
+                screen.add_hit(bhit);
+                bx -= 1;
+            } else {
+                let pill_w = (time_txt.len() as i32 + 5).max(9).min((w - 2).max(1));
+                bx -= pill_w;
+                if bx < x + 1 {
+                    break;
+                }
+                let b_hover = mouse.y >= by && mouse.y < by + 2 && mouse.x >= bx && mouse.x < bx + pill_w;
+                let pill_bg = if b_hover { THEME.bg_hover } else if is_bad { 0x4d1414 } else { 0x2e2612 };
+                let border_col = if is_bad { THEME.red } else { THEME.gold };
+                screen.draw_plate(bx as f64, by as f64, pill_w as usize, pill_bg, 0.92);
+                screen.draw_plate(bx as f64, (by + 1) as f64, pill_w as usize, pill_bg, 0.92);
+                if let Some(icon_sp) = sprites.get_icon(buff.icon, 4.0, 2.0) {
+                    screen.blit_sprite(&icon_sp, bx as f64, by as f64, &BlitOpts::default());
+                }
+                let name_short = truncate_text(buff_name(buff), (pill_w - 5).max(4) as usize);
+                screen.draw_overlay_text((bx + 4) as f64, by as f64, &name_short, border_col, (pill_w - 4) as usize, 1.0);
+                screen.draw_overlay_text((bx + 4) as f64, (by + 1) as f64, &time_txt, THEME.text_bright, (pill_w - 4) as usize, 1.0);
+                let mut bhit = HitRegion::new(format!("buff-{}", buff.name), bx, by, pill_w, 2, 19);
+                bhit.tooltip = Some(TooltipSource::Static(buff_details(buff, &time_txt)));
+                screen.add_hit(bhit);
+                bx -= 1;
+            }
+        }
+    }
+
+    // REAL `main.js:4782-4788, 5997-6039`:
+    // 1. Popping rotating cookie sprite (`icons.png` / `smallDollars.png`) arcing with gravity over 1.0s
+    // 2. Pure white `Merriweather-Black` `+N` floating straight up smoothly over 3.2s with linear fade!
+    screen.push_clip(x, y, w, h);
+    for c in &state.crumb_particles {
+        let elapsed_s = ((now - c.created_at_ms).max(0.0)) / 1000.0;
+        let age = (elapsed_s / 1.0).clamp(0.0, 1.0);
+        let opacity = (1.0 - age).clamp(0.0, 1.0);
+        if opacity <= 0.02 {
+            continue;
+        }
+        let cx = c.x + c.vx * elapsed_s * 6.0;
+        let cy = c.y + c.vy * elapsed_s * 4.5 + 14.0 * elapsed_s * elapsed_s;
+        if pixel_mode {
+            let sz_h = (1.35 * c.scale).clamp(0.9, 2.2);
+            let sz_w = sz_h * (ch / cw);
+            let rot = c.angle + elapsed_s * 3.0;
+            let sp = if g.season == "fools" {
+                sprites.get_rotated_sprite(
+                    "smallDollars.png",
+                    ((c.angle * 100.0) as usize % 8) * 64,
+                    0,
+                    64,
+                    64,
+                    sz_w,
+                    sz_h,
+                    rot,
+                )
+            } else {
+                sprites.get_rotated_sprite(
+                    "icons.png",
+                    c.icon[0] * 48,
+                    c.icon[1] * 48,
+                    48,
+                    48,
+                    sz_w,
+                    sz_h,
+                    rot,
+                )
+            };
+            if let Some(sp) = sp {
+                screen.blit_sprite(
+                    &sp,
+                    cx - sz_w * 0.5,
+                    cy - sz_h * 0.5,
+                    &BlitOpts {
+                        alpha_scale: opacity,
+                        ..Default::default()
+                    },
+                );
+            }
+        } else {
+            let s = c.ch.to_string();
+            screen.draw_overlay_text(cx, cy, &s, 0xffd87a, 1, opacity);
+        }
+    }
+
+    for p in state.click_particles.iter() {
+        let elapsed_s = ((now - p.created_at_ms).max(0.0)) / 1000.0;
+        let age = (elapsed_s / 3.2).clamp(0.0, 1.0);
+        let opacity = (1.0 - age).clamp(0.0, 1.0);
+        if opacity <= 0.02 {
+            continue;
+        }
+        // Straight upward drift (`xd = 0`, `yd = -2 px/frame` ≈ `-60 px/s` in `main.js:4787`)
+        let py = p.y.unwrap_or(cookie_cy) - elapsed_s * (60.0 / ch).clamp(2.2, 4.5);
+        if py < (y - 1) as f64 {
+            continue;
+        }
+        let cx = p.x.unwrap_or(cookie_cx);
+        if pixel_mode {
+            let max_cells = (w - 2).max(4) as f64;
+            let box_x = (cx - max_cells * 0.5).clamp(x as f64, (x + w) as f64 - max_cells);
+            caption(
+                screen,
+                box_x,
+                py,
+                max_cells,
+                &p.text,
+                0xffffff,
+                1.08,
+                opacity,
+                !g.prefs.monospace,
+            );
+        } else {
+            let width = display_width(&p.text).min((w - 2).max(1) as usize) as f64;
+            let px = (cx - width * 0.5).clamp((x + 1) as f64, (x + w - 1) as f64 - width);
+            screen.draw_overlay_text(px, py, &p.text, 0xffffff, width as usize, opacity);
+        }
+    }
+    screen.pop_clip();
+
+    // REAL Cookie Clicker special tabs (`main.js:15075-15102`): Santa & Krumblor sit directly on the
+    // left panel with a spinning `shine.png` halo on hover/select — NO invented brown crate boxes!
+    if has_special_tabs && w >= 2 && h >= 2 {
+        let mut sx = x + 1;
+        let portrait_h = (tab_h as f64 - 0.4).min((tab_w as f64) * cw / ch);
+        let portrait_w = portrait_h * ch / cw;
+        let sy = (y + h - tab_h - 1).max(cookie_area_top + 2);
+        for (ti, tab) in g.special_tabs.iter().enumerate() {
+            let is_selected = g.special_tab == *tab;
+            let hover = mouse.x >= sx && mouse.x < sx + tab_w && mouse.y >= sy && mouse.y < sy + tab_h;
+            if pixel_mode && (hover || is_selected) {
+                let sw = portrait_w * 1.45;
+                let sh = portrait_h * 1.45;
+                let cx = sx as f64 + tab_w as f64 * 0.5;
+                let cy = sy as f64 + tab_h as f64 * 0.5;
+                let ang = if g.prefs.fancy { ((g.t as f64 * 0.5) % 360.0).to_radians() } else { 0.0 };
+                screen.draw_rotated_tex(
+                    sprites,
+                    "shine.png",
+                    cx - sw * 0.5,
+                    cy - sh * 0.5,
+                    sw,
+                    sh,
+                    ang,
+                    &BlitOpts { alpha_scale: 0.78, additive: true, ..Default::default() },
+                );
+            } else if !pixel_mode {
+                crate_box_real(screen, sprites, sx, sy, tab_w, tab_h, true, hover || is_selected, false);
+            }
+            let sp = if tab == "dragon" {
+                let dl = &DRAGON_LEVELS[g.dragon_level.min(DRAGON_LEVELS.len() - 1)];
+                sprites.get_dragon_frame(dl.pic as usize, portrait_w, portrait_h)
+            } else {
+                sprites.get_santa_frame(g.santa_level, portrait_w, portrait_h)
+            };
+            if let Some(sp) = sp {
+                let bob_y = if g.prefs.fancy && !is_selected {
+                    -((g.t as f64 * 0.14 + ti as f64).cos().abs() * 0.22)
+                } else {
+                    0.0
+                };
+                let opts = BlitOpts {
+                    brightness: if hover || is_selected { 1.15 } else { 1.0 },
+                    ..Default::default()
+                };
+                screen.blit_sprite(
+                    &sp,
+                    sx as f64 + (tab_w as f64 - portrait_w) / 2.0,
+                    sy as f64 + bob_y,
+                    &opts,
+                );
+            }
+            add_tab_hit(screen, g, tab, PanelRect { x: sx, y: sy, w: tab_w, h: tab_h });
+            sx += tab_w;
+        }
+    }
+
+    milk_height > 0.0
+}
+
+pub fn render_left_panel(
+    screen: &mut ScreenBuffer,
+    state: &mut UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+) {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    let mouse = state.mouse;
+    let now = now_ms();
+    state.prune_particles(now);
+    screen.push_clip(x, y, w, h);
+    let milk_visible = if screen.minimal {
+        render_minimal_bakery(screen, state, g, rect, now);
+        false
+    } else {
+        render_full_bakery(screen, state, g, sprites, rect, now)
+    };
+
+    let footer_y = y + h - 1;
+    let ver_txt = format!("v. {}", g.version);
+    if !screen.minimal && screen.pixels.is_some() {
+        // Real `#versionNumber` (`style.css:3055-3064`): Merriweather-Black at 50% opacity!
+        label_left(
+            screen,
+            (x + 1) as f64,
+            footer_y as f64,
+            12.0,
+            &ver_txt,
+            0xffffff,
+            1.05,
+            0.55,
+            true,
+            true,
+        );
+    } else {
+        let footer_fg = if milk_visible { THEME.text_bright } else { THEME.text_muted };
+        screen.draw_overlay_text((x + 1) as f64, footer_y as f64, &ver_txt, footer_fg, (w - 2).clamp(1, 12) as usize, 1.0);
+    }
+
+    let cursors = &g.buildings[0];
+    if g.can_lumps() && cursors.amount > 0 {
+        let title = format!("{}lvl {}", if w >= 28 { "Cursor " } else { "" }, cursors.level);
+        let bw = (title.len() as i32 + 2).min((w - 11).max(4));
+        let left = x + w - bw - 1;
+        let can_lv = g.lumps >= (cursors.level + 1) as f64;
+        screen.draw_overlay_button(
+            left,
+            footer_y,
+            bw,
+            &title,
+            if can_lv { THEME.lump } else { 0xc5bdb6 },
+            if screen.minimal { THEME.bg_panel_alt } else { 0x140f0c },
+            mouse.y == footer_y && mouse.x >= left && mouse.x < left + bw,
+            !can_lv,
+            "lvlBld-0",
+            19,
+            Some(HitAction::LevelUpBuilding(0)),
+            Some(TooltipSource::BuildingLevel(0)),
+        );
+    }
+
+    if !g.special_tab.is_empty() && g.special_tabs.contains(&g.special_tab) {
+        render_special_popup(screen, state, g, sprites, rect);
+    }
+
+    screen.pop_clip();
+}
+
+fn render_special_popup(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+) {
+    let minimal = screen.minimal;
+    let is_dragon = g.special_tab == "dragon";
+    let has_aura1 = is_dragon && g.dragon_level >= 5;
+    let has_aura2 = is_dragon && g.dragon_level >= 27;
+    let can_pet = is_dragon && g.dragon_level >= 4 && g.has("Pet the dragon");
+
+    let (px, pop_w, pop_h, inset, reserved) = if minimal {
+        // The final stage trades the upgrade button for the second aura row.
+        (rect.x, rect.w, if has_aura1 { 8 } else { 7 }, 1, 4)
+    } else {
+        let h = if has_aura1 { 11 } else if is_dragon { 9 } else { 8 };
+        (rect.x + 1, rect.w - 2, h, 2, 5)
+    };
+    let py = (rect.y + rect.h - pop_h - reserved).max(rect.y + 3);
+    let body_x = px + inset;
+    let body_w = pop_w - 2 * inset;
+    let body_y = py + if minimal { 4 } else { 5 };
+
+    let d_lv = &DRAGON_LEVELS[g.dragon_level.min(DRAGON_LEVELS.len() - 1)];
+    let title = if is_dragon {
+        d_lv.name
+    } else {
+        SANTA_LEVELS[g.santa_level.min(SANTA_LEVELS.len() - 1)]
+    };
+    let modal_bg = if minimal { THEME.bg_panel } else { 0x101010 };
+    let heading = if !minimal { title } else if is_dragon { "Dragon" } else { "Santa" };
+    if !minimal && screen.pixels.is_some() {
+        dialog_framed(
+            screen,
+            sprites,
+            state,
+            px,
+            py,
+            pop_w,
+            pop_h,
+            heading,
+            "specialPopupClose",
+            Some(HitAction::CloseSpecialTab),
+            62,
+        );
+    } else {
+        let t_trunc = truncate_text(heading, (pop_w - 8).max(4) as usize);
+        screen.draw_box(
+            px,
+            py,
+            pop_w,
+            pop_h,
+            if minimal { THEME.text_muted } else { THEME.border_gold },
+            modal_bg,
+            !minimal,
+            Some(&t_trunc),
+            THEME.gold,
+        );
+        button(
+            screen,
+            state,
+            px + pop_w - 4,
+            py,
+            3,
+            "x",
+            ButtonOpts {
+                id: "specialPopupClose".to_string(),
+                z: 62,
+                fg: Some(THEME.red),
+                bg: Some(modal_bg),
+                on_click: Some(HitAction::CloseSpecialTab),
+                ..Default::default()
+            },
+        );
+    }
+    let mut bg_hit = HitRegion::new("specialPopupBg", px, py, pop_w, pop_h, 58);
+    bg_hit.on_click = Some(HitAction::Noop);
+    bg_hit.barrier = true;
+    screen.add_hit(bg_hit);
+
+    let (port_y, port_w, port_h) = if minimal { (py + 2, body_w, 1) } else { (py + 1, 8, 4) };
+    if !minimal {
+        let port_sp = if is_dragon {
+            sprites.get_dragon_frame(d_lv.pic as usize, port_w as f64, port_h as f64)
+        } else {
+            sprites.get_santa_frame(g.santa_level, port_w as f64, port_h as f64)
+        };
+        if let Some(sp) = port_sp {
+            screen.blit_sprite(&sp, body_x as f64, port_y as f64, &BlitOpts::default());
+        }
+    }
+    if can_pet {
+        if minimal && over(state, body_x, port_y, port_w, port_h) {
+            screen.fill_rect(body_x, port_y, port_w, port_h, ' ', THEME.text, Some(THEME.bg_hover), 0);
+        }
+        let mut phit = HitRegion::new("petDragonPortrait", body_x, port_y, port_w, port_h, 62);
+        phit.on_click = Some(HitAction::ClickSpecialPic);
+        phit.tooltip = Some(TooltipSource::Static(
+            "<div class=\"name\">Pet Krumblor!</div><div class=\"line\"></div>Click Krumblor to pet him for a chance at rare Dragon drops!".to_string(),
+        ));
+        screen.add_hit(phit);
+    }
+
+    let (info_x, info_w) = if minimal {
+        (body_x, body_w)
+    } else {
+        (px + port_w + 3, (pop_w - port_w - 5).max(10))
+    };
+
+    if is_dragon {
+        screen.draw_text(
+            info_x,
+            py + 1,
+            &format!("Stage {}/{}", g.dragon_level, DRAGON_LEVELS.len() - 1),
+            THEME.amber,
+            None,
+            ATTR_BOLD,
+            info_w as usize,
+        );
+        screen.draw_text(info_x, py + 2, d_lv.name, THEME.text_bright, None, 0, info_w as usize);
+        if can_pet {
+            button(
+                screen,
+                state,
+                info_x,
+                py + 3,
+                info_w,
+                "+ Pet Dragon",
+                ButtonOpts {
+                    id: "petDragon".to_string(),
+                    z: 62,
+                    fg: Some(THEME.pink),
+                    on_click: Some(HitAction::ClickSpecialPic),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut row_y = body_y;
+        if has_aura1 {
+            let a1 = &DRAGON_AURAS[g.dragon_aura.min(DRAGON_AURAS.len() - 1)];
+            let a1_w = if has_aura2 && !minimal { (body_w - 1) / 2 } else { body_w };
+            button(
+                screen,
+                state,
+                body_x,
+                row_y,
+                a1_w,
+                &format!("{} {}", if minimal { "1:" } else { "*" }, a1.name),
+                ButtonOpts {
+                    id: "dragonAura1".to_string(),
+                    z: 62,
+                    fg: Some(THEME.cyan),
+                    on_click: Some(HitAction::SelectDragonAura(0)),
+                    tooltip: Some(TooltipSource::Static(format!(
+                        "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change primary Dragon Aura.</small>",
+                        a1.name, a1.desc
+                    ))),
+                    ..Default::default()
+                },
+            );
+            if has_aura2 {
+                let a2 = &DRAGON_AURAS[g.dragon_aura2.min(DRAGON_AURAS.len() - 1)];
+                let (a2_x, a2_w) = if minimal {
+                    row_y += 1;
+                    (body_x, body_w)
+                } else {
+                    (body_x + a1_w + 1, (body_w - a1_w - 1).max(4))
+                };
+                button(
+                    screen,
+                    state,
+                    a2_x,
+                    row_y,
+                    a2_w,
+                    &format!("{} {}", if minimal { "2:" } else { "*" }, a2.name),
+                    ButtonOpts {
+                        id: "dragonAura2".to_string(),
+                        z: 62,
+                        fg: Some(THEME.purple),
+                        on_click: Some(HitAction::SelectDragonAura(1)),
+                        tooltip: Some(TooltipSource::Static(format!(
+                            "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change secondary Dragon Aura.</small>",
+                            a2.name, a2.desc
+                        ))),
+                        ..Default::default()
+                    },
+                );
+            }
+            row_y += if minimal { 1 } else { 2 };
+        }
+
+        if g.dragon_level < DRAGON_LEVELS.len() - 1 {
+            let can_afford = g.dragon_can_upgrade();
+            let cost_text = strip_html(&g.dragon_cost_str());
+            let tooltip = minimal.then(|| TooltipSource::Static(format!(
+                "{}<div class=\"line\"></div>Sacrifice: {cost_text}", d_lv.action
+            )));
+            let price = if minimal && display_width(&cost_text) + 11 > body_w as usize {
+                format!("-{cost_text}")
+            } else {
+                format!("Sacrifice: {cost_text}")
+            };
+            screen.draw_text(
+                body_x,
+                row_y,
+                &price,
+                if can_afford { THEME.green } else { THEME.text_muted },
+                None,
+                0,
+                body_w as usize,
+            );
+            row_y += 1;
+            let action = if minimal {
+                d_lv.action.split_once("<br>").map_or(d_lv.action, |(name, _)| name)
+            } else {
+                d_lv.action
+            };
+            button(
+                screen,
+                state,
+                body_x,
+                row_y,
+                body_w,
+                &strip_html(action),
+                ButtonOpts {
+                    id: "upgradeDragon".to_string(),
+                    z: 62,
+                    disabled: !can_afford,
+                    fg: Some(if can_afford { THEME.gold } else { THEME.text_dim }),
+                    on_click: Some(HitAction::UpgradeDragon),
+                    tooltip,
+                    ..Default::default()
+                },
+            );
+        } else {
+            let action = if minimal { "Fully trained" } else { d_lv.action };
+            screen.draw_centered(body_x, row_y, body_w, &strip_html(action), THEME.gold, None, ATTR_ITALIC);
+        }
+    } else {
+        screen.draw_text(
+            info_x,
+            py + 1,
+            &format!("Santa Lv.{} / 14", g.santa_level),
+            THEME.red,
+            None,
+            ATTR_BOLD,
+            info_w as usize,
+        );
+        screen.draw_text(
+            info_x,
+            py + 2,
+            SANTA_LEVELS[g.santa_level.min(SANTA_LEVELS.len() - 1)],
+            THEME.text_bright,
+            None,
+            0,
+            info_w as usize,
+        );
+        if g.santa_level < 14 {
+            let lv1 = (g.santa_level + 1) as f64;
+            let cost = lv1.powf(lv1);
+            let can_afford = g.cookies >= cost;
+            let price = if minimal {
+                screen.draw_text(body_x, body_y - 1, "Sacrifice:", THEME.text_muted, None, 0, body_w as usize);
+                format!("{} cookies", compact_amount(g, cost, 0, body_w - 8))
+            } else {
+                format!("Sacrifice: {} cookies", fmt(g, cost, 0))
+            };
+            screen.draw_text(
+                body_x,
+                body_y,
+                &price,
+                if can_afford { THEME.green } else { THEME.red },
+                None,
+                0,
+                body_w as usize,
+            );
+            button(
+                screen,
+                state,
+                body_x,
+                body_y + 1,
+                body_w,
+                "Evolve Santa!",
+                ButtonOpts {
+                    id: "upgradeSanta".to_string(),
+                    z: 62,
+                    disabled: !can_afford,
+                    fg: Some(if can_afford { THEME.gold } else { THEME.text_dim }),
+                    on_click: Some(HitAction::UpgradeSanta),
+                    ..Default::default()
+                },
+            );
+        } else {
+            screen.draw_centered(
+                body_x,
+                body_y,
+                body_w,
+                if minimal { "Final form" } else { "Santa is at final form!" },
+                THEME.gold,
+                None,
+                ATTR_BOLD,
+            );
+        }
+    }
+}

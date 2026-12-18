@@ -1,9 +1,13 @@
 /target/
-/bin/*.node
+/target_*/
+/engine/target/
+/bin/
 /previews/
+/previews_*/
 /game-src/
 *.cki
 /save.txt
 /storage.json
 *.cpuprofile
 .DS_Store
+Thumbs.db
