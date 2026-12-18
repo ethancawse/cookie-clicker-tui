@@ -1,0 +1,9 @@
+/target/
+/bin/*.node
+/previews/
+/game-src/
+*.cki
+/save.txt
+/storage.json
+*.cpuprofile
+.DS_Store

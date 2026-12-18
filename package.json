@@ -1,0 +1,19 @@
+{
+  "name": "cookie-clicker-tui",
+  "version": "1.0.0",
+  "description": "Zero-dependency terminal frontend for a local Steam installation of Cookie Clicker, with Sixel graphics and TrueColor block fallback.",
+  "main": "bin/cookie-clicker-tui.js",
+  "bin": {
+    "cookie-clicker-tui": "bin/cookie-clicker-tui.js"
+  },
+  "scripts": {
+    "start": "node bin/cookie-clicker-tui.js",
+    "test": "node test/run-tests.js",
+    "preview": "node test/preview.js",
+    "benchmark": "node --expose-gc test/benchmark.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
+}
