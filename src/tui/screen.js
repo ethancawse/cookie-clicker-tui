@@ -1,6 +1,7 @@
 'use strict';
 
 const { PixelLayer } = require('./sixel');
+const native = require('./native');
 
 /**
  * High-performance Double-Buffered 2D TrueColor ANSI Screen & Z-Ordered HitMap.
@@ -191,8 +192,10 @@ class ScreenBuffer {
     this.resize(width, height);
   }
 
-  setPixelSize(cw = 0, ch = 0) {
-    if ((this.pixels?.cw || 0) === cw && (this.pixels?.ch || 0) === ch) return;
+  setPixelSize(cw = 0, ch = 0, protocol = 'sixel') {
+    if ((this.pixels?.cw || 0) === cw && (this.pixels?.ch || 0) === ch && this.protocol===protocol) return;
+    this.resetEncoder();
+    this.protocol=protocol;
     this.pixels = cw && ch ? new PixelLayer(this.width, this.height, cw, ch) : null;
     this.forceFullRedraw = true;
   }
@@ -201,10 +204,14 @@ class ScreenBuffer {
     const w = Math.max(40, Math.floor(width || 80));
     const h = Math.max(16, Math.floor(height || 24));
     if (w === this.width && h === this.height) return;
+    this.resetEncoder();
     this.width = w;
     this.height = h;
     if (this.pixels) this.pixels = new PixelLayer(w, h, this.pixels.cw, this.pixels.ch);
     const len = w * h;
+    if (native) this.codes = new Uint32Array(len);
+    this.emptyMask = new Uint8Array(len);
+    this.emptyPixels = new Uint32Array(0);
     this.chars = new Array(len).fill(' ');
     this.fg = new Int32Array(len).fill(THEME.text);
     this.bg = new Int32Array(len).fill(THEME.bgDeep);
@@ -227,6 +234,7 @@ class ScreenBuffer {
   }
 
   dimBackdrop() {
+    this.pixels?.flush();
     const dim = color => color < 0 ? color : (color >>> 1) & 0x7f7f7f;
     for (let i = 0; i < this.chars.length; i++) {
       this.fg[i] = dim(this.fg[i]);
@@ -416,6 +424,7 @@ class ScreenBuffer {
   }
 
   drawNativeOverlay(col, row, str, fg, opacity, attr) {
+    this.pixels?.flush();
     // A character terminal needs one solid background per glyph. Sample
     // each cell independently and leave the gaps between words untouched.
     const clip = this.getClip();
@@ -617,7 +626,31 @@ class ScreenBuffer {
   /**
    * Emit minimal ANSI diff string using synchronized updates.
    */
+  resetEncoder() {
+    if (this.encoder) this.pendingDelete = (this.pendingDelete || '') + this.encoder.clearImages();
+    this.encoder = null;
+  }
+
+  releaseGraphics() {
+    this.resetEncoder();
+    const remove = this.pendingDelete || '';
+    this.pendingDelete = '';
+    return remove;
+  }
+
   renderDiff() {
+    if (native && this.width*this.height <= 2000000 && this.width<=16384 && this.height<=16384) {
+      const p = this.pixels;
+      this.encoder ??= new native.Terminal(this.width,this.height,p?.cw||0,p?.ch||0,
+        this.protocol==='kitty' && p ? 0x43000000+(process.pid%4096)*65536 : 0);
+      for (let i=0;i<this.codes.length;i++) this.codes[i] = this.chars[i].codePointAt(0) || 0;
+      const frame = this.encoder.frame(this.codes,this.fg,this.bg,this.attr,p?.mask ?? this.emptyMask,
+        p?.colors ?? this.emptyPixels,this.forceFullRedraw);
+      this.forceFullRedraw = false;
+      const remove = this.pendingDelete || '';
+      this.pendingDelete = '';
+      return remove+frame;
+    }
     const w = this.width;
     const h = this.height;
     let out = '\x1b[?2026h'; // Begin synchronized output

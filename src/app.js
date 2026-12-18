@@ -238,6 +238,7 @@ class CookieClickerTUI {
     const G = this.runtime.Game;
     const scr = this.screen;
     scr.clear(THEME.bgDeep, THEME.text);
+    scr.pixels?.begin();
 
     if (G.OnAscend || G.AscendTimer > 0) {
       renderAscensionScreen(scr, this.state);
@@ -276,6 +277,7 @@ class CookieClickerTUI {
     if (this.state.showHelp) scr.hits.clear();
     renderHelpOverlay(scr, this.state);
     if (this.state.draggingGodId < 0 && !this.state.mouse.panning) renderTooltip(scr, this.state);
+    scr.pixels?.end();
   }
 
   renderFrame() {

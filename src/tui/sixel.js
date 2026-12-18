@@ -1,6 +1,7 @@
 'use strict';
 
 const { labelGlyphs } = require('./label-font');
+const native = require('./native');
 
 // The terminal holds the text layer. Only cells covered by artwork are sent as
 // Sixel graphics. Each run uses its own palette, computed from the colors present.
@@ -131,6 +132,36 @@ class PixelLayer {
     this.cache = new WeakMap();
     this.fonts = new Map();
     this.nativeFonts = new Map();
+    if (native) {
+      this.first = new Uint32Array(this.mask.length);
+      this.commands = new Float64Array(11*2048);
+      this.images = new Map();
+    }
+  }
+
+  begin() {
+    if (!native) return;
+    this.batching = true;
+    this.images.clear();
+    this.commandCount = 0;
+    this.first.fill(0);
+    this.gpuUsed = false;
+  }
+
+  flush() {
+    if (!this.batching || !this.commandCount) return;
+    const gpu = process.env.CCTUI_DEVICE === 'gpu' && this.commandCount >= 8;
+    const used = native.compose(this.colors,this.mask,this.first,Array.from(this.images.keys()),
+      this.commands.subarray(0,this.commandCount*11),this.cols,this.cw,this.ch,gpu);
+    this.gpuUsed ||= used;
+    this.commandCount = 0;
+    this.images.clear();
+    this.first.fill(0);
+  }
+
+  end() {
+    this.flush();
+    this.batching = false;
   }
 
   // When the first nontransparent pixel enters an ANSI cell, preserve
@@ -235,6 +266,36 @@ class PixelLayer {
     const y1 = Math.min(clip.y + clip.h, Math.ceil((oy + height) / ch));
     const { brightness = 1, tint, silhouette, alphaScale = 1, flipX } = opts;
     const packed = packedSprite(raster, brightness, tint, silhouette);
+    if (this.batching) {
+      if (alphaScale<=0 || x1<=x0 || y1<=y0) return;
+      this.cols=screen.width;
+      // Resolve coverage now so subsequent native text knows which cells
+      // contain pixels. Rust performs the actual blending in one batch.
+      for (let y=y0; y<y1; y++) {
+        nextCell: for (let x=x0; x<x1; x++) {
+          const cell=y*screen.width+x;
+          if (mask[cell]) continue;
+          const left=x*cw-ox,top=y*ch-oy;
+          for (let v=Math.max(0,top); v<Math.min(height,top+ch); v++) {
+            const row=v*width;
+            for (let u=Math.max(0,left); u<Math.min(width,left+cw); u++) {
+              if ((packed[row+(flipX?width-1-u:u)]>>>24)*alphaScale<4) continue;
+              if (this.seed(screen,cell,opts)) this.first[cell]=this.commandCount;
+              continue nextCell;
+            }
+          }
+        }
+      }
+      if (!this.images.has(packed)) this.images.set(packed,this.images.size);
+      const pos=this.commandCount++*11;
+      if (pos>=this.commands.length) {
+        const next=new Float64Array(this.commands.length*2);
+        next.set(this.commands);
+        this.commands=next;
+      }
+      this.commands.set([this.images.get(packed),width,height,ox,oy,x0,y0,x1,y1,alphaScale,flipX?1:0],pos);
+      return;
+    }
     for (let y = y0; y < y1; y++) {
       cells: for (let x = x0; x < x1; x++) {
         const cell = y * screen.width + x, start = cell * size;
@@ -257,6 +318,7 @@ class PixelLayer {
   // Trace a line along its dominant axis, distributing coverage across the
   // adjacent pixels. Input coordinates are cell centers in the current clip.
   line(screen, x0, y0, x1, y1, color, glow) {
+    this.flush();
     const { cw, ch, mask, size, colors } = this;
     const clip = screen.getClip();
     const minX = clip.x * cw, minY = clip.y * ch;

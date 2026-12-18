@@ -7,7 +7,9 @@
     "cookie-clicker-tui": "bin/cookie-clicker-tui.js"
   },
   "scripts": {
+    "build": "node bin/build.js",
     "start": "node bin/cookie-clicker-tui.js",
+    "test:rust": "cargo test --locked --release",
     "test": "node test/run-tests.js",
     "preview": "node test/preview.js",
     "benchmark": "node --expose-gc test/benchmark.js"

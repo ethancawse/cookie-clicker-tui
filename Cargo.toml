@@ -1,0 +1,30 @@
+[package]
+name = "cookie-terminal"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "rust/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dependencies]
+napi = { version = "3", default-features = false, features = ["napi8","dyn-symbols"] }
+napi-derive = "3"
+rayon = "1.11"
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1", optional = true }
+base64 = "0.22"
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+opt-level = 3
+codegen-units = 8
+strip = "debuginfo"
