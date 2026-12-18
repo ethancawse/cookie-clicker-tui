@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use cookie_engine::data::{BUILDINGS, GIFT_BOX_DESIGNS, JUKEBOX_SOUNDS, UPGRADES};
 use cookie_engine::format::{make_seed, random_bakery_name};
@@ -15,8 +17,12 @@ use crate::assets::AppPaths;
 use crate::audio::SoundEngine;
 use crate::clipboard::{copy_to_clipboard, read_from_clipboard};
 use crate::storage::LocalStorage;
+use crate::updater::{self, UpdateEvent};
 use crate::tui::input::{GraphicsReport, KeyEvent, MouseEvent, MouseKind};
-use crate::tui::screen::{GfxProtocol, HitAction, HitRegion, ScreenBuffer, WheelAction, ATTR_BOLD, THEME};
+use crate::tui::screen::{
+    DisplayMode, FullStatus, GfxProtocol, HitAction, HitRegion, ProbeStatus, ScreenBuffer,
+    WheelAction, ATTR_BOLD, THEME,
+};
 use crate::tui::sprites::{SpriteAtlas, YOU_GENE_LENS};
 use crate::ui::ascension::render_ascension_screen;
 use crate::ui::helpers::{fmt, MUSIC_TRACKS};
@@ -38,6 +44,7 @@ use crate::ui::state::{
 const MIN_COLS: usize = 1;
 const MIN_ROWS: usize = 1;
 const NARROW_TAB_THRESHOLD: i32 = 36;
+pub const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Debug, Default)]
 pub struct AppOptions {
@@ -46,10 +53,10 @@ pub struct AppOptions {
     pub import_save_file: Option<PathBuf>,
     pub import_steam: bool,
     pub fresh: bool,
-    pub minimal: Option<bool>,
-    pub high_res: Option<bool>,
-    pub eco: bool,
+    pub display_mode: Option<DisplayMode>,
+    pub eco: Option<bool>,
     pub no_audio: bool,
+    pub no_update_check: bool,
     pub lang: Option<String>,
     pub headless: bool,
     pub ephemeral: bool,
@@ -63,6 +70,8 @@ pub struct TerminalGfx {
     pub kitty: bool,
     pub cw: usize,
     pub ch: usize,
+    pub probe_status: ProbeStatus,
+    pub probe_started_at: Option<Instant>,
 }
 
 impl Default for TerminalGfx {
@@ -72,8 +81,42 @@ impl Default for TerminalGfx {
             kitty: false,
             cw: 10,
             ch: 20,
+            probe_status: ProbeStatus::Pending,
+            probe_started_at: None,
         }
     }
+}
+
+fn load_saved_display_mode(storage: &mut LocalStorage) -> DisplayMode {
+    let saved_display = storage.get("tuiDisplay").map(|s| s.to_string());
+    let saved_res = storage.get("tuiResolution").map(|s| s.to_string());
+    let has_legacy_res = saved_res.is_some();
+
+    let resolved = match saved_display.as_deref() {
+        Some("minimal") => DisplayMode::Minimal,
+        Some("classic") => DisplayMode::Classic,
+        Some("full") => {
+            if saved_res.as_deref() == Some("low") {
+                DisplayMode::Classic
+            } else {
+                DisplayMode::Full
+            }
+        }
+        Some(other) => DisplayMode::parse(other).unwrap_or(DisplayMode::Full),
+        None => {
+            if saved_res.as_deref() == Some("low") {
+                DisplayMode::Classic
+            } else {
+                DisplayMode::Full
+            }
+        }
+    };
+
+    if has_legacy_res {
+        storage.set("tuiDisplay", resolved.as_str());
+        storage.remove("tuiResolution");
+    }
+    resolved
 }
 
 pub struct App {
@@ -89,10 +132,15 @@ pub struct App {
     pub gfx: TerminalGfx,
     pub running: bool,
     pub quit_requested: bool,
+    pub restart_exe: Option<PathBuf>,
     pub dirty: bool,
     music_tick: u32,
     effects_rng: SeedRng,
     last_click_term: Option<(i32, i32)>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    pending_update_prompt: Option<String>,
+    updating_version: Option<String>,
 }
 
 impl App {
@@ -108,7 +156,7 @@ impl App {
             .unwrap_or_else(|| paths.default_save_path.clone());
         check_destination(&paths, &save_path)?;
 
-        let storage = LocalStorage::load(&paths.storage_path, !opts.ephemeral);
+        let mut storage = LocalStorage::load(&paths.storage_path, !opts.ephemeral);
         let lang_code = opts
             .lang
             .clone()
@@ -136,18 +184,32 @@ impl App {
         } else {
             (opts.cols.max(1), opts.rows.max(1))
         };
+        let saved_display = load_saved_display_mode(&mut storage);
+        let preferred_display = opts.display_mode.unwrap_or(saved_display);
+        let initial_effective = if preferred_display == DisplayMode::Minimal {
+            DisplayMode::Minimal
+        } else {
+            DisplayMode::Classic
+        };
+
         let mut screen = ScreenBuffer::new(cols, rows);
-        screen.minimal = opts.minimal.unwrap_or_else(|| storage.get("tuiDisplay") == Some("minimal"));
+        screen.minimal = initial_effective == DisplayMode::Minimal;
         let sprites = SpriteAtlas::new(paths.clone());
 
-        let high_res = opts
-            .high_res
-            .unwrap_or_else(|| storage.get("tuiResolution") != Some("low"));
-        let gfx = TerminalGfx { sixel: opts.high_res == Some(true), ..Default::default() };
+        let gfx = TerminalGfx {
+            probe_started_at: Some(Instant::now()),
+            ..Default::default()
+        };
 
         let mut state = UiState::default();
-        state.high_res = high_res;
-        state.eco = opts.eco;
+        state.preferred_display = preferred_display;
+        state.effective_display = initial_effective;
+        state.full_status = FullStatus::Probing;
+        state.eco = opts
+            .eco
+            .unwrap_or_else(|| storage.get("tuiEco") == Some("on"));
+        state.update_check_enabled =
+            !opts.no_update_check && storage.get("tuiUpdateCheck") != Some("off");
         state.lang_code = lang_code;
         state.has_steam_save = paths.steam_save_path.is_some();
         state.steam_save_display = paths
@@ -157,6 +219,7 @@ impl App {
             .unwrap_or_default();
         state.save_path_display = save_path.display().to_string();
 
+        let (update_tx, update_rx) = mpsc::channel();
         let mut app = Self {
             opts,
             paths,
@@ -170,10 +233,15 @@ impl App {
             gfx,
             running: false,
             quit_requested: false,
+            restart_exe: None,
             dirty: true,
             music_tick: 0,
             effects_rng: SeedRng::from_entropy(),
             last_click_term: None,
+            update_tx,
+            update_rx,
+            pending_update_prompt: None,
+            updating_version: None,
         };
 
         // An explicit import replaces, rather than merges with, the local profile.
@@ -223,6 +291,14 @@ impl App {
         self.screen.width >= MIN_COLS && self.screen.height >= MIN_ROWS
     }
 
+    fn single_pane(&self) -> bool {
+        (self.screen.width as i32) < NARROW_TAB_THRESHOLD
+    }
+
+    fn center_visible(&self) -> bool {
+        !self.single_pane() || self.state.narrow_tab == 1
+    }
+
     fn invalidate_pointer(&mut self) {
         self.screen.hits.clear();
         self.state.mouse = Default::default();
@@ -236,23 +312,77 @@ impl App {
         self.state.shelf_rows = 1;
     }
 
+    pub fn evaluate_full_status(&self) -> FullStatus {
+        let (cw, ch) = (self.gfx.cw, self.gfx.ch);
+        let (cols, rows) = (self.screen.width, self.screen.height);
+        if !self.gfx.sixel && !self.gfx.kitty {
+            return match self.gfx.probe_status {
+                ProbeStatus::Pending => FullStatus::Probing,
+                ProbeStatus::Complete => FullStatus::UnsupportedProtocol,
+            };
+        }
+        let aspect = if ch > 0 { cw as f64 / ch as f64 } else { 0.0 };
+        let valid_cell = cw > 0 && ch > 0 && cw <= 64 && ch <= 128 && (0.25..=1.0).contains(&aspect);
+        if !valid_cell {
+            return FullStatus::InvalidCellSize { cw, ch };
+        }
+        let sixel_aligned = (1..=rows.min(6)).any(|n| n * ch % 6 == 0);
+        let proto = if self.gfx.sixel && sixel_aligned {
+            GfxProtocol::Sixel
+        } else if self.gfx.kitty {
+            GfxProtocol::Kitty
+        } else {
+            return FullStatus::SixelBandMismatch { rows, ch };
+        };
+        let width_px = cols.saturating_mul(cw);
+        let height_px = rows.saturating_mul(ch);
+        if (width_px as u64).saturating_mul(height_px as u64) > 12_000_000 {
+            return FullStatus::ViewportTooLarge { width_px, height_px };
+        }
+        FullStatus::Available(proto)
+    }
+
     fn update_graphics(&mut self) {
         let (cw, ch) = (self.gfx.cw, self.gfx.ch);
         let (cols, rows) = (self.screen.width, self.screen.height);
-        let aspect = cw as f64 / ch as f64;
-        let valid_cell = cw <= 64 && ch <= 128 && (0.25..=1.0).contains(&aspect);
+        let aspect = if ch > 0 { cw as f64 / ch as f64 } else { 0.0 };
+        let valid_cell = cw > 0 && ch > 0 && cw <= 64 && ch <= 128 && (0.25..=1.0).contains(&aspect);
         self.screen.text_aspect = if valid_cell { aspect } else { 0.5 };
-        let sixel_fits = self.gfx.kitty || (1..=rows.min(6)).any(|n| n * ch % 6 == 0);
-        let use_pixels = !self.screen.minimal && valid_cell && self.state.high_res && self.full_layout()
-            && (self.gfx.sixel || self.gfx.kitty)
-            && sixel_fits
-            && cols * rows <= 12_000_000 / (cw * ch);
-        if use_pixels {
-            let proto = if self.gfx.sixel { GfxProtocol::Sixel } else { GfxProtocol::Kitty };
-            self.screen.set_pixel_size(cw, ch, proto);
+
+        let full_status = self.evaluate_full_status();
+        self.state.full_status = full_status;
+
+        let old_effective = self.state.effective_display;
+        let effective = match self.state.preferred_display {
+            DisplayMode::Minimal => DisplayMode::Minimal,
+            DisplayMode::Classic => DisplayMode::Classic,
+            DisplayMode::Full => {
+                if full_status.is_available() && self.full_layout() {
+                    DisplayMode::Full
+                } else {
+                    DisplayMode::Classic
+                }
+            }
+        };
+        self.state.effective_display = effective;
+        self.screen.minimal = effective == DisplayMode::Minimal;
+
+        if effective == DisplayMode::Full {
+            if let FullStatus::Available(proto) = full_status {
+                self.screen.set_pixel_size(cw, ch, proto);
+            }
         } else {
             self.screen.set_pixel_size(0, 0, GfxProtocol::Text);
         }
+        if old_effective != effective {
+            self.invalidate_pointer();
+            if old_effective == DisplayMode::Minimal || effective == DisplayMode::Minimal {
+                self.state.crumb_particles.clear();
+                self.state.click_particles.clear();
+            }
+            self.screen.force_full_redraw = true;
+        }
+
         let w = (cols as f64 * cw as f64).max(320.0);
         let h = (rows as f64 * ch as f64).max(240.0);
         let sx = w / self.game.window_w.max(1.0);
@@ -269,10 +399,16 @@ impl App {
     pub fn handle_graphics_report(&mut self, report: GraphicsReport) {
         let old_size = (self.gfx.cw, self.gfx.ch);
         if let Some(s) = report.sixel {
-            self.gfx.sixel = s || self.opts.high_res == Some(true);
+            self.gfx.sixel = s;
+            // DA1 (\x1b[c) is sent after KITTY_QUERY, so DA1 completion marks the
+            // initial probe done while still accepting delayed capability reports later.
+            self.gfx.probe_status = ProbeStatus::Complete;
         }
         if let Some(k) = report.kitty {
             self.gfx.kitty = k;
+            if k {
+                self.gfx.probe_status = ProbeStatus::Complete;
+            }
         }
         if let Some(w) = report.width.filter(|&v| v != 0) {
             self.gfx.cw = w as usize;
@@ -286,9 +422,29 @@ impl App {
         self.update_graphics();
     }
 
+    pub fn check_probe_timeout(&mut self, now: Instant) -> bool {
+        if self.gfx.probe_status != ProbeStatus::Pending {
+            return false;
+        }
+        let Some(started) = self.gfx.probe_started_at else {
+            return false;
+        };
+        if now.saturating_duration_since(started) >= CAPABILITY_PROBE_TIMEOUT {
+            self.gfx.probe_status = ProbeStatus::Complete;
+            self.update_graphics();
+            return true;
+        }
+        false
+    }
+
     pub fn handle_resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(1), rows.max(1));
         if (cols, rows) != (self.screen.width, self.screen.height) {
+            if !self.single_pane() && (cols as i32) < NARROW_TAB_THRESHOLD
+                && (!self.game.on_menu.is_empty() || self.state.open_minigame.is_some())
+            {
+                self.state.narrow_tab = 1;
+            }
             self.invalidate_pointer();
             self.screen.set_pixel_size(0, 0, GfxProtocol::Text);
             self.screen.resize(cols, rows);
@@ -299,22 +455,282 @@ impl App {
         self.dirty = true;
     }
 
-    fn toggle_display(&mut self) {
-        self.screen.minimal = !self.screen.minimal;
-        self.storage.set("tuiDisplay", if self.screen.minimal { "minimal" } else { "full" });
-        self.invalidate_pointer();
-        self.state.crumb_particles.clear();
-        self.state.click_particles.clear();
-        self.screen.force_full_redraw = true;
-        self.update_graphics();
+    pub fn is_display_mode_selectable(&self, mode: DisplayMode) -> bool {
+        match mode {
+            DisplayMode::Minimal | DisplayMode::Classic => true,
+            DisplayMode::Full => !self.state.full_status.is_disabled(),
+        }
     }
 
-    pub fn toggle_resolution(&mut self) {
-        self.state.high_res = !self.state.high_res;
-        self.invalidate_pointer();
-        self.storage
-            .set("tuiResolution", if self.state.high_res { "high" } else { "low" });
+    pub fn active_selector_mode(&self) -> DisplayMode {
+        if self.state.preferred_display == DisplayMode::Full
+            && self.state.full_status == FullStatus::Probing
+        {
+            DisplayMode::Full
+        } else {
+            self.state.effective_display
+        }
+    }
+
+    pub fn set_display_mode(&mut self, mode: DisplayMode) -> bool {
+        if !self.is_display_mode_selectable(mode) {
+            return false;
+        }
+        self.state.preferred_display = mode;
+        self.storage.set("tuiDisplay", mode.as_str());
+        self.storage.remove("tuiResolution");
+        self.screen.force_full_redraw = true;
         self.update_graphics();
+        true
+    }
+
+    pub fn cycle_display_mode(&mut self) {
+        let available: Vec<DisplayMode> = DisplayMode::ALL
+            .into_iter()
+            .filter(|&m| self.is_display_mode_selectable(m))
+            .collect();
+        if available.len() <= 1 {
+            return;
+        }
+        let current = self.active_selector_mode();
+        let idx = available.iter().position(|&m| m == current).unwrap_or(0);
+        let next = available[(idx + 1) % available.len()];
+        self.set_display_mode(next);
+    }
+
+    pub fn toggle_eco(&mut self) {
+        self.state.eco = !self.state.eco;
+        self.storage.set("tuiEco", if self.state.eco { "on" } else { "off" });
+        self.dirty = true;
+    }
+
+    pub fn toggle_update_check(&mut self) {
+        self.state.update_check_enabled = !self.state.update_check_enabled;
+        self.storage.set(
+            "tuiUpdateCheck",
+            if self.state.update_check_enabled { "on" } else { "off" },
+        );
+        self.dirty = true;
+    }
+
+    pub fn start_background_update_check(&mut self, manual: bool) {
+        if self.state.update_in_progress {
+            return;
+        }
+        if manual {
+            if let Some(ver) = self.state.available_update.clone() {
+                self.open_update_prompt(&ver);
+                return;
+            }
+        } else {
+            if self.opts.headless || self.opts.no_update_check || !self.state.update_check_enabled {
+                return;
+            }
+            let now = now_ms();
+            if let Some(last) = self
+                .storage
+                .get("tuiUpdateCheckAt")
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                if now - last < updater::CHECK_INTERVAL_MS {
+                    return;
+                }
+            }
+        }
+        self.storage
+            .set("tuiUpdateCheckAt", format!("{:.0}", now_ms()));
+        if manual {
+            self.game.notify(
+                "Checking for updates...",
+                &format!("Current version: v{}", updater::CURRENT_VERSION),
+                [10, 0],
+                3.0,
+            );
+        }
+        let tx = self.update_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cc-update-check".into())
+            .spawn(move || match updater::fetch_latest_version() {
+                Ok(latest) => {
+                    if updater::is_newer(&latest, updater::CURRENT_VERSION) {
+                        let _ = tx.send(UpdateEvent::CheckFound {
+                            version: latest,
+                            manual,
+                        });
+                    } else {
+                        let _ = tx.send(UpdateEvent::CheckUpToDate { latest, manual });
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(UpdateEvent::CheckFailed { error, manual });
+                }
+            });
+    }
+
+    pub fn open_update_prompt(&mut self, version: &str) {
+        let body = format!(
+            "<h3>Fresh batch out of the oven!</h3>\
+             <div class=\"block\">\
+               <b>Cookie Clicker TUI v{version}</b> is now available.<br>\
+               <small>Currently running v{}.</small><br><br>\
+               Download, verify SHA-256, replace this binary, and restart right back into your bakery?<br>\
+               <small>Your bakery is saved automatically before restarting.</small>\
+             </div>",
+            updater::CURRENT_VERSION
+        );
+        self.game.open_prompt(
+            "UpdateAvailable",
+            body,
+            vec![
+                PromptOption {
+                    label: "Update & Restart".into(),
+                    action: format!("update:install:{version}"),
+                },
+                PromptOption {
+                    label: "Later".into(),
+                    action: "close".into(),
+                },
+                PromptOption {
+                    label: format!("Skip v{version}"),
+                    action: format!("update:skip:{version}"),
+                },
+            ],
+            false,
+        );
+        self.dirty = true;
+    }
+
+    fn begin_self_update(&mut self, version: &str) {
+        if self.state.update_in_progress {
+            return;
+        }
+        if !self.opts.ephemeral && !self.save_now() {
+            self.game.open_prompt(
+                "UpdateFailed",
+                "<h3>Could not save bakery</h3><div class=\"block\">Aborting update so no cookies are lost. Check write permissions on your save file and try again.</div>".into(),
+                vec![PromptOption { label: "OK".into(), action: "close".into() }],
+                false,
+            );
+            return;
+        }
+        self.state.update_in_progress = true;
+        self.updating_version = Some(version.to_string());
+        self.game.open_prompt(
+            "UpdateProgress",
+            format!(
+                "<h3>Baking update v{version}...</h3>\
+                 <div class=\"block\">\
+                   Preparing download...<br><br>\
+                   <small>Your bakery has already been saved safely.</small>\
+                 </div>"
+            ),
+            vec![],
+            true,
+        );
+        self.dirty = true;
+        let tx = self.update_tx.clone();
+        let ver = version.to_string();
+        let _ = std::thread::Builder::new()
+            .name("cc-update-install".into())
+            .spawn(move || {
+                let res = updater::download_and_install(&ver, |stage| {
+                    let _ = tx.send(UpdateEvent::InstallProgress(stage.to_string()));
+                });
+                match res {
+                    Ok(exe) => {
+                        let _ = tx.send(UpdateEvent::InstallDone(exe));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UpdateEvent::InstallFailed(err));
+                    }
+                }
+            });
+    }
+
+    pub fn poll_updater(&mut self) {
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                UpdateEvent::CheckFound { version, manual } => {
+                    self.state.available_update = Some(version.clone());
+                    let skipped = !manual
+                        && self.storage.get("tuiSkippedUpdate") == Some(version.as_str());
+                    if !skipped {
+                        self.pending_update_prompt = Some(version);
+                    }
+                    self.dirty = true;
+                }
+                UpdateEvent::CheckUpToDate { latest, manual } => {
+                    if manual {
+                        self.game.notify(
+                            "Up to date!",
+                            &format!(
+                                "Cookie Clicker TUI v{} is already the latest batch (v{latest}).",
+                                updater::CURRENT_VERSION
+                            ),
+                            [10, 0],
+                            4.0,
+                        );
+                        self.dirty = true;
+                    }
+                }
+                UpdateEvent::CheckFailed { error, manual } => {
+                    if manual {
+                        self.game.notify("Update check failed", &error, [15, 5], 5.0);
+                        self.dirty = true;
+                    }
+                }
+                UpdateEvent::InstallProgress(stage) => {
+                    let ver = self.updating_version.as_deref().unwrap_or("latest");
+                    self.game.open_prompt(
+                        "UpdateProgress",
+                        format!(
+                            "<h3>Baking update v{ver}...</h3>\
+                             <div class=\"block\">\
+                               {stage}<br><br>\
+                               <small>Your bakery has already been saved safely.</small>\
+                             </div>"
+                        ),
+                        vec![],
+                        true,
+                    );
+                    self.dirty = true;
+                }
+                UpdateEvent::InstallDone(exe) => {
+                    self.state.update_in_progress = false;
+                    self.restart_exe = Some(exe);
+                    self.quit_requested = true;
+                    self.dirty = true;
+                }
+                UpdateEvent::InstallFailed(err) => {
+                    self.state.update_in_progress = false;
+                    self.updating_version = None;
+                    self.game.open_prompt(
+                        "UpdateFailed",
+                        format!(
+                            "<h3>Update couldn't finish</h3>\
+                             <div class=\"block\">\
+                               {err}<br><br>\
+                               <small>Your save is intact. You can also download releases at github.com/{}</small>\
+                             </div>",
+                            updater::REPO
+                        ),
+                        vec![PromptOption { label: "OK".into(), action: "close".into() }],
+                        false,
+                    );
+                    self.dirty = true;
+                }
+            }
+        }
+        if !self.state.update_in_progress
+            && !self.game.prompt_on
+            && !self.game.on_ascend
+            && !self.game.timedout
+            && self.state.custom_modal.is_none()
+        {
+            if let Some(ver) = self.pending_update_prompt.take() {
+                self.open_update_prompt(&ver);
+            }
+        }
     }
 
     pub fn sync_music(&mut self, force: bool) {
@@ -563,7 +979,7 @@ impl App {
     pub fn compute_layout(&self) -> Layout {
         let w = (self.screen.width as i32).max(1);
         let h = (self.screen.height as i32).max(1);
-        if w < NARROW_TAB_THRESHOLD {
+        if self.single_pane() {
             // Ultra-narrow terminal: full-width single-pane view beneath a 1-row tab bar
             let pane = PanelRect { x: 0, y: 1.min(h - 1), w, h: (h - 1).max(1) };
             return Layout {
@@ -615,11 +1031,13 @@ impl App {
 
         if self.game.on_ascend || self.game.ascend_timer > 0 {
             render_ascension_screen(&mut self.screen, &mut self.state, &self.game, &mut self.sprites);
-        } else if (self.screen.width as i32) < NARROW_TAB_THRESHOLD {
+        } else if self.single_pane() {
             // Ultra-narrow responsive single-pane mode: 1-row switcher bar + active pane full-width
             let w = self.screen.width as i32;
             let lay = self.compute_layout();
-            let labels = ["Cookie", "Empire", "Store"];
+            let labels = if w >= 24 { ["Cookie", "Empire", "Store"] }
+                else if w >= 18 { ["Bake", "Main", "Store"] }
+                else { ["B", "M", "S"] };
             let tab_w = (w / 3).max(1);
             for (idx, lbl) in labels.iter().enumerate() {
                 let tx = idx as i32 * tab_w;
@@ -1021,10 +1439,13 @@ impl App {
                 self.game.click_special_pic();
             }
             HitAction::ShowMenu(m) => {
-                if self.game.on_menu == m {
+                if self.center_visible() && self.game.on_menu == m {
                     self.game.on_menu.clear();
                 } else {
                     self.game.on_menu = m;
+                    if self.single_pane() {
+                        self.state.narrow_tab = 1;
+                    }
                 }
             }
             HitAction::OpenAscendPrompt => {
@@ -1129,8 +1550,10 @@ impl App {
                     _ => {}
                 }
             }
-            HitAction::ToggleDisplay => self.toggle_display(),
-            HitAction::ToggleResolution => self.toggle_resolution(),
+            HitAction::SetDisplayMode(mode) => {
+                self.set_display_mode(mode);
+            }
+            HitAction::ToggleEco => self.toggle_eco(),
             HitAction::AdjustVolume(d) => {
                 self.game.volume = (self.game.volume + d as f64).clamp(0.0, 100.0);
             }
@@ -1205,6 +1628,8 @@ impl App {
             HitAction::CheckModData => {
                 self.game.open_prompt("ModData", "<h3>Mod Save Data</h3>".into(), vec![], false);
             }
+            HitAction::CheckForUpdates => self.start_background_update_check(true),
+            HitAction::ToggleUpdateCheck => self.toggle_update_check(),
             HitAction::ToggleHelp => {
                 self.state.show_help = !self.state.show_help;
             }
@@ -1890,6 +2315,18 @@ impl App {
                 self.game.level_up_building(bid, false);
             }
             self.game.close_prompt();
+        } else if let Some(ver) = action.strip_prefix("update:install:") {
+            let ver = ver.to_string();
+            self.begin_self_update(&ver);
+        } else if let Some(ver) = action.strip_prefix("update:skip:") {
+            self.storage.set("tuiSkippedUpdate", ver);
+            self.game.close_prompt();
+            self.game.notify(
+                "Update skipped",
+                &format!("Won't remind you again for v{ver}. Check anytime in Options."),
+                [10, 0],
+                4.0,
+            );
         } else {
             self.game.close_prompt();
         }
@@ -2172,6 +2609,12 @@ impl App {
             self.state.scroll_by("ascendList", delta, 1000);
             return;
         }
+        if !self.center_visible() {
+            if self.state.narrow_tab == 2 {
+                self.state.scroll_by("buildings", delta, 100);
+            }
+            return;
+        }
         match self.game.on_menu.as_str() {
             "prefs" => self.state.scroll_by("options", delta, 1000),
             "stats" => self.state.scroll_by("stats", delta, 1000),
@@ -2183,7 +2626,7 @@ impl App {
                 Some("Wizard tower") => self.state.scroll_by("grimoire", delta, 100),
                 _ => {
                     let lay = self.compute_layout();
-                    if self.state.mouse.x >= lay.mid.x && self.state.mouse.x < lay.mid.x + lay.mid.w {
+                    if self.single_pane() || lay.mid.contains(self.state.mouse.x, self.state.mouse.y) {
                         self.state.scroll_by("centerBuildings", delta, 100);
                     } else {
                         self.state.scroll_by("buildings", delta, 100);
@@ -2211,9 +2654,15 @@ impl App {
             );
             return;
         }
+        let name = BUILDINGS[bid].name;
+        let hidden = !self.center_visible() || !self.game.on_menu.is_empty();
         self.game.on_menu.clear();
-        let name = BUILDINGS[bid].name.to_string();
-        self.dispatch_action(HitAction::ToggleMinigame(name), 0, 0, false, false);
+        if self.single_pane() {
+            self.state.narrow_tab = 1;
+        }
+        if !hidden || self.state.open_minigame.as_deref() != Some(name) {
+            self.dispatch_action(HitAction::ToggleMinigame(name.into()), 0, 0, false, false);
+        }
     }
 
     pub fn handle_key(&mut self, ev: KeyEvent) {
@@ -2228,13 +2677,10 @@ impl App {
             return;
         }
         if name == "f7" {
-            self.toggle_display();
+            self.cycle_display_mode();
             return;
         }
-        if (ev.ctrl && name == "l") || name == "f6" {
-            if name == "f6" {
-                self.toggle_resolution();
-            }
+        if ev.ctrl && name == "l" {
             self.screen.force_full_redraw = true;
             self.dirty = true;
             return;
@@ -2472,6 +2918,14 @@ impl App {
             return;
         }
 
+        // Prompts, text inputs and the ascension map handle their own arrow keys above.
+        if self.single_pane() && matches!(name.as_str(), "left" | "right") {
+            let step = if name == "left" { 2 } else { 1 };
+            self.state.narrow_tab = (self.state.narrow_tab + step) % 3;
+            self.dirty = true;
+            return;
+        }
+
         // Scroll navigation keys
         match name.as_str() {
             "up" => { self.scroll_active_panel(-1); self.dirty = true; return; }
@@ -2483,7 +2937,7 @@ impl App {
             _ => {}
         }
 
-        if name == "tab" && self.game.on_menu == "prefs" {
+        if name == "tab" && self.center_visible() && self.game.on_menu == "prefs" {
             let order = ["save", "audio", "view", "play"];
             let idx = order.iter().position(|&s| s == self.state.options_jump).unwrap_or(0);
             let next = if ev.shift { (idx + order.len() - 1) % order.len() } else { (idx + 1) % order.len() };
@@ -2491,7 +2945,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        if name == "tab" && self.game.on_menu == "stats" {
+        if name == "tab" && self.center_visible() && self.game.on_menu == "stats" {
             let order = ["overview", "upgrades", "achievs"];
             let idx = order.iter().position(|&s| s == self.state.stats_tab).unwrap_or(0);
             let next = if ev.shift { (idx + order.len() - 1) % order.len() } else { (idx + 1) % order.len() };
@@ -2697,18 +3151,41 @@ mod tests {
     use cookie_engine::data::ACHIEVEMENTS;
     use cookie_engine::state::upgrade_id_by_name;
 
-    fn make_fresh_app(cols: usize, rows: usize, high_res: bool) -> App {
+    fn make_fresh_app(cols: usize, rows: usize, full_pixels: bool) -> App {
         let opts = AppOptions {
             fresh: true,
             headless: true,
             ephemeral: true,
             no_audio: true,
-            high_res: Some(high_res),
+            display_mode: Some(if full_pixels { DisplayMode::Full } else { DisplayMode::Classic }),
             cols,
             rows,
             ..Default::default()
         };
-        App::new(opts).expect("fresh App::new should succeed")
+        let mut app = App::new(opts).expect("fresh App::new should succeed");
+        if full_pixels {
+            app.handle_graphics_report(GraphicsReport {
+                sixel: Some(true),
+                kitty: None,
+                width: Some(10),
+                height: Some(20),
+            });
+        }
+        app
+    }
+
+    fn make_probing_app(cols: usize, rows: usize, display_mode: Option<DisplayMode>) -> App {
+        App::new(AppOptions {
+            fresh: true,
+            headless: true,
+            ephemeral: true,
+            no_audio: true,
+            display_mode,
+            cols,
+            rows,
+            ..Default::default()
+        })
+        .expect("probing App::new should succeed")
     }
 
     #[test]
@@ -2949,9 +3426,11 @@ mod tests {
 
     #[test]
     fn faded_events_do_not_intercept_clicks_and_moving_events_follow_the_frame() {
-        for (high, minimal) in [(false, false), (true, false), (true, true)] {
-            let mut app = make_fresh_app(80, 24, high);
-            if minimal { app.toggle_display(); }
+        for mode in DisplayMode::ALL {
+            let mut app = make_fresh_app(80, 24, mode == DisplayMode::Full);
+            if mode == DisplayMode::Minimal {
+                app.set_display_mode(DisplayMode::Minimal);
+            }
             let id = app.game.spawn_shimmer("golden", "frenzy", Some(false), false, false);
             let key = format!("shimmer-{id}");
             app.game.shimmers[0].opacity = 0.01;
@@ -3323,7 +3802,7 @@ mod tests {
         let (x, y) = target(&app, "optionsSection-view");
         app.handle_mouse(mouse(MouseKind::Down, x, y));
         app.render_to_buffer();
-        let (x, y) = target(&app, "displayToggle");
+        let (x, y) = target(&app, "displayMode-full");
         app.handle_mouse(mouse(MouseKind::Down, x, y));
         app.render_to_buffer();
         assert!(app.screen.pixels.is_some());
@@ -3333,10 +3812,46 @@ mod tests {
     }
 
     #[test]
+    fn narrow_shortcuts_reveal_their_controls_and_scroll_only_the_visible_pane() {
+        let mut app = make_probing_app(80, 24, Some(DisplayMode::Minimal));
+        let key = |app: &mut App, name: &str| {
+            app.handle_key(KeyEvent { name: name.into(), ch: name.into(), ctrl: false, shift: false, alt: false });
+            app.render_to_buffer();
+        };
+        app.game.earn(1e15);
+        app.game.get_free_building(5, 1);
+        app.game.buildings[5].level = 1;
+        app.game.notes.clear();
+        key(&mut app, "o");
+        app.handle_resize(20, 10);
+        app.render_to_buffer();
+        key(&mut app, "tab");
+        key(&mut app, "tab");
+        let (_, y) = target(&app, "displayMode-minimal");
+        assert!(y < 10);
+        key(&mut app, "right");
+        target(&app, "product-0");
+        key(&mut app, "down");
+        assert!(app.screen.hits.find_by_id("product-0").is_none());
+        target(&app, "product-1");
+        key(&mut app, "right");
+        target(&app, "bigCookie");
+        key(&mut app, "o");
+        target(&app, "displayMode-minimal");
+        app.handle_resize(32, 20);
+        key(&mut app, "2");
+        target(&app, "marketChartModeBtn");
+        key(&mut app, "left");
+        target(&app, "bigCookie");
+        key(&mut app, "2");
+        target(&app, "marketChartModeBtn");
+    }
+
+    #[test]
     fn minimal_crowded_bakery_keeps_individual_wrinklers_and_special_tabs_clickable() {
         for (cols, rows) in [(75, 18), (80, 24)] {
             let mut app = make_fresh_app(cols, rows, false);
-            app.toggle_display();
+            app.set_display_mode(DisplayMode::Minimal);
             app.game.elder_wrath = 3;
             app.game.special_tabs = vec!["santa".into(), "dragon".into()];
             app.game.dragon_level = cookie_engine::data::DRAGON_LEVELS.len() - 1;
@@ -3407,13 +3922,14 @@ mod tests {
         assert!((app.game.shimmers[0].y - 700.0).abs() < 0.001);
         app.handle_mouse(mouse(MouseKind::Down, 1, 1));
         assert_eq!((app.game.mouse_x, app.game.mouse_y), (12.0, 30.0));
-        app.toggle_resolution();
+        app.set_display_mode(DisplayMode::Classic);
         app.render_to_buffer();
         let cookie = app.screen.hits.find_by_id("bigCookie").unwrap();
         assert!((cookie.w * 8 - cookie.h * 20).abs() <= 10);
-        app.toggle_resolution();
+        app.set_display_mode(DisplayMode::Full);
         app.handle_graphics_report(GraphicsReport { width: Some(65), ..Default::default() });
         assert!(app.screen.pixels.is_none());
+        assert!(matches!(app.state.full_status, FullStatus::InvalidCellSize { cw: 65, .. }));
         app.render_to_buffer();
         assert!(app.screen.render_diff().contains("\x1b[2J"));
     }
@@ -3472,7 +3988,10 @@ mod tests {
             (75, 18, false), (80, 24, false), (92, 70, false), (212, 32, false), (75, 18, false),
             (75, 18, true), (80, 24, true), (92, 70, true), (212, 32, true), (75, 18, true),
         ] {
-            if app.screen.minimal != minimal { app.toggle_display(); }
+            let target_mode = if minimal { DisplayMode::Minimal } else { DisplayMode::Classic };
+            if app.state.effective_display != target_mode {
+                app.set_display_mode(target_mode);
+            }
             app.handle_resize(cols, rows);
             let mid = app.compute_layout().mid;
             assert!(mid.w >= 24);
@@ -3506,9 +4025,11 @@ mod tests {
     #[test]
     fn responsive_layout_sixel_halfblock_and_minimal_rendering() {
         for &(cols, rows) in &[(75usize, 18usize), (80, 24), (120, 36), (180, 50)] {
-            for (high_res, minimal) in [(true, false), (false, false), (true, true)] {
-                let mut app = make_fresh_app(cols, rows, high_res);
-                if minimal { app.toggle_display(); }
+            for mode in DisplayMode::ALL {
+                let mut app = make_fresh_app(cols, rows, mode == DisplayMode::Full);
+                if mode == DisplayMode::Minimal {
+                    app.set_display_mode(DisplayMode::Minimal);
+                }
                 app.game.earn(1e12);
                 for bid in 0..8 {
                     app.game.get_free_building(bid, 15);
@@ -3523,7 +4044,7 @@ mod tests {
                     app.game.on_menu = menu.into();
                     app.render_to_buffer();
                     let out = app.screen.render_diff();
-                    assert!(!out.is_empty(), "render_diff should emit bytes for {cols}x{rows} high_res={high_res} menu={menu}");
+                    assert!(!out.is_empty(), "render_diff should emit bytes for {cols}x{rows} mode={mode:?} menu={menu}");
                 }
                 app.game.on_menu.clear();
                 app.state.show_help = true;
@@ -3543,9 +4064,11 @@ mod tests {
     fn resizable_tiny_windows_and_parity_regressions() {
         // 1. Fully resizable terminals down to ultra-small sizes (no "Resize to 75x18" lockout!)
         for &(cols, rows) in &[(20usize, 10usize), (35, 15), (45, 18), (60, 14), (74, 17)] {
-            for (high_res, minimal) in [(true, false), (false, false), (true, true)] {
-                let mut app = make_fresh_app(cols, rows, high_res);
-                if minimal { app.toggle_display(); }
+            for mode in DisplayMode::ALL {
+                let mut app = make_fresh_app(cols, rows, mode == DisplayMode::Full);
+                if mode == DisplayMode::Minimal {
+                    app.set_display_mode(DisplayMode::Minimal);
+                }
                 app.game.earn(1e12);
                 for bid in 0..8 {
                     app.game.get_free_building(bid, 15);
@@ -3618,5 +4141,323 @@ mod tests {
         q_app.execute_prompt_option("SpendLump", "lump:garden");
         assert!(!q_app.game.prompt_on);
         assert_eq!(q_app.game.lumps, 4.0);
+    }
+
+    #[test]
+    fn display_mode_probes_sixel_kitty_neither_and_delayed_timeout() {
+        // 1. Before probe finishes: Probing (NOT assumed unsupported), Full not disabled!
+        let mut app = make_probing_app(120, 36, None);
+        assert_eq!(app.state.preferred_display, DisplayMode::Full);
+        assert_eq!(app.state.full_status, FullStatus::Probing);
+        assert_eq!(app.state.effective_display, DisplayMode::Classic);
+        assert!(app.is_display_mode_selectable(DisplayMode::Full));
+
+        // 2. Sixel-only terminal: DA1 reports sixel=true -> activates Full via Sixel
+        app.handle_graphics_report(GraphicsReport {
+            sixel: Some(true),
+            kitty: None,
+            width: Some(10),
+            height: Some(20),
+        });
+        assert_eq!(app.state.full_status, FullStatus::Available(GfxProtocol::Sixel));
+        assert_eq!(app.state.effective_display, DisplayMode::Full);
+        assert_eq!(app.screen.protocol, GfxProtocol::Sixel);
+        assert!(app.screen.pixels.is_some());
+
+        // 3. Kitty-only terminal: Kitty reply arrives, then DA1 reports sixel=false -> stays Kitty!
+        let mut kitty_app = make_probing_app(120, 36, None);
+        kitty_app.handle_graphics_report(GraphicsReport {
+            kitty: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(kitty_app.state.full_status, FullStatus::Available(GfxProtocol::Kitty));
+        assert_eq!(kitty_app.state.effective_display, DisplayMode::Full);
+        kitty_app.handle_graphics_report(GraphicsReport {
+            sixel: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(kitty_app.state.full_status, FullStatus::Available(GfxProtocol::Kitty));
+        assert_eq!(kitty_app.state.effective_display, DisplayMode::Full);
+        assert_eq!(kitty_app.screen.protocol, GfxProtocol::Kitty);
+
+        // 4. Delayed Kitty reply arriving AFTER DA1 (sixel=false) promotes Full seamlessly!
+        let mut delayed = make_probing_app(120, 36, None);
+        delayed.handle_graphics_report(GraphicsReport {
+            sixel: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(delayed.state.full_status, FullStatus::UnsupportedProtocol);
+        assert_eq!(delayed.state.effective_display, DisplayMode::Classic);
+        assert_eq!(delayed.state.preferred_display, DisplayMode::Full);
+        delayed.handle_graphics_report(GraphicsReport {
+            kitty: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(delayed.state.full_status, FullStatus::Available(GfxProtocol::Kitty));
+        assert_eq!(delayed.state.effective_display, DisplayMode::Full);
+
+        // 5. Bounded timeout when terminal never replies to DA1 or Kitty
+        let mut silent = make_probing_app(120, 36, None);
+        let started = silent.gfx.probe_started_at.unwrap();
+        assert!(!silent.check_probe_timeout(started + Duration::from_millis(200)));
+        assert_eq!(silent.state.full_status, FullStatus::Probing);
+        assert!(silent.check_probe_timeout(started + CAPABILITY_PROBE_TIMEOUT));
+        assert_eq!(silent.state.full_status, FullStatus::UnsupportedProtocol);
+        assert_eq!(silent.state.effective_display, DisplayMode::Classic);
+        assert_eq!(silent.state.preferred_display, DisplayMode::Full);
+
+        // 6. Launching in Minimal still accepts Kitty/Sixel probe replies immediately
+        let mut min_start = make_probing_app(120, 36, Some(DisplayMode::Minimal));
+        assert_eq!(min_start.state.effective_display, DisplayMode::Minimal);
+        min_start.handle_graphics_report(GraphicsReport {
+            kitty: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(min_start.state.full_status, FullStatus::Available(GfxProtocol::Kitty));
+        assert_eq!(min_start.state.effective_display, DisplayMode::Minimal);
+        assert!(min_start.set_display_mode(DisplayMode::Full));
+        assert_eq!(min_start.state.effective_display, DisplayMode::Full);
+        assert_eq!(min_start.screen.protocol, GfxProtocol::Kitty);
+
+        // 7. --full NEVER fakes Sixel support before terminal reports it!
+        let mut full_flag = make_probing_app(120, 36, Some(DisplayMode::Full));
+        assert!(!full_flag.gfx.sixel);
+        full_flag.handle_graphics_report(GraphicsReport {
+            sixel: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(full_flag.state.full_status, FullStatus::UnsupportedProtocol);
+        assert_eq!(full_flag.state.effective_display, DisplayMode::Classic);
+        assert!(full_flag.screen.pixels.is_none());
+    }
+
+    #[test]
+    fn display_mode_selector_f7_disabled_hover_resizing_and_menu_preservation() {
+        // Unsupported terminal: Full is disabled with hover tooltip; F7 skips Full; F6 is no-op.
+        let mut app = make_probing_app(120, 36, Some(DisplayMode::Full));
+        app.handle_graphics_report(GraphicsReport {
+            sixel: Some(false),
+            ..Default::default()
+        });
+        app.game.earn(50_000.0);
+        app.game.cookie_clicks = 17;
+        app.game.on_menu = "prefs".into();
+        app.state.scroll_set("options", 0);
+        app.render_to_buffer();
+        assert!(
+            app.screen.hits.find_by_id("optionsSection-view").is_none(),
+            "Classic/Full Options should match real Cookie Clicker (no fake 4-tab bar)"
+        );
+
+        // Full button exists, has NO click handler, HAS hover tooltip, and hovering shows tooltip
+        let full_hit = app.screen.hits.find_by_id("displayMode-full").expect("Full button present").clone();
+        assert!(full_hit.on_click.is_none(), "Disabled Full button must not be clickable");
+        assert!(full_hit.tooltip.is_some(), "Disabled Full button must retain hover tooltip");
+        app.handle_mouse(mouse(MouseKind::Move, full_hit.x + full_hit.w / 2, full_hit.y));
+        app.render_to_buffer();
+        assert!(app.state.tooltip_rect.is_some(), "Hovering disabled Full button shows tooltip");
+
+        // Clicking disabled Full button does nothing and preserves menu & progress
+        app.handle_mouse(mouse(MouseKind::Down, full_hit.x + full_hit.w / 2, full_hit.y));
+        assert_eq!(app.state.effective_display, DisplayMode::Classic);
+        assert_eq!(app.game.on_menu, "prefs");
+
+        // F7 cycles Classic -> Minimal -> Classic (skipping disabled Full) without closing menu or resetting progress
+        let f7 = KeyEvent { name: "f7".into(), ch: String::new(), ctrl: false, shift: false, alt: false };
+        let f6 = KeyEvent { name: "f6".into(), ch: String::new(), ctrl: false, shift: false, alt: false };
+        app.handle_key(f6.clone());
+        assert_eq!(app.state.effective_display, DisplayMode::Classic, "F6 must no longer toggle resolution");
+        app.handle_key(f7.clone());
+        assert_eq!(app.state.effective_display, DisplayMode::Minimal);
+        assert_eq!(app.game.on_menu, "prefs");
+        assert_eq!(app.game.cookie_clicks, 17);
+        app.handle_key(f7.clone());
+        assert_eq!(app.state.effective_display, DisplayMode::Classic);
+        assert_eq!(app.game.on_menu, "prefs");
+
+        // Supported Sixel terminal: F7 cycles all 3 modes; temporary buffer limits restore Full after resize!
+        let mut sx = make_fresh_app(120, 36, true);
+        sx.game.on_menu = "prefs".into();
+        sx.handle_key(f7.clone());
+        assert_eq!(sx.state.effective_display, DisplayMode::Minimal);
+        sx.handle_key(f7.clone());
+        assert_eq!(sx.state.effective_display, DisplayMode::Classic);
+        sx.handle_key(f7.clone());
+        assert_eq!(sx.state.effective_display, DisplayMode::Full);
+        assert_eq!(sx.game.on_menu, "prefs");
+
+        // Temporary viewport pixel limit (>12M px) != UnsupportedProtocol, and resizing back restores Full!
+        sx.handle_resize(900, 700);
+        assert!(matches!(sx.state.full_status, FullStatus::ViewportTooLarge { .. }));
+        assert_eq!(sx.state.effective_display, DisplayMode::Classic);
+        assert_eq!(sx.state.preferred_display, DisplayMode::Full);
+        sx.handle_resize(120, 36);
+        assert_eq!(sx.state.full_status, FullStatus::Available(GfxProtocol::Sixel));
+        assert_eq!(sx.state.effective_display, DisplayMode::Full);
+        assert!(sx.screen.pixels.is_some());
+
+        // Sixel band alignment restriction (1 row with ch=19) restores Full when resized taller
+        sx.handle_graphics_report(GraphicsReport { width: Some(9), height: Some(19), ..Default::default() });
+        sx.handle_resize(80, 1);
+        assert!(matches!(sx.state.full_status, FullStatus::SixelBandMismatch { rows: 1, ch: 19 }));
+        assert_eq!(sx.state.effective_display, DisplayMode::Classic);
+        sx.handle_resize(80, 24);
+        assert_eq!(sx.state.full_status, FullStatus::Available(GfxProtocol::Sixel));
+        assert_eq!(sx.state.effective_display, DisplayMode::Full);
+
+        // Narrow terminal widths keep all 3 display buttons inside the Options pane
+        for &(cols, rows) in &[(20usize, 14usize), (32, 18), (48, 22), (80, 24), (140, 40)] {
+            sx.handle_resize(cols, rows);
+            sx.state.narrow_tab = 1;
+            sx.game.on_menu = "prefs".into();
+            sx.state.scroll_set("options", 0);
+            sx.render_to_buffer();
+            for step in 0..16 {
+                if sx.screen.hits.find_by_id("displayMode-full").is_some() {
+                    break;
+                }
+                sx.state.scroll_set("options", step + 1);
+                sx.render_to_buffer();
+            }
+            let mid = sx.compute_layout().mid;
+            for id in ["displayMode-minimal", "displayMode-classic", "displayMode-full"] {
+                let r = sx.screen.hits.find_by_id(id).unwrap_or_else(|| panic!("missing {id} at {cols}x{rows}"));
+                assert!(
+                    mid.contains(r.x, r.y) && mid.contains(r.x + r.w - 1, r.y),
+                    "{id} ({:?}) outside mid ({:?}) at {cols}x{rows}",
+                    (r.x, r.y, r.w),
+                    mid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn display_mode_storage_migration_fallback_preservation_and_eco_independence() {
+        let dir = std::env::temp_dir().join(format!(
+            "cookie_display_mig_{}_{}",
+            std::process::id(),
+            now_ms() as u64
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // 1. Migrate legacy tuiDisplay="full" + tuiResolution="low" -> Classic, removing tuiResolution
+        let path1 = dir.join("mig_classic.json");
+        fs::write(&path1, "{\n  \"tuiDisplay\": \"full\",\n  \"tuiResolution\": \"low\"\n}\n").unwrap();
+        let mut s1 = LocalStorage::load(&path1, true);
+        assert_eq!(load_saved_display_mode(&mut s1), DisplayMode::Classic);
+        assert_eq!(s1.get("tuiDisplay"), Some("classic"));
+        assert_eq!(s1.get("tuiResolution"), None);
+
+        // 2. Migrate legacy tuiDisplay="minimal" + tuiResolution="low" -> Minimal, removing tuiResolution
+        let path2 = dir.join("mig_minimal.json");
+        fs::write(&path2, "{\n  \"tuiDisplay\": \"minimal\",\n  \"tuiResolution\": \"low\"\n}\n").unwrap();
+        let mut s2 = LocalStorage::load(&path2, true);
+        assert_eq!(load_saved_display_mode(&mut s2), DisplayMode::Minimal);
+        assert_eq!(s2.get("tuiDisplay"), Some("minimal"));
+        assert_eq!(s2.get("tuiResolution"), None);
+
+        // 3. Migrate legacy tuiResolution="low" (no tuiDisplay) -> Classic
+        let path3 = dir.join("mig_res_only.json");
+        fs::write(&path3, "{\n  \"tuiResolution\": \"low\"\n}\n").unwrap();
+        let mut s3 = LocalStorage::load(&path3, true);
+        assert_eq!(load_saved_display_mode(&mut s3), DisplayMode::Classic);
+        assert_eq!(s3.get("tuiDisplay"), Some("classic"));
+        assert_eq!(s3.get("tuiResolution"), None);
+
+        // 4. Saved "full" launched on incompatible terminal falls back to Classic WITHOUT overwriting storage.json!
+        let mut paths = AppPaths::discover(None);
+        paths.storage_path = dir.join("preserve_full.json");
+        paths.default_save_path = dir.join("save.txt");
+        fs::write(&paths.storage_path, "{\n  \"tuiDisplay\": \"full\"\n}\n").unwrap();
+        let mut app = App::with_paths(
+            AppOptions {
+                fresh: true,
+                headless: true,
+                ephemeral: false,
+                no_audio: true,
+                eco: Some(true), // Eco must NOT alter display_mode!
+                cols: 120,
+                rows: 36,
+                ..Default::default()
+            },
+            paths.clone(),
+        )
+        .unwrap();
+        assert!(app.state.eco, "Eco enabled via --eco");
+        assert_eq!(app.state.preferred_display, DisplayMode::Full, "Eco must not change display mode");
+        app.handle_graphics_report(GraphicsReport {
+            sixel: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(app.state.effective_display, DisplayMode::Classic);
+        assert_eq!(app.state.preferred_display, DisplayMode::Full);
+        let persisted = LocalStorage::load(&paths.storage_path, true);
+        assert_eq!(
+            persisted.get("tuiDisplay"),
+            Some("full"),
+            "Fallback to Classic must NOT overwrite saved Full preference"
+        );
+
+        // 5. Toggling Eco in Options is independent of DisplayMode
+        app.toggle_eco();
+        assert!(!app.state.eco);
+        assert_eq!(app.state.preferred_display, DisplayMode::Full);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_updater_prompt_skip_and_progress_flow() {
+        let mut app = make_fresh_app(120, 36, true);
+        // Simulate background check discovering a newer release
+        app.update_tx
+            .send(UpdateEvent::CheckFound {
+                version: "9.9.9".into(),
+                manual: false,
+            })
+            .unwrap();
+        app.poll_updater();
+        assert_eq!(app.state.available_update.as_deref(), Some("9.9.9"));
+        assert!(app.game.prompt_on);
+        assert_eq!(
+            app.game.active_prompt.as_ref().map(|p| p.id.as_str()),
+            Some("UpdateAvailable")
+        );
+        app.render_to_buffer();
+        assert!(app.screen.hits.find_by_id("promptBtn-0").is_some());
+        assert!(app.screen.hits.find_by_id("promptBtn-1").is_some());
+        assert!(app.screen.hits.find_by_id("promptBtn-2").is_some());
+
+        // Skipping records skipped version and suppresses repeat automatic prompts
+        app.execute_prompt_option("UpdateAvailable", "update:skip:9.9.9");
+        assert!(!app.game.prompt_on);
+        assert_eq!(app.storage.get("tuiSkippedUpdate"), Some("9.9.9"));
+        app.update_tx
+            .send(UpdateEvent::CheckFound {
+                version: "9.9.9".into(),
+                manual: false,
+            })
+            .unwrap();
+        app.poll_updater();
+        assert!(!app.game.prompt_on, "Skipped version should not nag automatically");
+
+        // Progress + completion events set restart_exe and quit_requested cleanly
+        let fake_exe = PathBuf::from("cookie-clicker-tui-test");
+        app.update_tx
+            .send(UpdateEvent::InstallProgress("Verifying SHA-256...".into()))
+            .unwrap();
+        app.poll_updater();
+        assert!(app.game.prompt_on);
+        assert_eq!(
+            app.game.active_prompt.as_ref().map(|p| p.id.as_str()),
+            Some("UpdateProgress")
+        );
+        app.update_tx
+            .send(UpdateEvent::InstallDone(fake_exe.clone()))
+            .unwrap();
+        app.poll_updater();
+        assert_eq!(app.restart_exe, Some(fake_exe));
+        assert!(app.quit_requested);
     }
 }

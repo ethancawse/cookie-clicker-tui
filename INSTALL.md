@@ -30,7 +30,9 @@ Once installed, launch in any TrueColor terminal (fully resizable to any window 
 cookie-clicker-tui
 ```
 
-For a text-only layout, launch `cookie-clicker-tui --minimal`. Use `--full` to start with graphics instead. These flags override the saved choice for one launch. **F7** or **Options → Display** switches modes and saves your preference without switching bakeries.
+Display modes can be chosen per launch with `--minimal` (text-only TUI), `--classic` (graphical TrueColor half-blocks), or `--full` (Sixel/Kitty pixel graphics; automatically falls back to Classic if unsupported). These flags override your saved preference for one launch. **`F7`** or **Options → Display** switches modes live and saves your preference without closing menus or changing bakeries. Pass `--eco` for an independent 8 FPS render cap in any mode.
+
+To update a prebuilt binary in-place from GitHub Releases (with automatic SHA-256 verification), click **Update & Restart** when prompted in-game, or run `cookie-clicker-tui --update`. Pass `--no-update-check` (or toggle **Auto-check updates** in Options) to disable background startup checks.
 
 ## Importing Saves
 
@@ -70,6 +72,7 @@ Install [Rust & Cargo via rustup](https://rustup.rs/) (or `winget install Rustla
 | --- | --- |
 | `cookie-clicker-tui` not found after install | Ensure Cargo's bin folder (`%USERPROFILE%\.cargo\bin` on Windows or `$HOME/.cargo/bin` on macOS/Linux) is in your `PATH`, then reopen your terminal. |
 | Startup reports a damaged or unreadable save | Back up the file first. To open a separate profile, use `cookie-clicker-tui --save recovery.txt` with a new filename. Do not use `--fresh` alone if you want to preserve the existing profile. |
-| Garbled images or laggy remote SSH session | Launch with `cookie-clicker-tui --minimal --eco` for text at 8 FPS. In Full, **`F6`** toggles resolution. **`Ctrl+L`** redraws either mode. |
+| Showing Classic half-blocks instead of Full pixels (e.g. macOS `Terminal.app`) | **Full** mode requires Sixel or Kitty graphics protocol support. On macOS, launch inside **Ghostty, Kitty, WezTerm, or iTerm2** (`Terminal.app` has no pixel graphics protocol). On Windows, use **Windows Terminal** (or WezTerm). |
+| Garbled images or laggy remote SSH session | Launch with `cookie-clicker-tui --minimal --eco` for text-only at 8 FPS, or `--classic --eco` for half-blocks at 8 FPS. **`Ctrl+L`** forces a full redraw in any mode. |
 | Terminal doesn't forward Shift/Ctrl + Click | Hover over the button/building/plot and press **`X`** (Shift), **`V`** (Ctrl), or **`Z`** (Shift+Ctrl). |
 | No audio / running headless | Pass `--no-audio`, or adjust Sound/Music sliders in **Options** (press **`O`**). |

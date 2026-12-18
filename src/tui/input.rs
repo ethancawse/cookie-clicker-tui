@@ -177,9 +177,9 @@ impl InputParser {
                 // APC / Kitty graphics response: \x1b_ ... \x1b\\
                 if buf.starts_with(b"\x1b_") {
                     if let Some(end) = buf[2..].windows(2).position(|w| w == b"\x1b\\") {
-                        if &buf[2..2 + end] == b"Gi=31;OK" {
+                        if let Some(rest) = buf[2..2 + end].strip_prefix(b"Gi=31;") {
                             self.events.push(InputEvent::Graphics(GraphicsReport {
-                                kitty: Some(true),
+                                kitty: Some(rest == b"OK"),
                                 ..Default::default()
                             }));
                         }
@@ -722,7 +722,7 @@ impl Drop for ConsoleModes {
 }
 
 impl TerminalGuard {
-    pub fn enter(probe_kitty: bool) -> io::Result<(Self, Receiver<RawMessage>)> {
+    pub fn enter() -> io::Result<(Self, Receiver<RawMessage>)> {
         let mut stdout = io::stdout();
         if !io::stdin().is_terminal() || !stdout.is_terminal() {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "interactive terminal required"));
@@ -738,9 +738,9 @@ impl TerminalGuard {
             console: Some(ConsoleModes::enter()?),
         };
         stdout.write_all(ENTER_SEQ.as_bytes())?;
-        if probe_kitty {
-            stdout.write_all(KITTY_QUERY.as_bytes())?;
-        }
+        // Always probe Kitty, DA1 (Sixel), and cell pixel size at startup regardless
+        // of the selected display mode so Full availability is always known accurately.
+        stdout.write_all(KITTY_QUERY.as_bytes())?;
         stdout.write_all(b"\x1b[c\x1b[16t")?;
         stdout.flush()?;
 

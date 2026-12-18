@@ -10,6 +10,8 @@ use crate::ui::helpers::fmt;
 use crate::ui::menu_style::{button, caption, crate_box, crate_icon_size, crate_size, ButtonOpts};
 use crate::ui::state::{PanelRect, UiState};
 
+use super::{BLUE, BRASS, CORAL, MINT};
+
 pub fn render_grimoire(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
@@ -40,7 +42,13 @@ pub fn render_grimoire(
         screen.fill_rect(x, cur_y, w, 1, ' ', THEME.text, Some(header), 0);
     }
     let edge = super::header_controls(screen, state, rect);
-    let title = if w < 38 {
+    let title = if minimal {
+        if w >= 38 {
+            format!("Cast {}  Total {}", fmt(g, m.spells_cast as f64, 0), fmt(g, m.spells_cast_total as f64, 0))
+        } else {
+            String::new()
+        }
+    } else if w < 38 {
         "Grimoire".to_string()
     } else if has_px {
         format!(
@@ -55,20 +63,25 @@ pub fn render_grimoire(
             fmt(g, m.spells_cast_total as f64, 0)
         )
     };
-    let title_fg = if minimal { THEME.cyan } else { THEME.purple };
-    screen.draw_text(x + 1, cur_y, &title, title_fg, if has_px { None } else { Some(header) }, ATTR_BOLD, (edge - x - 1).max(1) as usize);
+    if minimal {
+        super::minimal_title(screen, rect, edge, "Grimoire", &title, BRASS);
+    } else {
+        screen.draw_text(x + 1, cur_y, &title, THEME.purple, if has_px { None } else { Some(header) }, ATTR_BOLD, (edge - x - 1).max(1) as usize);
+    }
     cur_y += 1;
 
     let magic_pct = if m.magic_m > 0.0 { m.magic / m.magic_m } else { 0.0 };
     let regen = m.magic_ps * g.fps;
     let current = m.magic.floor().min(m.magic_m.floor()) as i64;
     let capacity = m.magic_m.floor() as i64;
-    let regen_suffix = if m.magic < m.magic_m {
+    let regen_suffix = if w >= 44 && m.magic < m.magic_m {
         format!(" (+{regen:.2}/s)")
     } else {
         String::new()
     };
-    let (bar_label, refill_w, refill_label) = if w < 44 {
+    let (bar_label, refill_w, refill_label) = if minimal && w >= 44 {
+        (format!("Magic {current}/{capacity}{regen_suffix}"), 14, "♦ +100 Magic")
+    } else if w < 44 {
         (
             format!("{current}/{capacity} MP"),
             8,
@@ -116,9 +129,12 @@ pub fn render_grimoire(
         }
         caption(screen, (x + 1) as f64, cur_y as f64, bar_w as f64, &bar_label, 0xffffff, 0.88, 1.0, false);
     } else {
-        let (filled, empty) = if minimal { (THEME.bg_active, THEME.bg_panel) } else { (0x4f38a8, 0x1d1733) };
+        let (filled, empty) = if minimal { (THEME.bg_button_active, THEME.bg_panel) } else { (0x4f38a8, 0x1d1733) };
         screen.draw_progress_bar(x + 1, cur_y, bar_w, magic_pct, filled, empty);
         screen.draw_centered(x + 1, cur_y, bar_w, &bar_label, THEME.text_bright, None, ATTR_BOLD);
+        if minimal && bar_w > bar_label.len() as i32 + 2 {
+            screen.set_cell(x + 1, cur_y, '▌', BLUE, None, ATTR_BOLD);
+        }
     }
     let mut mhit = HitRegion::new("grimoireMagicBar", x + 1, cur_y, bar_w.max(1), 1, 20);
     mhit.tooltip = Some(TooltipSource::Static(format!(
@@ -318,6 +334,19 @@ pub fn render_grimoire(
     let col_w = ((w - 2) / cols).max(6);
     let total_rows = GRIMOIRE_SPELLS.len().div_ceil(cols as usize);
     let stride = (list_h / total_rows.max(1) as i32).clamp(1, if col_w < 32 { 2 } else { 4 });
+    // Use a spare line for the column key, never at the cost of a spell.
+    let spare = list_h - total_rows as i32 * stride;
+    let list_h = if minimal && spare > 0 && col_w >= 38 {
+        for col in 0..cols {
+            let left = x + 1 + col * col_w;
+            let right = left + col_w - 1;
+            screen.draw_text(left + 2, cur_y, "Spell", THEME.text_muted, None, 0, 5);
+            screen.draw_right(right - 12, cur_y, 6, "Cost", BLUE, None, 0);
+            screen.draw_right(right - 6, cur_y, 6, "Risk", THEME.text_muted, None, 0);
+        }
+        cur_y += 1;
+        list_h - 1
+    } else { list_h };
     let visible = (list_h / stride).max(0) as usize;
     let cur_scroll = super::list_scroll(
         screen, state, PanelRect { x, y: cur_y, w, h: list_h },
@@ -349,14 +378,14 @@ pub fn render_grimoire(
             let bg = if hover {
                 THEME.bg_hover
             } else if minimal {
-                if can_cast { THEME.bg_panel_alt } else { THEME.bg_panel }
+                if row_idx % 2 == 0 { THEME.bg_panel } else { THEME.bg_panel_alt }
             } else if can_cast {
                 0x241c45
             } else {
                 0x171429
             };
 
-            let label_x = sx + if minimal { 1 } else { icon_w + 2 };
+            let label_x = sx + if minimal { 1 + i32::from(col_w >= 22) } else { icon_w + 2 };
             let text_bg = if has_px { None } else { Some(bg) };
             if has_px {
                 // REAL `spellBG.png` (60x74 arcane spell card, `minigameGrimoire.js:388`) behind spell icon
@@ -395,7 +424,7 @@ pub fn render_grimoire(
                 screen.fill_rect(sx, ry, sw, icon_h, ' ', THEME.text, Some(bg), 0);
             }
             if minimal {
-                let (mark, color) = if can_cast { ('+', THEME.green) } else { ('-', THEME.text_muted) };
+                let (mark, color) = if hover { ('▌', BRASS) } else if can_cast { ('●', MINT) } else { ('○', THEME.text_muted) };
                 screen.set_cell(sx, ry, mark, color, Some(bg), ATTR_BOLD);
             } else if let Some(sp) = sprites.get_icon(spell.icon, iw, ih) {
                 screen.blit_sprite(
@@ -409,7 +438,7 @@ pub fn render_grimoire(
                     },
                 );
             }
-            let right_str = if spell.has_fail {
+            let right_str = if !minimal && spell.has_fail {
                 format!("{}MP {fail_pct}%!", cost as i64)
             } else {
                 format!("{}MP", cost as i64)
@@ -417,8 +446,21 @@ pub fn render_grimoire(
             let price_below = icon_h > 1 && col_w < 32;
             let right = sx + sw - i32::from(!minimal);
             let text_w = right - label_x;
+            let price_y = ry + i32::from(price_below);
+            let risk_w = if !minimal || price_below { 0 }
+                else if col_w >= 38 || fail_pct >= 100 { 6 }
+                else if spell.has_fail { 5 } else { 0 };
+            if minimal && spell.has_fail {
+                let risk_fg = if fail_pct > 30 { CORAL } else { BRASS };
+                if price_below {
+                    let risk = format!("{fail_pct}% risk");
+                    screen.draw_text(label_x, price_y, &risk, risk_fg, text_bg, 0, (text_w - 6).max(0) as usize);
+                } else {
+                    screen.draw_right(right - risk_w, price_y, risk_w, &format!("{fail_pct}%!"), risk_fg, text_bg, 0);
+                }
+            }
             let price_w = (right_str.len() as i32).min(text_w - 1);
-            let name_w = if price_below { text_w } else { text_w - price_w - 1 };
+            let name_w = if price_below { text_w } else { text_w - price_w - risk_w - 1 };
             let name = if minimal && spell.name.len() > name_w as usize {
                 match spell.key {
                     "conjure baked goods" => "Conjure",
@@ -428,6 +470,7 @@ pub fn render_grimoire(
                     "haggler's charm" => "Haggler",
                     "summon crafty pixies" => "Pixies",
                     "gambler's fever dream" => "Gambler",
+                    "resurrect abomination" if name_w < 9 => "Revive",
                     "resurrect abomination" => "Resurrect",
                     "diminish ineptitude" => "Diminish",
                     _ => spell.name,
@@ -442,46 +485,64 @@ pub fn render_grimoire(
                 if can_cast { THEME.text_bright } else if minimal { THEME.text_muted } else { THEME.text_dim },
                 text_bg,
                 if can_cast { ATTR_BOLD } else { 0 },
-                name_w as usize,
+                name_w.max(0) as usize,
             );
-            if icon_h > 1 && !price_below {
-                let info: String = strip_html(spell.desc)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                screen.draw_text(
-                    label_x,
-                    ry + 1,
-                    &info,
-                    THEME.text_muted,
-                    text_bg,
-                    0,
-                    text_w.max(1) as usize,
-                );
+            if minimal && icon_h > 1 && !price_below {
+                let limit = text_w.max(1) as usize;
+                let effect = if spell.desc.len() > limit {
+                    match spell.key {
+                        "conjure baked goods" => "30m of CpS, up to 15% of bank",
+                        "hand of fate" if limit < 48 => "Golden cookie; +15% risk each",
+                        "hand of fate" => "Golden cookie; +15% risk per active golden cookie",
+                        "stretch time" => "Buff time +10% (up to 5m)",
+                        "spontaneous edifice" if limit < 46 => "Free eligible building",
+                        "spontaneous edifice" => "Free eligible building (up to twice your bank)",
+                        "haggler's charm" => "Upgrades cost 2% less for 1m",
+                        "summon crafty pixies" => "Buildings cost 2% less for 1m",
+                        "gambler's fever dream" => "Random spell, ½ cost, 2× risk",
+                        "resurrect abomination" => "Summon a wrinkler if possible",
+                        "diminish ineptitude" => "Backfire risk / 10 for 5m",
+                        _ => spell.desc,
+                    }
+                } else { spell.desc };
+                screen.draw_text(label_x, ry + 1, effect, THEME.text_muted, text_bg, 0, limit);
                 if icon_h > 2 && spell.has_fail && !spell.fail_desc.is_empty() {
-                    let bf: String = strip_html(spell.fail_desc)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    screen.set_cell(sx, ry + 2, '!', CORAL, text_bg, ATTR_BOLD);
+                    let backfire = if spell.fail_desc.len() > limit {
+                        match spell.key {
+                            "conjure baked goods" => "15m clot; lose 15m of CpS",
+                            "hand of fate" => "Summon a wrath cookie",
+                            "stretch time" => "Buff time -20% (up to 10m)",
+                            "haggler's charm" => "Upgrades cost 2% more for 1h",
+                            "summon crafty pixies" => "Buildings cost 2% more for 1h",
+                            "diminish ineptitude" => "Backfire risk × 5 for 10m",
+                            _ => spell.fail_desc,
+                        }
+                    } else { spell.fail_desc };
+                    if backfire.contains('<') {
+                        screen.draw_text(label_x, ry + 2, &strip_html(backfire), CORAL, text_bg, 0, limit);
+                    } else {
+                        screen.draw_text(label_x, ry + 2, backfire, CORAL, text_bg, 0, limit);
+                    }
+                }
+            } else if icon_h > 1 && !price_below {
+                let info = strip_html(spell.desc).split_whitespace().collect::<Vec<_>>().join(" ");
+                screen.draw_text(label_x, ry + 1, &info, THEME.text_muted, text_bg, 0, text_w.max(1) as usize);
+                if icon_h > 2 && spell.has_fail && !spell.fail_desc.is_empty() {
+                    let bf = strip_html(spell.fail_desc).split_whitespace().collect::<Vec<_>>().join(" ");
                     if !bf.is_empty() {
-                        screen.draw_text(
-                            label_x,
-                            ry + 2,
-                            &format!("Backfire - {bf}"),
-                            THEME.amber,
-                            text_bg,
-                            0,
-                            text_w.max(1) as usize,
-                        );
+                        screen.draw_text(label_x, ry + 2, &format!("Backfire - {bf}"), THEME.amber, text_bg, 0, text_w.max(1) as usize);
                     }
                 }
             }
             screen.draw_right(
-                right - price_w,
-                ry + i32::from(price_below),
+                right - price_w - risk_w,
+                price_y,
                 price_w,
                 &right_str,
-                if can_cast {
+                if minimal {
+                    if can_cast { BLUE } else { CORAL }
+                } else if can_cast {
                     if fail_pct > 30 { THEME.amber } else { THEME.cyan }
                 } else {
                     THEME.red

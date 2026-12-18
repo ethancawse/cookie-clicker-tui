@@ -4,6 +4,7 @@ pub mod left_panel;
 pub mod menu_style;
 pub mod middle_panel;
 pub mod minigames;
+mod minimal;
 pub mod overlays;
 pub mod right_panel;
 pub mod state;

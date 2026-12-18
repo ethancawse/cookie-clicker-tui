@@ -9,6 +9,7 @@ mod clipboard;
 mod storage;
 mod tui;
 mod ui;
+mod updater;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use app::{App, AppOptions};
-use tui::input::{InputEvent, InputParser, MouseKind, RawMessage, TerminalGuard};
+use tui::input::{GraphicsReport, InputEvent, InputParser, MouseKind, RawMessage, TerminalGuard};
+use tui::screen::DisplayMode;
 
 fn print_help() {
     println!(
@@ -31,12 +33,13 @@ Options:
   --import-save <path>   Import a real Cookie Clicker .txt or .cki save file on startup
   --import-steam         Import your Steam save.cki (read-only copy) on startup
   --fresh                Skip loading; use --save <new-path> to keep the old bakery
-  --minimal              Text-only panels, native terminal labels and borders
-  --full                 Graphical panels (default unless Minimal was saved)
-  --high-res             Force Sixel in Full (default auto-detect)
-  --low-res              Use TrueColor half-blocks in Full
-  --eco                  8 FPS with normal game speed; defaults Full to blocks
+  --minimal              Text-only TUI layout (no sprite rendering)
+  --classic              Graphical layout using TrueColor Unicode half-blocks
+  --full                 High-resolution pixel graphics (Sixel/Kitty; falls back to Classic)
+  --eco                  8 FPS render cap with normal 30 FPS game speed (independent of mode)
   --no-audio             Disable Cookie Clicker sound effects & C418 music
+  --update               Check GitHub Releases, verify SHA-256, and update in-place
+  --no-update-check      Disable background startup update check for this session
   --lang <code>          Language code (EN, FR, DE, ES, PT-BR, IT, JA, KO, ZH-CN, RU, PL, NL, CS, DA, SV)
   --render-preview <dir> Headlessly render visual PNG previews into <dir> and exit
   -v, --version          Print version info
@@ -49,10 +52,11 @@ Controls:
   X / V / Z              Apply Shift / Ctrl / both to the hovered control
   Mouse Wheel            Scroll panels & zoom Ascension constellation
   Space / Enter          Click the Big Cookie
+  Left / Right           Switch panes in windows under 36 columns
   1 / 2 / 3 / 4          Toggle Garden / Stock Market / Pantheon / Grimoire (when Lv.1+)
   O / T / I / A          Options · Stats · Info · Legacy / Ascend
-  F7                     Switch Full / Minimal and remember the choice
-  F6 / Ctrl+L            Toggle Full resolution · Force redraw
+  F7                     Cycle available display modes (Minimal / Classic / Full)
+  Ctrl+L                 Force full screen redraw
   [ / ]                  Scroll the current tooltip
   Ctrl+S / S             Save immediately (autosaves every 60s)
   ? / F1                 Controls & hotkeys guide
@@ -65,11 +69,14 @@ Controls:
 struct CliArgs {
     opts: AppOptions,
     preview_dir: Option<PathBuf>,
+    run_update: bool,
+    raw_args: Vec<String>,
 }
 
 fn parse_args() -> CliArgs {
     let mut opts = AppOptions::default();
     let mut preview_dir = None;
+    let mut run_update = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -100,17 +107,13 @@ fn parse_args() -> CliArgs {
             }
             "--import-steam" => opts.import_steam = true,
             "--fresh" => opts.fresh = true,
-            "--minimal" => opts.minimal = Some(true),
-            "--full" => opts.minimal = Some(false),
-            "--high-res" => opts.high_res = Some(true),
-            "--low-res" => opts.high_res = Some(false),
-            "--eco" => {
-                opts.eco = true;
-                if opts.high_res.is_none() {
-                    opts.high_res = Some(false);
-                }
-            }
+            "--minimal" => opts.display_mode = Some(DisplayMode::Minimal),
+            "--classic" | "--low-res" => opts.display_mode = Some(DisplayMode::Classic),
+            "--full" | "--high-res" => opts.display_mode = Some(DisplayMode::Full),
+            "--eco" => opts.eco = Some(true),
             "--no-audio" => opts.no_audio = true,
+            "--update" => run_update = true,
+            "--no-update-check" => opts.no_update_check = true,
             "--lang" if i + 1 < args.len() => {
                 i += 1;
                 opts.lang = Some(args[i].to_uppercase());
@@ -126,7 +129,31 @@ fn parse_args() -> CliArgs {
         }
         i += 1;
     }
-    CliArgs { opts, preview_dir }
+    CliArgs { opts, preview_dir, run_update, raw_args: args }
+}
+
+fn run_cli_update() -> Result<(), String> {
+    println!(
+        "Checking for updates (current: v{})...",
+        updater::CURRENT_VERSION
+    );
+    let latest = updater::fetch_latest_version()?;
+    if !updater::is_newer(&latest, updater::CURRENT_VERSION) {
+        println!(
+            "Cookie Clicker TUI v{} is already up to date (latest: v{latest}).",
+            updater::CURRENT_VERSION
+        );
+        return Ok(());
+    }
+    println!("Found new release v{latest}! Downloading & verifying SHA-256...");
+    let exe = updater::download_and_install(&latest, |stage| {
+        println!("  {stage}");
+    })?;
+    println!(
+        "Updated {} to v{latest}!",
+        exe.display()
+    );
+    Ok(())
 }
 
 fn save_preview_png(app: &mut App, dir: &Path, name: &str) -> Result<(), String> {
@@ -144,9 +171,18 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
     opts.no_audio = true;
     opts.cols = 140;
     opts.rows = 40;
-    opts.high_res = Some(true);
+    if opts.display_mode.is_none() {
+        opts.display_mode = Some(DisplayMode::Full);
+    }
 
     let mut app = App::new(opts)?;
+    // Report headless pixel capabilities so Full mode renders pixels and Options shows Full available.
+    app.handle_graphics_report(GraphicsReport {
+        sixel: Some(true),
+        kitty: None,
+        width: Some(10),
+        height: Some(20),
+    });
     if !app.opts.import_steam && app.opts.import_save_file.is_none() {
         // Seed a rich bakery preview when no save was supplied
         app.game.earn(1e15);
@@ -154,15 +190,22 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
             app.game.buy_building(bid, Some(25));
         }
         for bid in [2, 5, 6, 7] {
-            app.game.buildings[bid].level = 5;
+            for _ in 0..5 {
+                app.game.level_up_building(bid, true);
+            }
         }
+        app.game.market_reset(true);
         app.game.gain_lumps(12.0);
         app.game.calculate_gains();
         app.game.refresh_store();
         app.game.rebuild_upgrades();
+        // Stock availability refreshes every ten game frames, not on purchase.
+        for _ in 0..10 {
+            app.tick_logic();
+        }
+    } else {
+        app.tick_logic();
     }
-
-    app.tick_logic();
     // A static preview represents the settled level, not the first animation tick.
     app.game.milk_hd = app.game.milk_h;
     // Don't let startup and fixture notifications obscure the previewed controls.
@@ -229,7 +272,15 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path) -> Result<(), String> {
 }
 
 fn main() {
+    updater::cleanup_old_binary();
     let cli = parse_args();
+    if cli.run_update {
+        if let Err(e) = run_cli_update() {
+            eprintln!("Update failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(dir) = cli.preview_dir {
         if let Err(e) = run_preview_mode(cli.opts, &dir) {
             eprintln!("Preview render failed: {e}");
@@ -261,9 +312,7 @@ fn main() {
         prev_hook(info);
     }));
 
-    let probe_kitty = !app.screen.minimal && app.opts.high_res != Some(true);
-    let mut defer_kitty = app.screen.minimal && app.opts.high_res != Some(true);
-    let (mut guard, rx) = match TerminalGuard::enter(probe_kitty) {
+    let (mut guard, rx) = match TerminalGuard::enter() {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("Failed to initialize terminal: {e}");
@@ -273,16 +322,12 @@ fn main() {
 
     app.start_audio();
     app.running = true;
+    app.start_background_update_check(false);
 
     let mut parser = InputParser::new();
     let mut stdout = io::stdout();
 
     let logic_interval = Duration::from_micros(33_333); // 30 FPS game engine
-    let render_interval = if app.opts.eco {
-        Duration::from_millis(125) // 8 FPS eco
-    } else {
-        Duration::from_millis(50) // 20 FPS smooth
-    };
 
     let mut next_logic = Instant::now() + logic_interval;
     let mut next_render = Instant::now();
@@ -342,6 +387,8 @@ fn main() {
         }
 
         let now2 = Instant::now();
+        app.check_probe_timeout(now2);
+        app.poll_updater();
         let mut ticks = 0;
         while now2 >= next_logic && ticks < 4 {
             app.tick_logic();
@@ -352,16 +399,17 @@ fn main() {
             next_logic = now2 + logic_interval;
         }
 
+        let render_interval = if app.state.eco {
+            Duration::from_millis(125) // 8 FPS eco
+        } else {
+            Duration::from_millis(50) // 20 FPS smooth
+        };
+
         if app.dirty || now2 >= next_render {
             app.render_to_buffer();
             let diff = app.screen.render_diff();
-            let query_kitty = defer_kitty && !app.screen.minimal;
-            if query_kitty || probe_size || !diff.is_empty() {
+            if probe_size || !diff.is_empty() {
                 let result = (|| -> io::Result<()> {
-                    if query_kitty {
-                        stdout.write_all(tui::input::KITTY_QUERY.as_bytes())?;
-                        defer_kitty = false;
-                    }
                     if probe_size {
                         stdout.write_all(b"\x1b[16t")?;
                         probe_size = false;
@@ -386,6 +434,15 @@ fn main() {
         let _ = stdout.flush();
     }
     guard.leave();
+    if let Some(exe) = app.restart_exe.take() {
+        match updater::relaunch_in_place(&exe, &cli.raw_args) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("Updated cleanly, but could not restart automatically: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if save_failed {
         eprintln!("Failed to save {} on terminal close", app.save_path.display());
         std::process::exit(1);

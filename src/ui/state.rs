@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::tui::richtext::RichLine;
+pub use crate::tui::screen::{DisplayMode, FullStatus};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanelRect {
@@ -181,6 +182,7 @@ pub struct UiState {
     pub compact_store: bool,
     pub shelf_rows: usize,
     pub stats_tab: String,
+    pub stats_tab_synced: String,
     pub stats_upg_filter: String,
     pub stats_ach_filter: String,
     pub stats_selected_key: Option<String>,
@@ -205,8 +207,13 @@ pub struct UiState {
     pub jukebox_paused: bool,
     pub prev_vol: f64,
     pub tooltip_rect: Option<PanelRect>,
-    pub high_res: bool,
+    pub preferred_display: DisplayMode,
+    pub effective_display: DisplayMode,
+    pub full_status: FullStatus,
     pub eco: bool,
+    pub update_check_enabled: bool,
+    pub available_update: Option<String>,
+    pub update_in_progress: bool,
     pub cookie_rest_scale: f64,
     pub cookie_pose_at_ms: f64,
     pub last_cookie_click_ms: f64,
@@ -272,6 +279,7 @@ impl Default for UiState {
             compact_store: false,
             shelf_rows: 1,
             stats_tab: "overview".to_string(),
+            stats_tab_synced: "overview".to_string(),
             stats_upg_filter: "owned".to_string(),
             stats_ach_filter: "all".to_string(),
             stats_selected_key: None,
@@ -296,8 +304,13 @@ impl Default for UiState {
             jukebox_paused: false,
             prev_vol: 75.0,
             tooltip_rect: None,
-            high_res: true,
+            preferred_display: DisplayMode::Full,
+            effective_display: DisplayMode::Classic,
+            full_status: FullStatus::Probing,
             eco: false,
+            update_check_enabled: true,
+            available_update: None,
+            update_in_progress: false,
             cookie_rest_scale: 1.0,
             cookie_pose_at_ms: 0.0,
             last_cookie_click_ms: 0.0,

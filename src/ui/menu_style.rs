@@ -2,15 +2,17 @@
 //! Uses real embedded game textures (`darkNoise.jpg`, `shadedBordersSoft.png`, `frameBorder.png`,
 //! `panelHorizontal.png`, `upgradeFrame.png`, `featherLeft.png`, `featherRight.png`) and
 //! embedded `Merriweather-Black.ttf` + Tahoma/Arial typography in Full mode, while preserving
-//! clean box-drawing Minimal (Classic TUI) mode.
+//! the cell-native Minimal interface.
 
 use cookie_engine::GameState;
 
+use crate::tui::richtext::{draw_rich_lines, RichLine};
 use crate::tui::screen::{
     display_width, lerp_color as mix, truncate_text, BlitOpts, HitAction, HitRegion, ScreenBuffer,
     TooltipSource, WheelAction, ATTR_BOLD, ATTR_SANS, ATTR_SANS_REG, ATTR_SERIF, THEME,
 };
 use crate::tui::sprites::SpriteAtlas;
+use crate::ui::minimal::{heading, meter, BAND, BRASS, CORAL, MINT, RULE, SKY};
 use crate::ui::state::UiState;
 
 pub struct MenuPalette {
@@ -46,12 +48,12 @@ pub(super) fn palette(screen: &ScreenBuffer) -> &'static MenuPalette {
         row: THEME.bg_panel_alt,
         hover: THEME.bg_hover,
         well: THEME.bg_deep,
-        rule: THEME.border,
+        rule: RULE,
         ink: THEME.text,
-        muted: THEME.text_muted,
-        gold: THEME.gold,
-        green: THEME.green,
-        red: THEME.red,
+        muted: 0xa3b7ca,
+        gold: BRASS,
+        green: MINT,
+        red: CORAL,
     };
     if screen.minimal { &MINIMAL } else { &MENU }
 }
@@ -503,10 +505,10 @@ pub fn button(
     let hover = over(state, x, y, w, 1) && !opts.disabled;
     let base_bg = if screen.minimal {
         if opts.disabled { THEME.bg_button_disabled }
-        else if opts.danger { THEME.red_dark }
-        else if opts.active { THEME.bg_button_active }
-        else if opts.primary { THEME.green_dark }
-        else { THEME.bg_button }
+        else if opts.danger { 0x4b2530 }
+        else if opts.active { 0x2f506e }
+        else if opts.primary { 0x21504c }
+        else { BAND }
     } else if opts.disabled {
         0x0d0d0d
     } else if opts.danger {
@@ -533,6 +535,8 @@ pub fn button(
         if opts.danger { 0xff4444 } else { 0xffffff }
     } else if let Some(f) = opts.fg {
         f
+    } else if screen.minimal {
+        if opts.danger { CORAL } else if opts.primary { MINT } else if opts.active { THEME.text_bright } else { THEME.text }
     } else if opts.danger {
         0xcc2222
     } else if opts.primary {
@@ -544,14 +548,13 @@ pub fn button(
     };
 
     if screen.pixels.is_none() || screen.minimal {
-        screen.fill_rect(x, y, w, 1, ' ', fg, Some(bg), ATTR_BOLD);
-        let t = truncate_text(label, w as usize);
-        let tw = display_width(&t) as i32;
+        let attr = if !screen.minimal || opts.active || hover || opts.primary { ATTR_BOLD } else { 0 };
+        screen.fill_rect(x, y, w, 1, ' ', fg, Some(bg), 0);
         if opts.align_left {
-            let pad = (w - tw).clamp(0, 1);
-            screen.draw_text(x + pad, y, &t, fg, Some(bg), ATTR_BOLD, (w - pad) as usize);
+            let pad = i32::from(display_width(label) < w as usize);
+            screen.draw_text(x + pad, y, label, fg, Some(bg), attr, (w - pad) as usize);
         } else {
-            screen.draw_centered(x, y, w, &t, fg, Some(bg), ATTR_BOLD);
+            screen.draw_centered(x, y, w, label, fg, Some(bg), attr);
         }
     } else {
         let (tc, rc, bc, lc) = if opts.disabled {
@@ -654,7 +657,7 @@ pub fn menu_close_button(
 /// 1px fading white top & bottom hairlines (`rgba(255,255,255,0.25)`).
 pub fn section(screen: &mut ScreenBuffer, x: i32, y: i32, w: i32, title: &str, fg_opt: Option<i32>) {
     let menu = palette(screen);
-    let fg = fg_opt.unwrap_or(0xffffff);
+    let fg = fg_opt.unwrap_or(if screen.minimal { BRASS } else { 0xffffff });
     if screen.minimal || screen.pixels.is_none() {
         let bg = if screen.minimal { menu.base } else { 0x141414 };
         screen.fill_rect(x, y, w, 1, ' ', fg, Some(bg), 0);
@@ -695,10 +698,15 @@ pub fn banner(
     let t = truncate_text(title, (w - 6).max(4) as usize);
     let menu = palette(screen);
     if screen.minimal || screen.pixels.is_none() {
-        let bg = if screen.minimal { THEME.bg_header } else { 0x161616 };
+        let bg = if screen.minimal { BAND } else { 0x161616 };
         screen.fill_rect(x, y, w, 2, ' ', menu.gold, Some(bg), 0);
-        screen.draw_h_line(x, y + 1, w, menu.rule, Some(bg), '─');
-        screen.draw_centered(x + 4, y, (w - 8).max(1), &t, 0xffffff, Some(bg), ATTR_BOLD);
+        screen.draw_h_line(x, y + 1, w, menu.rule, Some(if screen.minimal { menu.base } else { bg }), '─');
+        if screen.minimal {
+            screen.set_cell(x, y, '▌', BRASS, Some(bg), 0);
+            screen.draw_text(x + 2, y, title, BRASS, None, ATTR_BOLD, (w - 6).max(1) as usize);
+        } else {
+            screen.draw_centered(x + 4, y, (w - 8).max(1), &t, 0xffffff, Some(bg), ATTR_BOLD);
+        }
         if let Some(act) = close_action {
             menu_close_button(screen, state, x + w - 4, y, close_id, act, z);
         }
@@ -738,22 +746,38 @@ pub fn banner(
     }
 }
 
-/// Authentic Cookie Clicker `.subsection div.title` (`style.css:170-196`):
-/// left-aligned white `Merriweather-Black` heading with left black fade and half-width white hairlines.
+/// Authentic Cookie Clicker `.subsection div.title` (`style.css:170-196, 207-216`):
+/// left-aligned `Merriweather-Black` heading with left black fade and half-width white hairlines.
 pub fn subsection_title(screen: &mut ScreenBuffer, x: i32, y: i32, w: i32, title: &str) {
+    subsection_title_colored(screen, x, y, w, title, None);
+}
+
+pub fn subsection_title_colored(
+    screen: &mut ScreenBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    title: &str,
+    fg_opt: Option<i32>,
+) {
     if w < 2 {
         return;
     }
-    if screen.minimal || screen.pixels.is_none() {
-        screen.draw_text(x + 1, y, title, 0xffffff, None, ATTR_BOLD, (w - 2).max(1) as usize);
+    if screen.minimal {
+        heading(screen, x + 1, y, w - 2, title);
+        return;
+    }
+    let fg = fg_opt.unwrap_or(0xffffff);
+    if screen.pixels.is_none() {
+        screen.draw_text(x + 1, y, title, fg, None, ATTR_BOLD, (w - 2).max(1) as usize);
         return;
     }
     screen.paint_rgba_surface(x, y, w, 1, "ccSubsec", &BlitOpts::default(), |i, j, ww, hh| {
         let frac = i as f64 / ww.max(1) as f64;
         if j == 0 || j + 1 == hh {
-            if frac <= 0.55 {
-                let a = (1.0 - frac / 0.55).max(0.0);
-                [255, 255, 255, (68.0 * a).round() as u8]
+            if frac <= 0.52 {
+                let a = (1.0 - frac / 0.52).max(0.0);
+                [255, 255, 255, (64.0 * a).round() as u8]
             } else {
                 [0, 0, 0, 0]
             }
@@ -766,12 +790,12 @@ pub fn subsection_title(screen: &mut ScreenBuffer, x: i32, y: i32, w: i32, title
     });
     label_left(
         screen,
-        x as f64 + 1.2,
+        x as f64 + 1.4,
         y as f64,
         (w - 2).max(1) as f64,
         title,
-        0xffffff,
-        1.02,
+        fg,
+        0.96,
         1.0,
         true,
         true,
@@ -926,8 +950,10 @@ pub fn tabs(
         .map(|c| if compact && !c.short.is_empty() { c.short } else { c.label })
         .collect();
     let label_sum: i32 = labels.iter().map(|l| display_width(l) as i32).sum();
+    let separators = choices.len() as i32 - 1;
+    let gap = i32::from(screen.minimal && w >= label_sum + separators);
     let mut left = x;
-    let mut spare = w - label_sum;
+    let mut spare = w - label_sum - gap * separators;
     for (i, c) in choices.iter().enumerate() {
         let rem = (choices.len() - i) as i32;
         let pad = spare.div_euclid(rem);
@@ -959,6 +985,10 @@ pub fn tabs(
         );
         spare -= pad;
         left += n;
+        if gap != 0 && rem > 1 {
+            screen.set_cell(left, y, '│', RULE, Some(BAND), 0);
+            left += 1;
+        }
     }
 }
 
@@ -983,28 +1013,39 @@ pub fn pref_row(
     if w < 4 {
         return false;
     }
-    let btn_w = if desc.is_empty() || w < 38 {
-        w.min(28).min((w - 2).max(2))
+    let btn_w = if screen.minimal || screen.pixels.is_none() {
+        if desc.is_empty() || w < 38 {
+            w.min(28).min((w - 2).max(2))
+        } else {
+            (w / 2).clamp(20, 27).min((w - 2).max(2))
+        }
+    } else if desc.is_empty() || w < 36 {
+        w.min(25).min((w - 2).max(2))
     } else {
-        (w / 2).clamp(20, 27).min((w - 2).max(2))
+        // Real `a.option.smallFancyButton` (`style.css:801-806`): compact left button fitting longest pref label
+        (w * 2 / 5).clamp(18, 25).min((w - 2).max(2))
     };
-    let hot = over(state, x, y, w, 1);
+    let hot = over(state, x + 1, y, btn_w, 1) || (screen.minimal && over(state, x, y, w, 1));
     if screen.minimal || screen.pixels.is_none() {
         let menu = palette(screen);
         let bg = if hot { menu.hover } else if y % 2 != 0 { menu.row } else { menu.base };
         screen.fill_rect(x, y, w, 1, ' ', menu.ink, Some(bg), 0);
         let status = if on { "ON" } else { "OFF" };
-        let btn_text = format!("[{label} {status}]");
-        screen.draw_text(
-            x + 1,
-            y,
-            &btn_text,
-            if hot { 0xffffff } else if on { 0xece2b6 } else { menu.muted },
-            Some(bg),
-            if on || hot { ATTR_BOLD } else { 0 },
-            (btn_w - 1).max(1) as usize,
-        );
-        if !desc.is_empty() && w > btn_w + 3 {
+        if screen.minimal {
+            let width = if desc.is_empty() || w < 38 { w - 1 } else { btn_w };
+            screen.draw_text(x + 1, y, label, menu.ink, None, 0, (width - 6).max(0) as usize);
+            let (ink, fill) = if on { (MINT, 0x1a433f) } else { (menu.muted, THEME.bg_deep) };
+            screen.fill_rect(x + width - 4, y, 4, 1, ' ', ink, Some(fill), 0);
+            screen.draw_centered(x + width - 4, y, 4, status, ink, None, ATTR_BOLD);
+        } else {
+            let btn_text = format!("[{label} {status}]");
+            screen.draw_text(
+                x + 1, y, &btn_text,
+                if hot { 0xffffff } else if on { 0xece2b6 } else { menu.muted },
+                Some(bg), if on || hot { ATTR_BOLD } else { 0 }, (btn_w - 1).max(1) as usize,
+            );
+        }
+        if !desc.is_empty() && w > btn_w + 3 && (!screen.minimal || w >= 38) {
             screen.draw_text(
                 x + btn_w + 1,
                 y,
@@ -1058,33 +1099,182 @@ pub fn pref_row(
             screen,
             (x + 1) as f64,
             y as f64,
-            (btn_w as f64 - 1.4).max(1.0),
+            (btn_w as f64 - 1.3).max(1.0),
             &text,
             fg,
-            0.84,
+            0.80,
             if on || hot { 1.0 } else { 0.72 },
             true,
             true,
         );
         if !desc.is_empty() && w > btn_w + 4 {
+            let dx = x + btn_w + 2;
+            let dw = (w - btn_w - 3).max(1);
+            let label_txt = format!("({desc})");
+            // `.listing label` (`style.css:247-250`): muted Tahoma + subtle dashed bottom underline
+            let cw = screen.pixels.as_ref().map(|p| p.cw).unwrap_or(10);
+            let measured = screen
+                .pixels
+                .as_mut()
+                .map(|p| p.measure_label(&label_txt, 0.78, ATTR_SANS_REG))
+                .unwrap_or(0);
+            let ul_w = if measured > 0 {
+                ((measured as f64 / cw as f64).ceil() as i32 + 1).min(dw).max(1)
+            } else {
+                dw
+            };
+            screen.paint_rgba_surface(dx, y, ul_w, 1, "ccLabelDash", &BlitOpts::default(), |i, j, _, hh| {
+                if j + 1 == hh && (i / 3) % 2 == 0 {
+                    [255, 255, 255, 48]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            });
             label_left(
                 screen,
-                (x + btn_w + 2) as f64,
+                dx as f64,
                 y as f64,
-                (w - btn_w - 3).max(1) as f64,
-                desc,
-                0x999999,
+                dw as f64,
+                &label_txt,
+                0x8f8f8f,
                 0.78,
-                0.78,
+                0.85,
                 false,
                 false,
             );
         }
     }
-    let mut hit = HitRegion::new(id, x, y, w, 1, 17);
+    let hit_w = if screen.minimal || screen.pixels.is_none() { w } else { btn_w + 1 };
+    let mut hit = HitRegion::new(id, x, y, hit_w, 1, 17);
     hit.on_click = Some(on_click);
     screen.add_hit(hit);
     hot
+}
+
+/// Authentic Cookie Clicker `.sliderBox` (`style.css:860-912`):
+/// 2-row compact dark framed box with label + `%` on row 0 and `#999` track + `#ccc` thumb on row 1.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_box(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    g: &GameState,
+    x: i32,
+    y: i32,
+    w: i32,
+    music: bool,
+) {
+    if w < 10 {
+        return;
+    }
+    let value = (if music { g.volume_music } else { g.volume }).round() as i32;
+    let id = if music { "volMusic" } else { "vol" };
+    let label = if music { "Volume (music)" } else { "Volume" };
+    let pct_str = format!("{value}%");
+    let hot = over(state, x, y, w, 2);
+
+    if screen.pixels.is_none() || screen.minimal {
+        let bg = if hot { 0x1e1e1e } else { 0x101010 };
+        screen.fill_rect(x, y, w, 2, ' ', MENU.ink, Some(bg), 0);
+        screen.draw_text(x + 1, y, label, 0xcccccc, Some(bg), ATTR_BOLD, (w - 6).max(1) as usize);
+        screen.draw_right(x + w - 5, y, 4, &pct_str, 0xcccccc, Some(bg), ATTR_BOLD);
+        screen.draw_progress_bar(x + 1, y + 1, (w - 2).max(1), value as f64 / 100.0, 0xaaaaaa, 0x333333);
+    } else {
+        let key = format!("ccSliderBox/{value}/{hot}");
+        screen.paint_rgba_surface(x, y, w, 2, &key, &BlitOpts::default(), |i, j, ww, hh| {
+            let mut px = css_option_bevel_px(i, j, ww, hh, 0x0b0b0b, 0xece2b6, 0x875526, 0x733726, 0xdfbc9a);
+            let pad_x = 8usize;
+            let track_w = ww.saturating_sub(pad_x * 2).max(1);
+            let cy = hh as f64 * 0.72;
+            let track_r = (hh as f64 * 0.12).clamp(2.5, 5.0);
+            let thumb_rx = (hh as f64 * 0.14).clamp(3.0, 6.0);
+            let thumb_ry = (hh as f64 * 0.18).clamp(4.0, 7.0);
+            let cx = pad_x as f64 + (track_w as f64) * (value as f64 / 100.0);
+            let dy = (j as f64 - cy).abs();
+            if i >= pad_x && i + pad_x < ww && dy <= track_r {
+                let shade = if (j as f64) <= cy { 0x80 } else { 0xa2 };
+                px = [shade, shade, shade, 255];
+            }
+            if (i as f64 - cx).abs() <= thumb_rx && dy <= thumb_ry {
+                let top_h = (j as f64) < cy;
+                let v = if hot {
+                    if top_h { 255 } else { 235 }
+                } else if top_h {
+                    225
+                } else {
+                    188
+                };
+                px = [v, v, v, 255];
+            }
+            px
+        });
+        label_left(screen, x as f64 + 0.8, y as f64 + 0.08, (w - 6).max(2) as f64, label, 0xcccccc, 0.82, 1.0, false, true);
+        label_right(screen, (x + w - 6) as f64, y as f64 + 0.08, 5.2, &pct_str, 0xcccccc, 0.82, 1.0, false, true);
+    }
+
+    let slide_x = x + 1;
+    let slide_len = (w - 2).max(1);
+    let mut hit = HitRegion::new(format!("{id}Track"), x, y, w, 2, 18);
+    hit.on_click = Some(HitAction::SlideVolume {
+        start_x: slide_x,
+        len: slide_len,
+        music,
+    });
+    hit.on_wheel = Some(WheelAction::Volume { music });
+    screen.add_hit(hit);
+}
+
+/// Renders a single `RichLine` using proportional Tahoma in Full pixel mode,
+/// falling back to `draw_rich_lines` in Minimal/Classic mode.
+pub fn draw_menu_rich_line(
+    screen: &mut ScreenBuffer,
+    rl: &RichLine,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    fallback_bg: Option<i32>,
+) {
+    if screen.minimal || screen.pixels.is_none() {
+        draw_rich_lines(screen, std::slice::from_ref(rl), x, y, max_w, 1, fallback_bg, 0);
+        return;
+    }
+    match rl {
+        RichLine::Divider => hairline(screen, x, y, max_w),
+        RichLine::Spans(spans) => {
+            let cw = screen.pixels.as_ref().map(|p| p.cw as f64).unwrap_or(10.0);
+            let mut cx = x as f64;
+            let right_edge = (x + max_w) as f64;
+            let scale = 0.82;
+            for sp in spans {
+                if sp.text.is_empty() || cx >= right_edge {
+                    continue;
+                }
+                let attr = if (sp.attr & ATTR_BOLD) != 0 { ATTR_SANS } else { ATTR_SANS_REG };
+                let rem_cells = (right_edge - cx).max(0.0);
+                let px_w = screen
+                    .pixels
+                    .as_mut()
+                    .map(|p| p.measure_label(&sp.text, scale, attr))
+                    .unwrap_or(0);
+                let col = if sp.fg == THEME.text { 0xcccccc } else { sp.fg };
+                if px_w > 0 && (px_w as f64 / cw) <= rem_cells + 0.5 {
+                    let top = y as f64 + 0.08;
+                    if screen.draw_pixel_label(&sp.text, cx, top, col, 1.0, scale, attr) {
+                        cx += px_w as f64 / cw;
+                        continue;
+                    }
+                }
+                let t = truncate_text(&sp.text, (rem_cells * 1.25).floor().max(1.0) as usize);
+                if screen.draw_pixel_label(&t, cx, y as f64 + 0.08, col, 1.0, scale, attr) {
+                    let tw = screen
+                        .pixels
+                        .as_mut()
+                        .map(|p| p.measure_label(&t, scale, attr))
+                        .unwrap_or(0);
+                    cx += tw as f64 / cw;
+                }
+            }
+        }
+    }
 }
 
 /// Compatibility wrapper delegating straight to `pref_row`.
@@ -1121,13 +1311,18 @@ pub fn volume_row(
     let id = if music { "volMusic" } else { "vol" };
     let label = if music { "Volume (Music)" } else { "Volume" };
     let bg = palette(screen).base;
-    let start = x + 19.min((w / 3).max(8));
-    let length = (w - (start - x) - 9).max(3);
+    let start = x + if screen.minimal { 10.min(w - 8) } else { 19.min((w / 3).max(8)) };
+    let length = if screen.minimal { (w - (start - x) - 8).max(1) } else { (w - (start - x) - 9).max(3) };
 
     if screen.minimal || screen.pixels.is_none() {
+        let label = if !screen.minimal { label } else if music { "Music" } else { "Sound" };
         screen.draw_text(x + 1, y, label, palette(screen).ink, Some(bg), ATTR_BOLD, (start - x - 4).max(4) as usize);
         screen.draw_right(x + w - 5, y, 4, &format!("{value}%"), palette(screen).gold, Some(bg), ATTR_BOLD);
-        screen.draw_progress_bar(start, y, length, value as f64 / 100.0, 0xaaaaaa, 0x333333);
+        if screen.minimal {
+            meter(screen, start, y, length, value as f64 / 100.0, SKY);
+        } else {
+            screen.draw_progress_bar(start, y, length, value as f64 / 100.0, 0xaaaaaa, 0x333333);
+        }
     } else {
         label_left(
             screen,

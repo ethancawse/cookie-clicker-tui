@@ -10,6 +10,8 @@ use crate::ui::helpers::{fmt, fmt_seconds};
 use crate::ui::menu_style::{button, caption, hairline, label_left, ButtonOpts};
 use crate::ui::state::{PanelRect, UiState};
 
+use super::{BLUE, BRASS, CORAL, MINT};
+
 // The narrow plot only fits a single letter beside the growth stage.
 // Use the same distinct, case-sensitive tags in the seed list.
 fn plant_short(key: &str, compact: bool) -> (&'static str, i32) {
@@ -599,14 +601,21 @@ pub fn render_garden(
 
     let next_tick_sec = ((m.next_step - now) / 1000.0).ceil().max(0.0);
     let tick_str = if m.freeze {
-        "* FROZEN".to_string()
-    } else if minimal && w < 38 {
+        if minimal { "FROZEN" } else { "* FROZEN" }.to_string()
+    } else if minimal {
         fmt_seconds(next_tick_sec)
     } else {
         format!("Tick: {}", fmt_seconds(next_tick_sec))
     };
     let plants_n = GARDEN_PLANTS.len();
-    let hdr_title = if w < 30 {
+    let hdr_title = if minimal {
+        match w {
+            ..38 => String::new(),
+            ..46 => format!("Lv.{}  {tick_str}", farm.level),
+            ..56 => format!("Lv.{}  {}/{plants_n}  {tick_str}", farm.level, m.plants_unlocked_n),
+            _ => format!("Lv.{}  Seeds {}/{plants_n}  Tick {tick_str}", farm.level, m.plants_unlocked_n),
+        }
+    } else if w < 30 {
         "Garden".to_string()
     } else if w < 48 {
         format!("Garden  {tick_str}")
@@ -621,15 +630,13 @@ pub fn render_garden(
         screen.fill_rect(x, cur_y, w, 1, ' ', THEME.green, Some(header), 0);
     }
     let edge = super::header_controls(screen, state, rect);
-    screen.draw_text(
-        x + 1,
-        cur_y,
-        &hdr_title,
-        if m.freeze { THEME.cyan } else { THEME.green },
-        if has_px { None } else { Some(header) },
-        ATTR_BOLD,
-        (edge - x - 1).max(1) as usize,
-    );
+    if minimal {
+        let info = if (30..38).contains(&w) { &tick_str } else { &hdr_title };
+        super::minimal_title(screen, rect, edge, "Garden", info, if m.freeze { BLUE } else { BRASS });
+    } else {
+        screen.draw_text(x + 1, cur_y, &hdr_title, if m.freeze { THEME.cyan } else { THEME.green },
+            if has_px { None } else { Some(header) }, ATTR_BOLD, (edge - x - 1).max(1) as usize);
+    }
     cur_y += 1;
 
     let mut tx = x + 1;
@@ -657,7 +664,16 @@ pub fn render_garden(
     let short_labels = ["Info", freeze_label, if w >= 42 { "Harvest" } else { "All" }, if w >= 42 { "Lump" } else { "+1" }, if minimal { "Sac" } else { "Sac." }];
     let padding = if w < 28 { 0 } else if w < 36 { 1 } else { 2 };
     for (i, (label, fg, active, action, tip)) in tools.into_iter().take(tool_count).enumerate() {
-        let lbl = if w < 68 { short_labels[i] } else { label };
+        let lbl = if minimal && w >= 50 {
+            match i {
+                1 => if m.freeze { "Unfreeze" } else { "Freeze" },
+                4 if w < 64 => "Sac",
+                _ => label,
+            }
+        } else if w < 68 { short_labels[i] } else { label };
+        let fg = if minimal {
+            [BLUE, if active { BLUE } else { THEME.text }, BRASS, fg, CORAL][i]
+        } else { fg };
         let bw = display_width(lbl) as i32 + padding;
         button(
             screen,
@@ -680,11 +696,21 @@ pub fn render_garden(
     }
     if m.seed_selected >= 0 && (m.seed_selected as usize) < GARDEN_PLANTS.len() && tx < x + w - 10 {
         let sel = &GARDEN_PLANTS[m.seed_selected as usize];
+        let remaining = x + w - tx - 1;
+        let status = if minimal && remaining < sel.name.len() as i32 + 34 {
+            if remaining >= sel.name.len() as i32 + 5 {
+                format!("{}  Esc", sel.name)
+            } else {
+                format!("{}  Esc", plant_short(sel.key, false).0)
+            }
+        } else {
+            format!("Planting: {} (Click tile · Esc clear)", sel.name)
+        };
         screen.draw_text(
             tx,
             cur_y,
-            &format!("Planting: {} (Click tile · Esc clear)", sel.name),
-            THEME.gold,
+            &status,
+            if minimal { BRASS } else { THEME.gold },
             if has_px { None } else { Some(shelf) },
             ATTR_BOLD,
             (x + w - tx - 1).max(1) as usize,
@@ -693,35 +719,39 @@ pub fn render_garden(
     cur_y += 1;
 
     let mut sx = x + 1;
-    if w >= 27 {
+    if w >= if minimal { 31 } else { 27 } {
         screen.draw_text(sx, cur_y, "Soil:", THEME.text_muted, if has_px { None } else { Some(shelf) }, 0, 5);
         sx += 6;
     }
-    let soil_w = (x + w - sx) / GARDEN_SOILS.len() as i32 - 1;
     let soil_lock_sec = ((m.next_soil - now) / 1000.0).ceil().max(0.0);
+    let soil_w = (x + w - sx) / GARDEN_SOILS.len() as i32 - 1;
+    // Leave space for the lock timer before distributing spare cells as padding.
+    let soil_room = x + w - sx - if minimal && soil_lock_sec > 0.0 && w >= 41 { 10 } else { 0 };
+    let full_soils = minimal && soil_room >= 40;
+    let soil_pad = ((soil_room - if full_soils { 40 } else { 25 }) / 5).clamp(0, 2);
     for soil in GARDEN_SOILS {
         let unlocked = farm.amount >= soil.req;
         let is_cur = m.soil == soil.id as usize;
-        let label = if w < 62 {
-            soil.name.chars().take(soil_w.min(4) as usize).collect::<String>()
+        let label = if full_soils || (!minimal && w >= 62) {
+            soil.name
         } else {
-            soil.name.to_string()
+            &soil.name[..soil_w.clamp(0, 4) as usize]
         };
-        let bw = (display_width(&label) as i32 + 2).min(soil_w);
+        let bw = if minimal { label.len() as i32 + soil_pad } else { (label.len() as i32 + 2).min(soil_w) };
         button(
             screen,
             state,
             sx,
             cur_y,
             bw,
-            &label,
+            label,
             ButtonOpts {
                 id: format!("gardenSoilBtn-{}", soil.id),
                 z: 20,
                 active: is_cur,
                 disabled: !unlocked,
                 fg: Some(if is_cur {
-                    THEME.gold
+                    if minimal { BRASS } else { THEME.gold }
                 } else if unlocked {
                     THEME.text
                 } else {
@@ -738,12 +768,12 @@ pub fn render_garden(
         );
         sx += bw + 1;
     }
-    if soil_lock_sec > 0.0 && sx < x + w - 8 {
+    if soil_lock_sec > 0.0 && sx <= x + w - if minimal { 10 } else { 9 } {
         screen.draw_text(
             sx,
             cur_y,
             &format!("({})", fmt_seconds(soil_lock_sec)),
-            THEME.amber,
+            if minimal { BRASS } else { THEME.amber },
             if has_px { None } else { Some(shelf) },
             0,
             (x + w - sx - 1).max(1) as usize,
@@ -754,12 +784,14 @@ pub fn render_garden(
     // Stack the shelf only when there is room for both the plot and a list.
     let body_h = (y + h - cur_y).max(1);
     let stacked = w < 38 && body_h >= if minimal { 12 } else { 15 };
-    let plot_h = if stacked { body_h - 8 } else { body_h };
+    let plot_h = if stacked { (body_h - 8).max(6) } else { body_h };
     let max_h = (plot_h / 6).clamp(1, 3);
     let max_pitch = ((w - if stacked { 2 } else { 11 }) / 6).clamp(2, 7);
     let (tile_w, tile_h, pitch) = if minimal {
-        // Name + stage; use a spare column for weed and immortal markers.
-        (max_pitch.min(5), 1, max_pitch.min(6))
+        // Reserve a readable shelf, then let the plot grow with the viewport.
+        let shelf_w = if stacked { 2 } else { (w * 2 / 5).clamp(11, 36) };
+        let pitch = ((w - shelf_w) / 6).clamp(max_pitch.min(4), 14);
+        (pitch, 1, pitch)
     } else {
         let gap = i32::from(max_pitch >= 5);
         let ratio = screen.cell_aspect();
@@ -771,9 +803,13 @@ pub fn render_garden(
     let (sp_w, sp_h) = super::icon_size(screen, tile_w, tile_h);
     let grid_w = 6 * pitch;
     let grid_x = if stacked { x + (w - grid_w) / 2 } else { x + 1 };
-    let grid_bottom = cur_y + 6 * tile_h;
+    // Divide all available rows across six beds, leaving room for the key.
+    let grid_h = if minimal { (plot_h - 1).clamp(6, 24) } else { 6 * tile_h };
+    let grid_bottom = cur_y + grid_h;
     for py in 0..6usize {
-        let ry = cur_y + py as i32 * tile_h;
+        let ry = cur_y + py as i32 * grid_h / 6;
+        let tile_h = cur_y + (py as i32 + 1) * grid_h / 6 - ry;
+        let center_y = if minimal { ry + tile_h / 2 } else { ry };
         for px in 0..6usize {
             let rx = grid_x + px as i32 * pitch;
             let unlocked = g.garden_is_tile_unlocked(px, py);
@@ -791,7 +827,7 @@ pub fn render_garden(
 
             let even = (px + py) % 2 == 0;
             let mut tile_bg = if minimal {
-                if !unlocked { bg } else if hover { THEME.bg_hover } else if even { THEME.bg_panel } else { THEME.bg_panel_alt }
+                if !unlocked { bg } else if hover { THEME.bg_active } else if even { THEME.bg_panel } else { THEME.bg_panel_alt }
             } else if !unlocked {
                 0x1c1610
             } else if hover {
@@ -842,8 +878,8 @@ pub fn render_garden(
 
             if !unlocked {
                 if !has_px {
-                    let (mark, fg) = if minimal { ("x", THEME.text_dim) } else { ("░", 0x2b2219) };
-                    screen.draw_centered(rx, ry, tile_w, mark, fg, Some(tile_bg), 0);
+                    let (mark, fg) = if minimal { ("×", THEME.text_dim) } else { ("░", 0x2b2219) };
+                    screen.draw_centered(rx, center_y, tile_w, mark, fg, Some(tile_bg), 0);
                 }
             } else if let Some(pl) = plant {
                 let mature_age = g.garden_plant_mature(pl.id as usize);
@@ -860,19 +896,30 @@ pub fn render_garden(
                 if minimal {
                     let (tag, _) = plant_short(pl.key, compact_tags);
                     let (mark, fg) = if pl.weed {
-                        ('!', THEME.red)
+                        ('!', CORAL)
                     } else if pl.immortal {
-                        ('I', THEME.cyan)
+                        ('I', BLUE)
                     } else {
                         (' ', THEME.text)
                     };
                     let stage = ['1', '2', '3', '*'][stage_col - 1];
-                    let stage_fg = if m.freeze { THEME.cyan } else if mature { THEME.gold } else { THEME.green };
-                    screen.draw_text(rx, ry, tag, fg, Some(tile_bg), if mature { ATTR_BOLD } else { 0 }, tag.len());
-                    let stage_x = rx + tag.len() as i32;
-                    screen.set_cell(stage_x, ry, stage, stage_fg, Some(tile_bg), ATTR_BOLD);
+                    let stage_fg = if m.freeze { BLUE } else if mature { BRASS } else { MINT };
+                    let tag_y = ry + (tile_h - 1) / 2;
+                    let tag_x = rx + (tile_w - tag.len() as i32 - 1) / 2;
+                    let stage_x = tag_x + tag.len() as i32;
+                    screen.draw_text(tag_x, tag_y, tag, fg, Some(tile_bg), if mature { ATTR_BOLD } else { 0 }, tag.len());
+                    screen.set_cell(stage_x, tag_y, stage, stage_fg, Some(tile_bg), ATTR_BOLD);
+                    if tile_h > 1 {
+                        let bar_w = tile_w - i32::from(tile_w >= 6) * 2;
+                        let bar_x = rx + (tile_w - bar_w) / 2;
+                        let filled = if mature { bar_w } else { (bar_w as f64 * age / mature_age) as i32 };
+                        for i in 0..bar_w {
+                            let color = if i < filled { stage_fg } else { THEME.border };
+                            screen.set_cell(bar_x + i, tag_y + 1, '▄', color, Some(tile_bg), 0);
+                        }
+                    }
                     if mark != ' ' && stage_x + 1 < rx + tile_w {
-                        screen.set_cell(stage_x + 1, ry, mark, fg, Some(tile_bg), ATTR_BOLD);
+                        screen.set_cell(stage_x + 1, tag_y, mark, fg, Some(tile_bg), ATTR_BOLD);
                     }
                 } else if let Some(plant_sp) = sprites.get_garden_plant(pl.icon as usize, stage_col, sp_w, sp_h) {
                     screen.blit_sprite(
@@ -943,10 +990,12 @@ pub fn render_garden(
             } else {
                 screen.draw_centered(
                     rx,
-                    ry,
+                    center_y,
                     tile_w,
                     if m.seed_selected >= 0 { "+" } else { "·" },
-                    if m.seed_selected >= 0 { THEME.green } else if minimal { THEME.text_muted } else { 0x6b4f35 },
+                    if minimal {
+                        if hover { BRASS } else if m.freeze { BLUE } else if m.seed_selected >= 0 { MINT } else { THEME.text_muted }
+                    } else if m.seed_selected >= 0 { THEME.green } else { 0x6b4f35 },
                     Some(tile_bg),
                     0,
                 );
@@ -970,12 +1019,11 @@ pub fn render_garden(
 
     if !has_px && grid_bottom < y + h {
         let legend = if minimal {
-            if grid_w >= 30 {
-                "1-3 * Mature ! Weed I Immortal"
-            } else if grid_w >= 24 {
-                "1-3 Growing  * Mature"
-            } else {
-                "1-3 * Mature"
+            match grid_w {
+                42.. => "1-3 Growing  * Mature  ! Weed  I Immortal",
+                30.. => "1-3 * Mature ! Weed I Immortal",
+                24.. => "1-3 * Ripe ! Weed I Imm.",
+                _ => "1-3 * Mature",
             }
         } else if grid_w >= 36 {
             ". Young * Mature ! Weed I Immortal"
@@ -985,6 +1033,18 @@ pub fn render_garden(
             ". Bud * Ripe"
         };
         screen.draw_text(grid_x, grid_bottom, legend, THEME.text_muted, None, 0, grid_w.max(1) as usize);
+        if minimal {
+            for (i, ch) in legend.chars().enumerate() {
+                let fg = match ch {
+                    '*' => BRASS,
+                    '!' => CORAL,
+                    'I' if legend.as_bytes().get(i + 1) == Some(&b' ') => BLUE,
+                    '1' | '3' => MINT,
+                    _ => continue,
+                };
+                screen.set_cell(grid_x + i as i32, grid_bottom, ch, fg, None, ATTR_BOLD);
+            }
+        }
     }
 
     let (seed_x, seed_y) = if stacked {
@@ -1011,10 +1071,19 @@ pub fn render_garden(
         } else {
             "Seeds"
         };
-        screen.draw_text(seed_x + i32::from(has_px), seed_y, heading, if compact { THEME.cyan } else { THEME.gold },
+        let heading_fg = if !minimal { THEME.gold } else if compact { BLUE } else { BRASS };
+        screen.draw_text(seed_x + i32::from(has_px), seed_y, heading, heading_fg,
             if has_px { None } else { Some(shelf) }, ATTR_BOLD, (seed_w - 1).max(1) as usize);
         if w < 30 && seed_w >= 20 {
-            screen.draw_right(seed_x + 8, seed_y, seed_w - 9, &tick_str, THEME.green, if has_px { None } else { Some(shelf) }, 0);
+            screen.draw_right(seed_x + 8, seed_y, seed_w - 9, &tick_str, if minimal { BLUE } else { THEME.green }, if has_px { None } else { Some(shelf) }, 0);
+        } else if minimal && seed_w >= 13 {
+            if let Some(seed) = GARDEN_PLANTS.get(m.seed_selected as usize) {
+                let name = if seed.name.len() as i32 + 9 <= seed_w { seed.name } else { plant_short(seed.key, compact_tags).0 };
+                screen.draw_right(seed_x + 9, seed_y, seed_w - 9, name, BLUE, Some(shelf), ATTR_BOLD);
+            } else {
+                let count = format!("{}/{plants_n}", m.plants_unlocked_n);
+                screen.draw_right(seed_x + 6, seed_y, seed_w - 7, &count, BLUE, Some(shelf), 0);
+            }
         }
         let list_y = seed_y + 1;
         let list_h = (y + h - list_y).max(0) as usize;
@@ -1070,9 +1139,10 @@ pub fn render_garden(
             } else {
                 screen.fill_rect(seed_x, ry, sw, 1, ' ', THEME.text, Some(bg), 0);
             }
-            screen.set_cell(seed_x, ry, if is_sel { '>' } else { ' ' }, THEME.gold, text_bg, attr);
+            let cursor = if !is_sel { ' ' } else if minimal { '▌' } else { '>' };
+            screen.set_cell(seed_x, ry, cursor, if minimal { BRASS } else { THEME.gold }, text_bg, attr);
             let (name_x, name, show_cost) = if minimal {
-                let fg = if can_plant { THEME.green } else { THEME.text_muted };
+                let fg = if is_sel { BRASS } else if can_plant { MINT } else { THEME.text_muted };
                 screen.draw_text(seed_x + 1, ry, short, fg, Some(bg), ATTR_BOLD, short.len());
                 (seed_x + short.len() as i32 + 2, pl.name, sw >= 24)
             } else if let Some(seed_sp) = sprites.get_garden_plant(pl.icon as usize, 0, 2.0, 1.0) {
@@ -1100,8 +1170,10 @@ pub fn render_garden(
                 let cost = fmt(g, g.garden_get_cost(pid), 0);
                 let cw = (cost.len() as i32 + 1).min(11);
                 name_w -= cw + 1;
-                screen.draw_right(seed_x + sw - cw, ry, cw, &cost,
-                    if can_plant { THEME.green } else { THEME.red }, text_bg, 0);
+                let cost_fg = if minimal {
+                    if can_plant { BRASS } else { CORAL }
+                } else if can_plant { THEME.green } else { THEME.red };
+                screen.draw_right(seed_x + sw - cw, ry, cw, &cost, cost_fg, text_bg, 0);
             }
             let fg = if minimal {
                 if can_plant { THEME.text } else { THEME.text_muted }

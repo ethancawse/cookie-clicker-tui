@@ -43,6 +43,12 @@ impl LocalStorage {
         self.flush();
     }
 
+    pub fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() {
+            self.flush();
+        }
+    }
+
     pub fn flush(&self) {
         if !self.persist {
             return;

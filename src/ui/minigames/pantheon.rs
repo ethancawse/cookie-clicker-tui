@@ -10,7 +10,10 @@ use crate::ui::helpers::fmt_seconds;
 use crate::ui::menu_style::{button, ButtonOpts};
 use crate::ui::state::{PanelRect, UiState};
 
+use super::{BLUE, BRASS, CORAL, MINT};
+
 const SLOT_COLORS: [i32; 3] = [0x7ceeff, 0xff6b8a, 0x6ee68a];
+const GEM_COLORS: [i32; 3] = [BLUE, CORAL, MINT];
 const SLOT_NAMES: [&str; 3] = ["Diamond", "Ruby", "Jade"];
 
 pub fn swap_remaining_sec(g: &GameState, now: f64) -> f64 {
@@ -34,7 +37,7 @@ pub fn render_drag_ghost(screen: &mut ScreenBuffer, state: &UiState, sprites: &m
         let name = spirit.name.split(',').next().unwrap_or(spirit.name);
         let x = (state.mouse.x + 1).min(screen.width as i32 - name.len() as i32);
         let y = if state.mouse.y > 0 { state.mouse.y - 1 } else { 1 };
-        screen.draw_text(x, y, name, THEME.gold, Some(THEME.bg_active), ATTR_BOLD, name.len());
+        screen.draw_text(x, y, name, BRASS, Some(THEME.bg_active), ATTR_BOLD, name.len());
         return;
     }
     let (w, h) = super::icon_size(screen, 6, 3);
@@ -86,13 +89,28 @@ pub fn render_pantheon(
     let edge = super::header_controls(screen, state, rect);
     let refill_w = if w < 46 { 4 } else { 10 };
     let refill_x = edge - refill_w;
-    let mut hdr = if w >= 52 { "Pantheon   ".to_string() } else { String::new() };
-    hdr.push_str(&format!("{}/3", m.swaps));
     let title_w = (refill_x - x - 2).max(1) as usize;
+    let mut hdr = if minimal && title_w >= 28 {
+        format!("Swaps {}/3", m.swaps)
+    } else if !minimal && w >= 52 {
+        format!("Pantheon   {}/3", m.swaps)
+    } else {
+        format!("{}/3", m.swaps)
+    };
     if m.swaps < 3 && title_w >= hdr.len() + 5 {
-        hdr.push_str(&format!(" +{}", fmt_seconds(swap_remaining_sec(g, now_ms()))));
+        let remaining = fmt_seconds(swap_remaining_sec(g, now_ms()));
+        hdr.push_str(" +");
+        if !minimal || title_w >= hdr.len() + remaining.len() {
+            hdr.push_str(&remaining);
+        } else {
+            hdr.push_str(remaining.split_whitespace().next().unwrap_or_default());
+        }
     }
-    screen.draw_text(x + 1, cur_y, &hdr, THEME.gold, if has_px { None } else { Some(header) }, ATTR_BOLD, title_w);
+    if minimal {
+        super::minimal_title(screen, rect, refill_x - 1, "Pantheon", &hdr, if m.swaps == 0 { CORAL } else { BRASS });
+    } else {
+        screen.draw_text(x + 1, cur_y, &hdr, THEME.gold, if has_px { None } else { Some(header) }, ATTR_BOLD, title_w);
+    }
     if refill_x > x + 2 {
         let mut shit = HitRegion::new("pantheonSwapsInfo", x + 1, cur_y, (refill_x - x - 2).max(1), 1, 20);
         shit.tooltip = Some(TooltipSource::Static(
@@ -126,11 +144,21 @@ pub fn render_pantheon(
     let drag_god = state.dragging_god_id.and_then(|id| PANTHEON_GODS.get(id));
     let sel_god = drag_god.or_else(|| state.selected_god_id.and_then(|id| PANTHEON_GODS.get(id)));
     if minimal || sel_god.is_some() {
-        let hint = if minimal && w < 58 {
+        let hint = if minimal {
             if let Some(god) = sel_god {
                 let name = god.name.split(',').next().unwrap_or(god.name);
-                let action = if drag_god.is_some() { "Drop" } else { "Place" };
-                format!("{action} {name} in slot")
+                if drag_god.is_some() && w >= 50 {
+                    format!("Drop {name} in a slot or outside to unslot")
+                } else if drag_god.is_none() && w >= 42 {
+                    format!("Click slot for {name}  ·  Esc cancel")
+                } else if w >= 25 {
+                    let action = if drag_god.is_some() { "Drop" } else { "Place" };
+                    format!("{action} {name} in slot")
+                } else {
+                    format!("{name} to slot")
+                }
+            } else if w >= 54 {
+                "Drag or click to slot  ·  Right-click to unslot".to_string()
             } else {
                 "Drag or click to slot".to_string()
             }
@@ -145,7 +173,7 @@ pub fn render_pantheon(
             x + 1,
             cur_y,
             &hint,
-            if sel_god.is_some() { THEME.gold } else { THEME.text_muted },
+            if minimal && sel_god.is_some() { BRASS } else if sel_god.is_some() { THEME.gold } else { THEME.text_muted },
             if has_px { None } else { Some(if minimal { bg } else { 0x18131f }) },
             if sel_god.is_some() { ATTR_BOLD } else { 0 },
             (w - 2).max(4) as usize,
@@ -153,11 +181,12 @@ pub fn render_pantheon(
         cur_y += 1;
     }
 
-    let slot_box_w = (w - 4) / 3;
+    let inset = i32::from(!minimal || w >= 31);
+    let slot_box_w = (w - 2 * inset - 2) / 3;
     let slot_h = if minimal { 2 } else { 4 };
     for s in 0..3usize {
-        let sx = x + 1 + s as i32 * (slot_box_w + 1);
-        let sw = if s == 2 { (x + w - 1 - sx).max(6) } else { slot_box_w };
+        let sx = x + inset + s as i32 * (slot_box_w + 1);
+        let sw = if s == 2 { (x + w - inset - sx).max(6) } else { slot_box_w };
         let god_id = m.slot[s];
         let god = if god_id >= 0 { PANTHEON_GODS.get(god_id as usize) } else { None };
         let hover = mouse.x >= sx && mouse.x < sx + sw && mouse.y >= cur_y && mouse.y < cur_y + slot_h;
@@ -166,12 +195,22 @@ pub fn render_pantheon(
             .unwrap_or("Empty");
         let is_dragging_this = drag_god.is_some_and(|d| d.id as i32 == god_id);
         if minimal {
-            let sock_bg = if hover { THEME.bg_hover } else { THEME.bg_panel_alt };
+            let gem = GEM_COLORS[s];
+            let target = sel_god.is_some() && !is_dragging_this;
+            let top = if hover { THEME.bg_active } else if target { THEME.bg_hover } else { THEME.bg_panel_alt };
+            let base = if hover { THEME.bg_hover } else { THEME.bg_panel };
             let title = if sw < SLOT_NAMES[s].len() as i32 { &SLOT_NAMES[s][..3] } else { SLOT_NAMES[s] };
-            let fg = if god.is_none() || is_dragging_this { THEME.text_muted } else { THEME.text };
-            screen.fill_rect(sx, cur_y, sw, slot_h, ' ', fg, Some(sock_bg), 0);
-            screen.draw_centered(sx, cur_y, sw, title, if hover { THEME.gold } else { SLOT_COLORS[s] }, Some(sock_bg), ATTR_BOLD);
-            screen.draw_centered(sx, cur_y + 1, sw, gname, fg, Some(sock_bg), 0);
+            let fg = if is_dragging_this { THEME.text_dim } else if god.is_none() { THEME.text_muted } else { THEME.text };
+            screen.draw_h_line(sx, cur_y, sw, gem, Some(top), ' ');
+            screen.draw_h_line(sx, cur_y + 1, sw, fg, Some(base), ' ');
+            let badge = sw >= title.len() as i32 + 2;
+            let title_x = sx + (sw - title.len() as i32) / 2 + i32::from(badge);
+            if badge {
+                screen.set_cell(title_x - 2, cur_y, '◆', gem, Some(top), ATTR_BOLD);
+            }
+            screen.draw_text(title_x, cur_y, title, if hover { BRASS } else { gem }, Some(top), ATTR_BOLD, title.len());
+            let occupant = if god.is_none() && target { if drag_god.is_some() { "Drop" } else { "Place" } } else { gname };
+            screen.draw_centered(sx, cur_y + 1, sw, occupant, if target && god.is_none() { BRASS } else { fg }, Some(base), 0);
         } else {
             let border_col = if hover { THEME.gold } else { SLOT_COLORS[s] };
             let sock_bg = if hover { 0x33281d } else { 0x241c15 };
@@ -271,21 +310,26 @@ pub fn render_pantheon(
 
     // REAL `minigamePantheon.js:230-264`: slotted spirits sit in their sockets above,
     // not duplicated in the bottom pool! (Minimal mode retains full list for compact navigation.)
-    let pool_gods: Vec<usize> = PANTHEON_GODS
-        .iter()
-        .enumerate()
-        .filter(|&(gid, _)| minimal || m.god_slot[gid] < 0)
-        .map(|(gid, _)| gid)
-        .collect();
+    let pool_gods: Vec<usize> = if minimal {
+        Vec::new()
+    } else {
+        (0..PANTHEON_GODS.len()).filter(|&gid| m.god_slot[gid] < 0).collect()
+    };
+    let pool_len = if minimal { PANTHEON_GODS.len() } else { pool_gods.len() };
     let list_h = (y + h - cur_y).max(0);
     let cols = if w >= 66 { 3 } else if w < 38 && list_h >= 11 { 1 } else { 2 };
-    let col_w = ((w - 2) / cols).max(6);
-    let total_rows = pool_gods.len().div_ceil(cols as usize).max(1);
+    let col_w = ((w - 2 * inset) / cols).max(6);
+    let total_rows = pool_len.div_ceil(cols as usize).max(1);
     let stride = if col_w >= 19 {
         (list_h / total_rows as i32).clamp(1, if minimal { 2 } else { 5 })
     } else {
         1
     };
+    // Distinguish sockets from the draggable pool without losing a visible row.
+    let list_h = if minimal && list_h > stride * total_rows as i32 {
+        cur_y += 1;
+        list_h - 1
+    } else { list_h };
     let visible = (list_h / stride).max(0) as usize;
     let cur_scroll = super::list_scroll(
         screen, state, PanelRect { x, y: cur_y, w, h: list_h },
@@ -303,12 +347,12 @@ pub fn render_pantheon(
         let ry = cur_y + r as i32 * stride;
         for c in 0..cols as usize {
             let idx = row_idx * cols as usize + c;
-            if idx >= pool_gods.len() {
+            if idx >= pool_len {
                 break;
             }
-            let god = &PANTHEON_GODS[pool_gods[idx]];
+            let god = &PANTHEON_GODS[if minimal { idx } else { pool_gods[idx] }];
             let gid = god.id as usize;
-            let gx = x + 1 + c as i32 * col_w;
+            let gx = x + inset + c as i32 * col_w;
             let gw = (col_w - 1).max(4);
             let is_sel = state.selected_god_id == Some(gid) || (minimal && state.dragging_god_id == Some(gid));
             let slot_idx = m.god_slot[gid];
@@ -319,7 +363,7 @@ pub fn render_pantheon(
             } else if hover {
                 THEME.bg_hover
             } else if minimal {
-                if r % 2 == 0 { THEME.bg_panel } else { THEME.bg_panel_alt }
+                if row_idx % 2 == 0 { THEME.bg_panel } else { THEME.bg_panel_alt }
             } else if is_slotted {
                 0x292038
             } else {
@@ -327,9 +371,9 @@ pub fn render_pantheon(
             };
             let short_name = god.name.split(',').next().unwrap_or(god.name);
             let fg = if is_sel {
-                THEME.gold
+                if minimal { BRASS } else { THEME.gold }
             } else if is_slotted {
-                SLOT_COLORS[(slot_idx as usize).min(2)]
+                if minimal { GEM_COLORS[slot_idx as usize] } else { SLOT_COLORS[(slot_idx as usize).min(2)] }
             } else {
                 THEME.text
             };
@@ -396,12 +440,14 @@ pub fn render_pantheon(
                 screen.fill_rect(gx, ry, gw, icon_h, ' ', fg, Some(bg), 0);
             }
             if icon_h > 1 {
-                let label_x = gx + if minimal { 1 } else { icon_w + 1 };
+                let label_x = gx + if minimal { 2 } else { icon_w + 1 };
                 let label_w = (gx + gw - label_x).max(1) as usize;
                 let is_dragging_this = drag_god.is_some_and(|d| d.id == god.id);
                 if minimal {
-                    if is_sel {
-                        screen.set_cell(gx, ry, '>', fg, Some(bg), ATTR_BOLD);
+                    if is_sel || hover {
+                        screen.draw_v_line(gx, ry, icon_h, BRASS, Some(bg), '▌');
+                    } else if is_slotted {
+                        screen.set_cell(gx, ry, '◆', fg, Some(bg), ATTR_BOLD);
                     }
                 } else if let Some(sp) = sprites.get_icon(god.icon, iw, ih) {
                     screen.blit_sprite(
@@ -418,26 +464,35 @@ pub fn render_pantheon(
                 let name_y = ry + if icon_h >= 4 { 1 } else { 0 };
                 screen.draw_text(label_x, name_y, short_name, fg, text_bg, ATTR_BOLD, label_w);
                 let subtitle = if is_slotted {
-                    SLOT_NAMES[(slot_idx as usize).min(2)].to_string()
+                    SLOT_NAMES[(slot_idx as usize).min(2)]
                 } else {
                     let rest = god.name.split_once(',').map(|(_, r)| r.trim()).unwrap_or("");
-                    rest.strip_prefix("Spirit of ").unwrap_or(rest).to_string()
+                    rest.strip_prefix("Spirit of ").unwrap_or(rest)
                 };
                 screen.draw_text(
                     label_x,
                     name_y + 1,
-                    &subtitle,
+                    subtitle,
                     if is_slotted { fg } else { THEME.text_muted },
                     text_bg,
                     0,
                     label_w,
                 );
+            } else if minimal {
+                let pad = (gw - short_name.len() as i32).clamp(0, 2);
+                if is_slotted {
+                    let letter = SLOT_NAMES[slot_idx as usize].as_bytes()[0] as char;
+                    screen.set_cell(gx, ry, letter, GEM_COLORS[slot_idx as usize], text_bg, ATTR_BOLD);
+                    if pad == 2 {
+                        screen.set_cell(gx + 1, ry, ':', THEME.text_muted, text_bg, 0);
+                    }
+                } else if is_sel || hover {
+                    screen.set_cell(gx, ry, '▌', BRASS, text_bg, ATTR_BOLD);
+                }
+                screen.draw_text(gx + pad, ry, short_name, fg, text_bg,
+                    if is_slotted || is_sel { ATTR_BOLD } else { 0 }, (gw - pad) as usize);
             } else {
-                let slot_tag = if minimal && is_sel {
-                    ">".to_string()
-                } else if minimal && is_slotted {
-                    format!("{}:", &SLOT_NAMES[slot_idx as usize][..1])
-                } else if is_slotted {
+                let slot_tag = if is_slotted {
                     format!("[{}] ", &SLOT_NAMES[(slot_idx as usize).min(2)][..1])
                 } else {
                     String::new()

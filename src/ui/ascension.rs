@@ -48,10 +48,40 @@ fn draw_line_bresenham(screen: &mut ScreenBuffer, x0: i32, y0: i32, x1: i32, y1:
     }
 }
 
-fn get_heavenly_upgrades(g: &GameState) -> Vec<usize> {
-    (0..UPGRADES.len())
-        .filter(|&id| UPGRADES[id].pool == Pool::Prestige && g.prestige_upgrade_show_if(id))
-        .collect()
+// The map, its links and the list all use the same unlock snapshot. In particular,
+// don't reformat prestige for the visibility rule on every visit to a parent.
+struct HeavenlyTree {
+    ids: [usize; UPGRADES.len()],
+    len: usize,
+    open: [bool; UPGRADES.len()],
+}
+
+impl HeavenlyTree {
+    fn new(g: &GameState) -> Self {
+        let mut tree = Self { ids: [0; UPGRADES.len()], len: 0, open: [false; UPGRADES.len()] };
+        let debug = g.has("Neuromancy");
+        for (uid, u) in UPGRADES.iter().enumerate() {
+            if u.pool != Pool::Prestige {
+                continue;
+            }
+            let st = &g.upgrades[uid];
+            let shown = g.prestige_upgrade_show_if(uid);
+            tree.open[uid] = st.bought || st.can_be_purchased || debug || (shown && u.parents.iter().all(|&pid| {
+                (pid as usize) < UPGRADES.len() && g.upgrades[pid as usize].bought
+            }));
+            if shown {
+                tree.ids[tree.len] = uid;
+                tree.len += 1;
+            }
+        }
+        tree
+    }
+
+    fn on_map(&self, uid: usize) -> bool {
+        self.open[uid] || UPGRADES[uid].parents.iter().any(|&pid| {
+            (pid as usize) < UPGRADES.len() && self.open[pid as usize]
+        })
+    }
 }
 
 fn assigned_upgrade(g: &GameState, uid: usize) -> Option<usize> {
@@ -59,30 +89,6 @@ fn assigned_upgrade(g: &GameState, uid: usize) -> Option<usize> {
     let index = ["I", "II", "III", "IV", "V"].iter().position(|&s| s == slot)?;
     let assigned = g.permanent_upgrades[index] as usize;
     (assigned < UPGRADES.len()).then_some(assigned)
-}
-
-fn node_is_open(g: &GameState, uid: usize) -> bool {
-    let st = &g.upgrades[uid];
-    if st.bought || st.can_be_purchased || g.has("Neuromancy") {
-        return true;
-    }
-    if !g.prestige_upgrade_show_if(uid) {
-        return false;
-    }
-    UPGRADES[uid]
-        .parents
-        .iter()
-        .all(|&pid| (pid as usize) < UPGRADES.len() && g.upgrades[pid as usize].bought)
-}
-
-fn node_is_ghosted(g: &GameState, uid: usize) -> bool {
-    if node_is_open(g, uid) || !g.prestige_upgrade_show_if(uid) {
-        return false;
-    }
-    UPGRADES[uid]
-        .parents
-        .iter()
-        .any(|&pid| (pid as usize) < UPGRADES.len() && node_is_open(g, pid as usize))
 }
 
 fn node_display_label(g: &GameState, uid: usize) -> String {
@@ -97,16 +103,48 @@ fn node_display_label(g: &GameState, uid: usize) -> String {
     }
 }
 
-fn node_badge(owned: bool, affordable: bool, available: bool) -> (&'static str, i32) {
-    if owned {
-        ("*", THEME.gold)
-    } else if affordable {
-        ("+", THEME.green)
-    } else if available {
-        ("o", THEME.cyan)
-    } else {
-        ("x", THEME.text_muted)
+const BRASS: i32 = 0xffca78;
+const POWDER: i32 = 0x98caff;
+const MINT: i32 = 0x7ce4b5;
+const CORAL: i32 = 0xff8787;
+const OWNED: (char, &str, i32) = ('◆', "Owned", BRASS);
+const BUY: (char, &str, i32) = ('●', "Buy", MINT);
+const NEED_CHIPS: (char, &str, i32) = ('○', "Need chips", POWDER);
+const LOCKED: (char, &str, i32) = ('×', "Locked", THEME.text_muted);
+
+fn node_badge(owned: bool, affordable: bool, available: bool) -> (char, &'static str, i32) {
+    if owned { OWNED } else if affordable { BUY } else if available { NEED_CHIPS } else { LOCKED }
+}
+
+// Fixed, sparse points of light; no per-cell gradient or idle animation in text mode.
+fn draw_stars(screen: &mut ScreenBuffer, w: i32, h: i32) {
+    let mut seed = 19u32;
+    for row in 0..h {
+        let mut col = 0;
+        while col < w {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = col + ((seed >> 16) % 53) as i32;
+            let color = if seed % 7 == 0 { THEME.text_dim } else { THEME.border };
+            screen.set_cell(x, row, '·', color, None, 0);
+            col += 53;
+        }
     }
+}
+
+fn draw_ascent(screen: &mut ScreenBuffer, w: i32, h: i32, pct: f64) {
+    let width = (w - 4).clamp(0, 44);
+    let x = (w - width) / 2;
+    let y = (h - 3).max(0) / 2;
+    if h >= 10 {
+        screen.draw_centered(0, y - 2, w, "·   ─────  ◆  ─────   ·", BRASS, None, 0);
+    }
+    let title = if width >= 29 { "Ascending to the heavens" } else { "Ascending" };
+    screen.draw_text(x, y, title, THEME.text_bright, None, ATTR_BOLD, (width - 5).max(0) as usize);
+    screen.draw_right(x, y, width, &format!("{:.0}%", pct * 100.0), BRASS, None, ATTR_BOLD);
+    let filled = (width as f64 * pct).round() as i32;
+    screen.draw_h_line(x, y + 1, filled, BRASS, Some(THEME.bg_panel), '█');
+    screen.draw_h_line(x + filled, y + 1, width - filled, THEME.border_bright, Some(THEME.bg_panel), '─');
+    screen.draw_centered(0, y + if h >= 6 { 3 } else { 2 }, w, "Esc to skip", POWDER, None, 0);
 }
 
 fn draw_sky(screen: &mut ScreenBuffer, w: i32, h: i32) {
@@ -163,6 +201,9 @@ pub fn render_ascension_screen(
     let has_px = !minimal && screen.pixels.is_some();
     if minimal {
         screen.fill_rect(0, 0, w, h, ' ', THEME.text, Some(THEME.bg_deep), 0);
+        if state.ascend_view != "list" || !g.on_ascend {
+            draw_stars(screen, w, h);
+        }
     } else if has_px {
         // REAL `#ascend` (`main.js:15215`, `style.css:2945`): parallax tiled `starbg.jpg` + `shadedBorders.png`
         let (cw, ch) = screen.pixels.as_ref().map_or((8, 16), |p| (p.cw, p.ch));
@@ -177,10 +218,13 @@ pub fn render_ascension_screen(
         let dur = g.ascend_duration.max(1) as f64;
         let timer = g.ascend_timer as f64;
         let pct = (timer / dur).min(1.0);
+        if minimal {
+            draw_ascent(screen, w, h, pct);
+            return;
+        }
         let half = dur * 0.5;
-        let mut sp_h = 0;
-        if !minimal {
-            sp_h = ((h as f64 * 0.45).floor() as i32).clamp(6, 14);
+        let sp_h = ((h as f64 * 0.45).floor() as i32).clamp(6, 14);
+        {
             let sp_w = (sp_h as f64 / screen.cell_aspect()).round().max(6.0);
             let sp_h_f = sp_h as f64;
             let cx = w as f64 * 0.5;
@@ -269,21 +313,17 @@ pub fn render_ascension_screen(
         screen.draw_centered(0, msg_y, w, "* ASCENDING TO THE HEAVENS *", THEME.heavenly, None, ATTR_BOLD);
         let bar_y = msg_y + 1;
         let bar_w = w / 2;
-        let (fill, empty) = if minimal { (THEME.bg_active, THEME.bg_panel) } else { (THEME.heavenly, 0x0a1224) };
-        screen.draw_progress_bar(w / 4, bar_y, bar_w, pct, fill, empty);
+        screen.draw_progress_bar(w / 4, bar_y, bar_w, pct, THEME.heavenly, 0x0a1224);
         screen.draw_centered(w / 4, bar_y, bar_w, &format!("{}%", (pct * 100.0).round() as i32), THEME.text_bright, None, ATTR_BOLD);
-        if minimal {
-            screen.draw_centered(0, bar_y + 1, w, "Esc to skip", THEME.text_muted, None, 0);
-        }
         return;
     }
 
-    let all_heavenly = get_heavenly_upgrades(g);
-    let owned_count = all_heavenly.iter().filter(|&&id| g.upgrades[id].bought).count();
+    let mut tree = HeavenlyTree::new(g);
+    let owned_count = tree.ids[..tree.len].iter().filter(|&&id| g.upgrades[id].bought).count();
     let prestige = fmt(g, g.prestige, 0);
     let cps_bonus = fmt(g, g.prestige * g.heavenly_power * g.get_heavenly_multiplier(), 1);
     let chips = fmt(g, g.heavenly_chips, 0);
-    let total = all_heavenly.len();
+    let total = tree.len;
     let map_mode = state.ascend_view != "list";
     let (mname, mdesc) = ASCENSION_MODES
         .get(g.next_ascension_mode as usize)
@@ -317,7 +357,7 @@ pub fn render_ascension_screen(
 
         if map_mode {
             let map_area = PanelRect { x: 0, y: 0, w, h };
-            render_constellation_map(screen, state, g, sprites, &all_heavenly, map_area);
+            render_constellation_map(screen, state, g, sprites, &tree, map_area);
         } else {
             let list_area = PanelRect {
                 x: 0,
@@ -325,7 +365,7 @@ pub fn render_ascension_screen(
                 w,
                 h: (h - box_h - info_h).max(4),
             };
-            render_heavenly_list(screen, state, g, &all_heavenly, list_area);
+            render_heavenly_list(screen, state, g, &mut tree, list_area);
         }
 
         // Top-center REAL `ascendBox.png` (344x162)
@@ -563,19 +603,22 @@ pub fn render_ascension_screen(
         return;
     }
 
-    // 1. Top HUD Bar (minimal / non-pixel fallback)
-    let header = if minimal { THEME.bg_panel } else { 0x0c1529 };
-    screen.fill_rect(0, 0, w, 2, ' ', THEME.text, Some(header), 0);
-    let prest_txt = if minimal {
-        format!("Prestige: {prestige} (+{cps_bonus}% CpS)  Chips: {chips}  {owned_count}/{total}")
+    let controls_y = if minimal {
+        draw_dashboard(screen, state, &prestige, &cps_bonus, &chips, owned_count, total);
+        0
     } else {
-        format!("♦ Prestige: {prestige} (+{cps_bonus}% CpS)   ♦ Heavenly Chips: {chips}   * {owned_count}/{total}")
+        let header = 0x0c1529;
+        screen.fill_rect(0, 0, w, 2, ' ', THEME.text, Some(header), 0);
+        let prest_txt = format!("♦ Prestige: {prestige} (+{cps_bonus}% CpS)   ♦ Heavenly Chips: {chips}   * {owned_count}/{total}");
+        screen.draw_text(2, 0, &prest_txt, THEME.heavenly, Some(header), ATTR_BOLD, (w - 4).max(8) as usize);
+        screen.draw_h_line(0, 2, w, THEME.border_bright, Some(THEME.bg_ascend), '─');
+        1
     };
-    screen.draw_text(2, 0, &prest_txt, THEME.heavenly, Some(header), ATTR_BOLD, (w - 4).max(8) as usize);
 
-    // Row 2: Controls Bar
-    let mut bx = 2;
-    let mode_label = if w < 96 {
+    let mut bx = if minimal && w >= 66 { (w - 54).min(16) } else { 2 };
+    let mode_label = if minimal && w >= 84 {
+        if map_mode { "Constellation" } else { "Upgrade list" }
+    } else if w < 96 {
         if map_mode { "Map" } else { "List" }
     } else if map_mode {
         "View: Constellation"
@@ -587,14 +630,14 @@ pub fn render_ascension_screen(
         screen,
         state,
         bx,
-        1,
+        controls_y,
         mw,
         mode_label,
         ButtonOpts {
             id: "ascendToggleView".into(),
             z: 55,
             active: true,
-            fg: Some(THEME.gold),
+            fg: Some(if minimal { BRASS } else { THEME.gold }),
             on_click: Some(HitAction::AscendToggleView),
             ..Default::default()
         },
@@ -606,13 +649,13 @@ pub fn render_ascension_screen(
             screen,
             state,
             bx,
-            1,
+            controls_y,
             9,
             "Refocus",
             ButtonOpts {
                 id: "ascendRefocus".into(),
                 z: 55,
-                fg: Some(THEME.cyan),
+                fg: Some(if minimal { POWDER } else { THEME.cyan }),
                 on_click: Some(HitAction::AscendRefocus),
                 ..Default::default()
             },
@@ -622,7 +665,7 @@ pub fn render_ascension_screen(
             screen,
             state,
             bx,
-            1,
+            controls_y,
             4,
             " - ",
             ButtonOpts {
@@ -637,7 +680,7 @@ pub fn render_ascension_screen(
             screen,
             state,
             bx,
-            1,
+            controls_y,
             4,
             " + ",
             ButtonOpts {
@@ -658,14 +701,15 @@ pub fn render_ascension_screen(
         screen,
         state,
         rein_x,
-        1,
+        controls_y,
         rein_w,
         rein_label,
         ButtonOpts {
             id: "ascendReincarnate".into(),
             z: 55,
-            fg: Some(if minimal { THEME.gold } else { THEME.bg_ascend }),
-            bg: Some(if minimal { THEME.bg_panel_alt } else { THEME.heavenly }),
+            primary: minimal,
+            fg: Some(if minimal { BRASS } else { THEME.bg_ascend }),
+            bg: Some(if minimal { THEME.bg_panel } else { THEME.heavenly }),
             on_click: Some(HitAction::AscendReincarnate),
             tooltip: Some(TooltipSource::Static(
                 "<div class=\"name\">Reincarnate</div><div class=\"line\"></div>Return to the mortal world with all your new Heavenly Upgrades!".to_string(),
@@ -674,7 +718,13 @@ pub fn render_ascension_screen(
         },
     );
 
-    let ch_label = format!("Mode: {mname}");
+    let mode_text;
+    let ch_label = if minimal && rein_x - bx < 22 {
+        mname
+    } else {
+        mode_text = format!("Mode: {mname}");
+        &mode_text
+    };
     let ch_w = ch_label.len() as i32 + 2;
     let ch_x = rein_x - ch_w - 2;
     if ch_x > bx {
@@ -682,14 +732,14 @@ pub fn render_ascension_screen(
             screen,
             state,
             ch_x,
-            1,
+            controls_y,
             ch_w,
-            &ch_label,
+            ch_label,
             ButtonOpts {
                 id: "ascendChallengeMode".into(),
                 z: 55,
                 fg: Some(if g.next_ascension_mode == 1 {
-                    THEME.amber
+                    if minimal { CORAL } else { THEME.amber }
                 } else {
                     THEME.text
                 }),
@@ -702,12 +752,7 @@ pub fn render_ascension_screen(
         );
     }
 
-    if minimal {
-        screen.draw_centered(0, 2, w, "* Owned   + Buy   o Need chips   x Locked", THEME.text_muted, None, 0);
-    } else {
-        screen.draw_h_line(0, 2, w, THEME.border_bright, Some(THEME.bg_ascend), '─');
-    }
-
+    // Keep the projection origin in sync with pointer-centred wheel zoom.
     let area = PanelRect {
         x: 0,
         y: 3,
@@ -715,18 +760,18 @@ pub fn render_ascension_screen(
         h: (h - 4).max(4),
     };
     if map_mode {
-        render_constellation_map(screen, state, g, sprites, &all_heavenly, area);
+        render_constellation_map(screen, state, g, sprites, &tree, area);
     } else {
-        render_heavenly_list(screen, state, g, &all_heavenly, area);
+        render_heavenly_list(screen, state, g, &mut tree, area);
     }
 
-    let footer_bg = if minimal { THEME.bg_panel } else { 0x0a1120 };
+    if minimal {
+        draw_navigation(screen, map_mode);
+        return;
+    }
+    let footer_bg = 0x0a1120;
     screen.fill_rect(0, h - 1, w, 1, ' ', THEME.text_muted, Some(footer_bg), 0);
-    let footer = if minimal && map_mode {
-        "Drag/arrows/WASD: pan  Wheel/+/-: zoom  Click: buy or assign  Tab: list"
-    } else if minimal {
-        "Wheel/arrows: scroll  Click: buy or assign  Tab: map  R: reincarnate"
-    } else if map_mode {
+    let footer = if map_mode {
         "Drag mouse or use Arrow/WASD keys to pan · Wheel or +/- to zoom · Click stars to buy Heavenly Upgrades (click owned Perm Slots to assign!)"
     } else {
         "Scroll wheel to browse · Click any affordable Heavenly Upgrade to purchase (click owned Permanent Upgrade Slots to assign!)"
@@ -734,14 +779,90 @@ pub fn render_ascension_screen(
     screen.draw_centered(1, h - 1, w - 2, footer, THEME.text_muted, Some(footer_bg), 0);
 }
 
+fn draw_dashboard(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    prestige: &str,
+    bonus: &str,
+    chips: &str,
+    owned: usize,
+    total: usize,
+) {
+    let w = screen.width as i32;
+    screen.fill_rect(0, 0, w, 1, ' ', THEME.text, Some(THEME.bg_panel_alt), 0);
+    screen.fill_rect(0, 1, w, 2, ' ', THEME.text, Some(THEME.bg_panel), 0);
+    screen.set_cell(0, 0, '▌', BRASS, None, ATTR_BOLD);
+    if w >= 66 {
+        screen.draw_text(2, 0, "ASCENSION", THEME.text_bright, None, ATTR_BOLD, 9);
+    }
+
+    let bonus = format!("+{bonus}% CpS");
+    let balance = format!("{owned}/{total}");
+    let full = prestige.len() + bonus.len() + chips.len() + 32 <= screen.width;
+    screen.draw_text(2, 1, "Prestige", THEME.text_muted, None, 0, 8);
+    let mut col = 11;
+    col += screen.draw_text(col, 1, prestige, BRASS, None, ATTR_BOLD, prestige.len()) as i32 + 2;
+    col += screen.draw_text(col, 1, &bonus, POWDER, None, ATTR_BOLD, (w - col).max(0) as usize) as i32;
+    let chip_label = if full { "Heavenly chips" } else { "Chips" };
+    let chip_w = (chip_label.len() + chips.len() + 1) as i32;
+    let chip_y = if col + chip_w + 4 <= w { 1 } else { 2 };
+    let chip_x = (w - chip_w - 2).max(0);
+    screen.draw_text(chip_x, chip_y, chip_label, THEME.text_muted, None, 0, chip_label.len());
+    screen.draw_text(chip_x + chip_label.len() as i32 + 1, chip_y, chips, BRASS, None, ATTR_BOLD, chips.len());
+
+    let legend_end = if chip_y == 2 { chip_x - 1 } else { w - 1 };
+    let gap = if legend_end >= 60 { 3 } else { 1 };
+    col = 2;
+    for (glyph, label, color) in [OWNED, BUY, NEED_CHIPS, LOCKED] {
+        if col >= legend_end { break; }
+        screen.set_cell(col, 2, glyph, color, None, ATTR_BOLD);
+        col += 2;
+        if glyph != OWNED.0 || legend_end >= 45 {
+            col += screen.draw_text(col, 2, label, THEME.text, None, 0, (legend_end - col).max(0) as usize) as i32;
+            if glyph == OWNED.0 { col += 1; }
+        }
+        if glyph == OWNED.0 {
+            col += screen.draw_text(col, 2, &balance, BRASS, None, ATTR_BOLD, (legend_end - col).max(0) as usize) as i32;
+        }
+        col += gap;
+    }
+    if chip_y == 1 && col + 12 <= w {
+        if state.ascend_view != "list" {
+            let zoom = format!("Zoom {:.0}%", state.ascend_cam.zoom * 100.0);
+            screen.draw_right(0, 2, w - 2, &zoom, POWDER, None, 0);
+        } else {
+            screen.draw_right(0, 2, w - 2, "By cost", POWDER, None, 0);
+        }
+    }
+}
+
+fn draw_navigation(screen: &mut ScreenBuffer, map: bool) {
+    let w = screen.width as i32;
+    let y = screen.height as i32 - 1;
+    screen.fill_rect(0, y, w, 1, ' ', THEME.text, Some(THEME.bg_panel_alt), 0);
+    let hints: &[(&str, &str)] = if map {
+        &[("Drag/arrows/WASD", "pan"), ("Wheel/+/-", "zoom"), ("Click", "buy or assign"), ("Tab", "list"), ("R", "refocus")]
+    } else {
+        &[("Wheel/arrows", "scroll"), ("Click", "buy or assign"), ("Tab", "map"), ("R", "reincarnate"), ("PgUp/PgDn", "page"), ("Home", "top")]
+    };
+    let gap = if w >= 100 { 4 } else { 2 };
+    let mut x = 2;
+    for &(key, hint) in hints {
+        if x + (key.len() + hint.len()) as i32 + 1 > w { break; }
+        x += screen.draw_text(x, y, key, POWDER, None, ATTR_BOLD, key.len()) as i32 + 1;
+        x += screen.draw_text(x, y, hint, THEME.text, None, 0, hint.len()) as i32 + gap;
+    }
+}
+
 fn render_constellation_map(
     screen: &mut ScreenBuffer,
     state: &UiState,
     g: &GameState,
     sprites: &mut SpriteAtlas,
-    upgrades: &[usize],
+    tree: &HeavenlyTree,
     area: PanelRect,
 ) {
+    let upgrades = &tree.ids[..tree.len];
     let (x, y, w, h) = (area.x, area.y, area.w, area.h);
     let cam = state.ascend_cam;
     let mouse = state.mouse;
@@ -801,19 +922,22 @@ fn render_constellation_map(
         );
     }
 
+    // Sort just the visible text anchors by row/column, without a heap workspace.
+    let mut stars = [(0, 0, 0); UPGRADES.len()];
+    let mut count = 0;
     // 1. Parent-child prerequisite lines (`main.js:4347-4361`: only open & 1-hop ghosted links)
     for &uid in upgrades {
+        if !tree.on_map(uid) {
+            continue;
+        }
         let u = &UPGRADES[uid];
-        if u.parents.is_empty() {
-            continue;
-        }
-        let open = node_is_open(g, uid);
-        let ghosted = !open && node_is_ghosted(g, uid);
-        if !open && !ghosted {
-            continue;
-        }
+        let open = tree.open[uid];
         let st = &g.upgrades[uid];
         let (p1x, p1y) = to_screen(u.pos_x, u.pos_y);
+        if minimal && area.contains(p1x, p1y) {
+            stars[count] = (p1y, p1x, uid);
+            count += 1;
+        }
         for &pid_u16 in u.parents {
             let pid = pid_u16 as usize;
             if pid >= UPGRADES.len() {
@@ -830,7 +954,7 @@ fn render_constellation_map(
                 continue;
             }
             let line_col = if minimal {
-                if pst.bought { THEME.border_bright } else { THEME.border }
+                if pst.bought && st.bought { THEME.border_gold } else if pst.bought { THEME.border_bright } else { THEME.border }
             } else if st.bought && pst.bought {
                 0x8c7028
             } else if open && pst.bought {
@@ -853,13 +977,18 @@ fn render_constellation_map(
         }
     }
 
+    if minimal {
+        draw_star_labels(screen, state, g, tree, area, &mut stars[..count]);
+        screen.pop_clip();
+        return;
+    }
+
     // 2. Heavenly upgrade star nodes (`main.js:4316-4340`)
     for &uid in upgrades {
         let u = &UPGRADES[uid];
         let st = &g.upgrades[uid];
-        let avail = node_is_open(g, uid);
-        let ghosted = !avail && node_is_ghosted(g, uid);
-        if !avail && !ghosted {
+        let avail = tree.open[uid];
+        if !tree.on_map(uid) {
             continue;
         }
         let (sx, sy) = to_screen(u.pos_x, u.pos_y);
@@ -867,7 +996,7 @@ fn render_constellation_map(
             continue;
         }
         let can_afford = avail && g.upgrade_can_buy(uid);
-        let large = avail && cam.zoom >= 0.85 && (!minimal || sy > y);
+        let large = avail && cam.zoom >= 0.85;
         let aspect = screen.cell_aspect();
         let (ring_w, ring_h) = if has_px {
             let base_w = (3.4 / aspect).clamp(4.5, 9.5);
@@ -876,9 +1005,7 @@ fn render_constellation_map(
         } else {
             (0.0, 0.0)
         };
-        let (nw, nh) = if minimal {
-            (if large { 3 } else { 1 }, 1)
-        } else if has_px {
+        let (nw, nh) = if has_px {
             (
                 ring_w.round().max(2.0) as i32,
                 ring_h.round().max(1.0) as i32,
@@ -894,10 +1021,7 @@ fn render_constellation_map(
             && mouse.y >= ny && mouse.y < ny + nh
             && mouse.x >= nx && mouse.x < nx + nw;
 
-        let (glyph, fg, bg) = if minimal {
-            let (mark, color) = node_badge(st.bought, can_afford, avail);
-            (mark, color, if hover { THEME.bg_hover } else { THEME.bg_deep })
-        } else if st.bought {
+        let (glyph, fg, bg) = if st.bought {
             ("*", THEME.gold, if hover { 0x544012 } else { 0x33260b })
         } else if can_afford {
             ("♦", THEME.heavenly, if hover { 0x1e5273 } else { 0x12364f })
@@ -909,13 +1033,7 @@ fn render_constellation_map(
             ("·", 0x3b4a61, screen.get_bg(sx, sy))
         };
 
-        if minimal {
-            if large {
-                screen.set_cell(nx, sy, '[', fg, Some(bg), 0);
-                screen.set_cell(nx + 2, sy, ']', fg, Some(bg), 0);
-            }
-            screen.draw_text(sx, sy, glyph, fg, Some(bg), ATTR_BOLD, 1);
-        } else if has_px && avail {
+        if has_px && avail {
             // Decorative `scale(1.3)` outer ring behind `Legacy` (`main.js:4316`)
             if u.name == "Legacy" {
                 let ow = ring_w * 1.3;
@@ -1047,29 +1165,24 @@ fn render_constellation_map(
 
         if avail && (hover || cam.zoom >= 2.0 || u.name == "Legacy") {
             let full_name = node_display_label(g, uid);
-            if minimal {
-                let room = (x + w - nx - nw).min(18).max(1) as usize;
-                screen.draw_text(nx + nw, sy, &full_name, fg, Some(THEME.bg_deep), if hover { ATTR_BOLD } else { 0 }, room);
+            let label = truncate_text(&full_name, 20);
+            let lw = label.chars().count() as i32;
+            let lx = if nx + nw + lw <= x + w {
+                nx + nw
             } else {
-                let label = truncate_text(&full_name, 20);
-                let lw = label.chars().count() as i32;
-                let lx = if nx + nw + lw <= x + w {
-                    nx + nw
-                } else {
-                    (nx - lw).max(x + 1)
-                };
-                if hover {
-                    screen.draw_plate(lx as f64, sy as f64, lw.max(0) as usize, 0x081020, 0.78);
-                }
-                screen.draw_overlay_text(
-                    lx as f64,
-                    sy as f64,
-                    &label,
-                    if hover { THEME.text_bright } else { fg },
-                    20,
-                    1.0,
-                );
+                (nx - lw).max(x + 1)
+            };
+            if hover {
+                screen.draw_plate(lx as f64, sy as f64, lw.max(0) as usize, 0x081020, 0.78);
             }
+            screen.draw_overlay_text(
+                lx as f64,
+                sy as f64,
+                &label,
+                if hover { THEME.text_bright } else { fg },
+                20,
+                1.0,
+            );
         }
 
         let mut nhit = HitRegion::new(format!("heavenlyNode-{uid}"), nx, ny, nw, nh, 52);
@@ -1081,15 +1194,86 @@ fn render_constellation_map(
     screen.pop_clip();
 }
 
+fn draw_star_labels(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    g: &GameState,
+    tree: &HeavenlyTree,
+    area: PanelRect,
+    stars: &mut [(i32, i32, usize)],
+) {
+    // Each label can extend towards the previous label's edge or the next
+    // anchor. Keeping a one-cell gutter prevents a label stealing another hit.
+    stars.sort_unstable();
+    let mut row = -1;
+    let mut start = area.x;
+    for (i, &(sy, sx, uid)) in stars.iter().enumerate() {
+        if sy != row {
+            row = sy;
+            start = area.x;
+        }
+        let end = match stars.get(i + 1) {
+            Some(&(next_y, next_x, _)) if next_y == sy => next_x - 1,
+            _ => area.x + area.w,
+        };
+        let left = (sx - start).max(0);
+        let right = (end - sx - 1).max(0);
+        let owned = g.upgrades[uid].bought;
+        let open = tree.open[uid];
+        let (mark, _, color) = node_badge(owned, open && !owned && g.upgrade_can_buy(uid), open);
+        let name = UPGRADES[uid].name;
+        let mut parts = if let Some(slot) = name.strip_prefix("Permanent upgrade slot ") {
+            match assigned_upgrade(g, uid) {
+                Some(id) => [slot, ": ", UPGRADES[id].name],
+                None => ["Slot ", slot, ""],
+            }
+        } else {
+            [name, "", ""]
+        };
+        let room = left.max(right) - 1;
+        if name.len() as i32 > room {
+            if let Some(subject) = name.strip_prefix("Unshackled ") {
+                parts = ["U: ", subject, ""];
+            }
+        }
+        // Upgrade names are single-cell text. Stream the parts (including
+        // permanent slot assignments) rather than formatting every map label.
+        let chars = parts.into_iter().flat_map(str::chars);
+        let len = chars.clone().count() as i32;
+        let shown = if room >= len.min(5) { room.min(len) } else { 0 };
+        let on_left = left > shown && (right <= shown || sx < area.x + area.w / 2);
+        let span = if shown == 0 { 0 } else { shown + 1 };
+        let lx = sx - if on_left { span } else { 0 };
+        let rx = lx + span;
+        let hit_x = lx - i32::from(lx > start);
+        let hit_end = rx + 1 + i32::from(rx + 1 < end);
+        let hover = !state.ascend_panning && state.mouse.y == sy && (hit_x..hit_end).contains(&state.mouse.x);
+        let bg = if hover { THEME.bg_active } else if open { THEME.bg_panel_alt } else { THEME.bg_panel };
+        let fg = if hover { THEME.text_bright } else if open { THEME.text } else { THEME.text_muted };
+        screen.fill_rect(hit_x, sy, hit_end - hit_x, 1, ' ', fg, Some(bg), 0);
+        screen.set_cell(sx, sy, mark, color, None, ATTR_BOLD);
+        let text_x = if on_left { lx } else { sx + 2 };
+        for (offset, c) in chars.take(shown as usize).enumerate() {
+            let ch = if shown < len && offset as i32 == shown - 1 { '…' } else { c };
+            screen.set_cell(text_x + offset as i32, sy, ch, fg, None, if hover || open { ATTR_BOLD } else { 0 });
+        }
+        let mut hit = HitRegion::new(format!("heavenlyNode-{uid}"), hit_x, sy, hit_end - hit_x, 1, 52);
+        hit.on_click = Some(HitAction::AscendClickNode(uid));
+        hit.tooltip = Some(TooltipSource::Upgrade(uid, "ascend"));
+        screen.add_hit(hit);
+        start = hit_end + 1;
+    }
+}
+
 fn render_heavenly_list(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
     g: &GameState,
-    upgrades: &[usize],
+    tree: &mut HeavenlyTree,
     area: PanelRect,
 ) {
     let (x, y, w, h) = (area.x, area.y, area.w, area.h);
-    let cur_filter = state.ascend_list_filter.clone();
+    let cur_filter = state.ascend_list_filter.as_str();
     let mut fx = x + 2;
     let filters: [(&str, &str); 3] = [
         ("available", "Available"),
@@ -1098,7 +1282,7 @@ fn render_heavenly_list(
     ];
     let minimal = screen.minimal;
     let has_px = !minimal && screen.pixels.is_some();
-    let header = if minimal { THEME.bg_panel } else { 0x0d1629 };
+    let header = if minimal { THEME.bg_panel_alt } else { 0x0d1629 };
     if has_px {
         screen.paint_rgba_surface(x, y, w, 1, "ascListHdr", &BlitOpts::default(), |_, _, _, _| [6, 12, 24, 175]);
     } else {
@@ -1124,23 +1308,27 @@ fn render_heavenly_list(
         fx += bw + 1;
     }
 
-    let mut list: Vec<usize> = upgrades
-        .iter()
-        .copied()
-        .filter(|&id| {
-            let st = &g.upgrades[id];
-            let open = node_is_open(g, id);
-            match cur_filter.as_str() {
-                "available" => !st.bought && open,
-                "owned" => st.bought,
-                _ => true,
-            }
-        })
-        .collect();
-    list.sort_by(|&a, &b| {
+    // Reuse the snapshot for filtering; id is the original stable tie-breaker.
+    let mut count = 0;
+    for i in 0..tree.len {
+        let id = tree.ids[i];
+        let bought = g.upgrades[id].bought;
+        let include = match cur_filter {
+            "available" => !bought && tree.open[id],
+            "owned" => bought,
+            _ => true,
+        };
+        if include {
+            tree.ids[count] = id;
+            count += 1;
+        }
+    }
+    let list = &mut tree.ids[..count];
+    list.sort_unstable_by(|&a, &b| {
         g.upgrade_price(a)
             .partial_cmp(&g.upgrade_price(b))
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
     });
 
     let list_y = y + 1;
@@ -1170,6 +1358,11 @@ fn render_heavenly_list(
         return;
     }
 
+    if minimal && w >= 68 {
+        let last = (cur_scroll + list_h).min(count);
+        let range = format!("{}–{last} of {count}", cur_scroll + 1);
+        screen.draw_right(fx, y, x + w - fx - 2, &range, POWDER, None, 0);
+    }
     let mouse = state.mouse;
     let list_w = if list.len() > list_h { w - 3 } else { w - 2 };
     for i in 0..list_h {
@@ -1182,12 +1375,12 @@ fn render_heavenly_list(
         let st = &g.upgrades[uid];
         let ry = list_y + i as i32;
         let hover = mouse.y == ry && mouse.x >= x + 1 && mouse.x < x + 1 + list_w;
-        let open = node_is_open(g, uid);
+        let open = tree.open[uid];
         let can_buy = !st.bought && open && g.upgrade_can_buy(uid);
         let bg = if hover {
             THEME.bg_hover
         } else if minimal {
-            if i % 2 == 0 { THEME.bg_panel } else { THEME.bg_panel_alt }
+            if idx % 2 == 0 { THEME.bg_panel } else { THEME.bg_deep }
         } else if st.bought {
             0x24200e
         } else if can_buy {
@@ -1211,9 +1404,47 @@ fn render_heavenly_list(
         } else {
             screen.fill_rect(x + 1, ry, list_w, 1, ' ', THEME.text, Some(bg), 0);
         }
-        let (badge, fg) = if minimal {
-            node_badge(st.bought, can_buy, open)
-        } else if st.bought {
+        let mut ihit = HitRegion::new(format!("ascListItem-{uid}"), x + 1, ry, list_w, 1, 52);
+        ihit.on_click = Some(HitAction::AscendClickNode(uid));
+        ihit.tooltip = Some(TooltipSource::Upgrade(uid, "ascend"));
+        screen.add_hit(ihit);
+
+        if minimal {
+            let (badge, status, color) = node_badge(st.bought, can_buy, open);
+            let wide = list_w >= 84;
+            let mut name_x = x + 5;
+            screen.set_cell(x + 2, ry, badge, color, None, ATTR_BOLD);
+            if wide {
+                screen.draw_text(name_x, ry, status, color, None, ATTR_BOLD, 10);
+                name_x += 13;
+            }
+            let mut right = x + list_w;
+            if st.bought && u.name.starts_with("Permanent upgrade slot ") {
+                let assigned = assigned_upgrade(g, uid).map_or("Empty", |id| UPGRADES[id].name);
+                let hint = if list_w >= 60 { "(Click to set)" } else { "(Set)" };
+                right -= hint.len() as i32;
+                screen.draw_text(right, ry, hint, POWDER, None, 0, hint.len());
+                let room = (right - name_x - 3 - (u.name.len() as i32).min(list_w / 2)).max(0);
+                let slot_w = (assigned.chars().count() as i32).min(room);
+                right -= slot_w + 1;
+                screen.draw_text(right, ry, assigned, BRASS, None, ATTR_BOLD, slot_w as usize);
+            } else if !st.bought {
+                let price = fmt(g, g.upgrade_price(uid), 0);
+                let price_color = if can_buy { MINT } else if open { CORAL } else { THEME.text_muted };
+                right -= 2;
+                screen.draw_text(right, ry, "HC", THEME.text_muted, None, 0, 2);
+                right -= 1 + price.len() as i32;
+                screen.draw_text(right, ry, &price, price_color, None, ATTR_BOLD, price.len());
+            } else if !wide {
+                right -= status.len() as i32;
+                screen.draw_text(right, ry, status, color, None, ATTR_BOLD, status.len());
+            }
+            let ink = if hover { THEME.text_bright } else if open { THEME.text } else { THEME.text_muted };
+            screen.draw_text(name_x, ry, u.name, ink, None, if can_buy || hover { ATTR_BOLD } else { 0 }, (right - name_x - 1).max(0) as usize);
+            continue;
+        }
+
+        let (badge, fg) = if st.bought {
             ("*", THEME.gold)
         } else if can_buy {
             ("♦", THEME.heavenly)
@@ -1225,11 +1456,7 @@ fn render_heavenly_list(
         let price_str = if st.bought {
             if u.name.starts_with("Permanent upgrade slot") {
                 let assigned = assigned_upgrade(g, uid).map_or("Empty", |id| UPGRADES[id].name);
-                if minimal {
-                    format!("{} (Click to set)", truncate_text(assigned, (list_w - 47).max(5) as usize))
-                } else {
-                    format!("OWNED: {} (Click to set)", truncate_text(assigned, (list_w - 48).max(5) as usize))
-                }
+                format!("OWNED: {} (Click to set)", truncate_text(assigned, (list_w - 48).max(5) as usize))
             } else {
                 "OWNED".to_string()
             }
@@ -1261,11 +1488,6 @@ fn render_heavenly_list(
             row_tbg,
             0,
         );
-
-        let mut ihit = HitRegion::new(format!("ascListItem-{uid}"), x + 1, ry, list_w, 1, 52);
-        ihit.on_click = Some(HitAction::AscendClickNode(uid));
-        ihit.tooltip = Some(TooltipSource::Upgrade(uid, "ascend"));
-        screen.add_hit(ihit);
     }
 
     if list.len() > list_h {

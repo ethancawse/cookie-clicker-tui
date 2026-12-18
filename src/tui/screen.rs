@@ -314,8 +314,8 @@ pub enum HitAction {
     // Options
     OptionsJump(String),
     TogglePref(String),
-    ToggleDisplay,
-    ToggleResolution,
+    SetDisplayMode(DisplayMode),
+    ToggleEco,
     AdjustVolume(i32),
     AdjustVolumeMusic(i32),
     SlideVolume { start_x: i32, len: i32, music: bool },
@@ -328,6 +328,8 @@ pub enum HitAction {
     ImportSteamSave,
     ShowLangSelection,
     CheckModData,
+    CheckForUpdates,
+    ToggleUpdateCheck,
     ToggleHelp,
     ScrollHelp(i32),
     TriggerHardReset,
@@ -827,11 +829,106 @@ impl PixelLayer {
    ScreenBuffer
    ============================================================================ */
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GfxProtocol {
     Text,
     Sixel,
     Kitty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisplayMode {
+    Minimal,
+    Classic,
+    Full,
+}
+
+impl DisplayMode {
+    pub const ALL: [DisplayMode; 3] = [
+        DisplayMode::Minimal,
+        DisplayMode::Classic,
+        DisplayMode::Full,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DisplayMode::Minimal => "minimal",
+            DisplayMode::Classic => "classic",
+            DisplayMode::Full => "full",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "minimal" => Some(DisplayMode::Minimal),
+            "classic" => Some(DisplayMode::Classic),
+            "full" => Some(DisplayMode::Full),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayMode::Minimal => "Minimal",
+            DisplayMode::Classic => "Classic",
+            DisplayMode::Full => "Full",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            DisplayMode::Minimal => "Min",
+            DisplayMode::Classic => "Cls",
+            DisplayMode::Full => "Full",
+        }
+    }
+
+    pub fn tiny_label(self) -> &'static str {
+        match self {
+            DisplayMode::Minimal => "M",
+            DisplayMode::Classic => "C",
+            DisplayMode::Full => "F",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeStatus {
+    Pending,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullStatus {
+    /// Sixel or Kitty supported and current cell/viewport dimensions fit the pixel buffer.
+    Available(GfxProtocol),
+    /// Waiting on startup capability probes (within bounded timeout).
+    Probing,
+    /// Probes completed (or timed out) without Sixel or Kitty support.
+    UnsupportedProtocol,
+    /// Terminal supports Sixel/Kitty, but reported cell pixel dimensions are unusable.
+    InvalidCellSize { cw: usize, ch: usize },
+    /// Terminal supports Sixel (not Kitty), and rows/cell height cannot align to 6px Sixel bands.
+    SixelBandMismatch { rows: usize, ch: usize },
+    /// Terminal supports Sixel/Kitty, but the viewport exceeds the 12M-pixel buffer cap.
+    ViewportTooLarge { width_px: usize, height_px: usize },
+}
+
+impl FullStatus {
+    pub fn is_available(self) -> bool {
+        matches!(self, FullStatus::Available(_))
+    }
+
+    pub fn is_disabled(self) -> bool {
+        !matches!(self, FullStatus::Available(_) | FullStatus::Probing)
+    }
+
+    pub fn protocol(self) -> Option<GfxProtocol> {
+        match self {
+            FullStatus::Available(p) => Some(p),
+            _ => None,
+        }
+    }
 }
 
 pub struct ScreenBuffer {
@@ -843,7 +940,7 @@ pub struct ScreenBuffer {
     pub attr: Vec<u8>,
     pub hits: HitMap,
     clip_stack: Vec<ClipRect>,
-    /// Text-only presentation, independent of Full's pixel/half-block backend.
+    /// True when rendering in Minimal (text-only) display mode.
     pub minimal: bool,
     pub pixels: Option<PixelLayer>,
     pub text_aspect: f64,
@@ -1448,7 +1545,36 @@ impl ScreenBuffer {
         } else {
             fg
         };
-        if self.pixels.is_some() {
+        if self.pixels.is_some() && !self.minimal {
+            let alpha = if hover { 0.65 } else { 0.42 };
+            self.draw_plate(x as f64, y as f64, w as usize, use_bg, alpha);
+            let t = truncate_text(label, w as usize);
+            let scale = 0.86;
+            let (cw, ch) = {
+                let p = self.pixels.as_ref().unwrap();
+                (p.cw, p.ch)
+            };
+            let px_w = self.pixels.as_mut().unwrap().measure_label(&t, scale, ATTR_SANS);
+            let avail_px = (w as usize * cw).saturating_sub(2).max(1);
+            let fit_scale = if px_w > avail_px && px_w > 0 {
+                (scale * avail_px as f64 / px_w as f64).max(0.65)
+            } else {
+                scale
+            };
+            let final_px = if (fit_scale - scale).abs() < 1e-6 {
+                px_w
+            } else {
+                self.pixels.as_mut().unwrap().measure_label(&t, fit_scale, ATTR_SANS)
+            };
+            if final_px > 0 {
+                let left = x as f64 + (w as f64 - final_px as f64 / cw as f64) * 0.5;
+                let top = y as f64 + (1.0 - (ch as f64 * fit_scale).round() / ch as f64) * 0.5;
+                if !self.draw_pixel_label(&t, left, top, use_fg, 1.0, fit_scale, ATTR_SANS) {
+                    let tw = display_width(&t) as f64;
+                    self.draw_overlay_text(x as f64 + (w as f64 - tw) / 2.0, y as f64, &t, use_fg, w as usize, 1.0);
+                }
+            }
+        } else if self.pixels.is_some() {
             self.draw_plate(x as f64, y as f64, w as usize, use_bg, if hover { 0.9 } else { 0.72 });
             let t = truncate_text(label, w as usize);
             let tw = display_width(&t) as f64;
@@ -1507,14 +1633,45 @@ impl ScreenBuffer {
         let thumb_top =
             ((scroll_offset.min(max_scroll) as f64 / max_scroll as f64) * (h - thumb_h) as f64)
                 .round() as i32;
+        // REAL Cookie Clicker scrollbar (`style.css:3177-3191`):
+        // `#111` dark track + `#bbb` grey thumb with 2px `#111` border and 1px `#eee` inner highlight.
+        if !self.minimal && self.pixels.is_some() {
+            let key = format!("ccScroll/{h}/{thumb_top}/{thumb_h}");
+            let ch = self.pixels.as_ref().unwrap().ch;
+            let t_px0 = (thumb_top as usize) * ch;
+            let t_px1 = ((thumb_top + thumb_h) as usize) * ch;
+            self.paint_rgba_surface(x, y, 1, h, &key, &BlitOpts::default(), |i, j, ww, _hh| {
+                let pad_x = if ww >= 6 { 2 } else { 1 };
+                let in_thumb = j >= t_px0 + 2
+                    && j + 2 < t_px1
+                    && i >= pad_x
+                    && i + pad_x < ww;
+                if !in_thumb {
+                    [17, 17, 17, 255] // #111 track & 2px border
+                } else {
+                    let is_inner_rim = i == pad_x
+                        || i + pad_x + 1 == ww
+                        || j == t_px0 + 2
+                        || j + 3 == t_px1;
+                    if is_inner_rim {
+                        [238, 238, 238, 255] // #eee 1px inset highlight
+                    } else {
+                        [187, 187, 187, 255] // #bbb thumb body
+                    }
+                }
+            });
+            return;
+        }
+        let thumb_fg = if self.minimal { THEME.border } else { 0xbbbbbb };
+        let track_bg = if self.minimal { None } else { Some(0x111111) };
         for i in 0..h {
             let is_thumb = i >= thumb_top && i < thumb_top + thumb_h;
             self.set_cell(
                 x,
                 y + i,
-                if is_thumb { '█' } else { '░' },
-                if is_thumb { THEME.border_bright } else { THEME.text_dim },
-                None,
+                if is_thumb { '█' } else if self.minimal { '░' } else { ' ' },
+                if is_thumb { thumb_fg } else { THEME.text_dim },
+                track_bg,
                 0,
             );
         }
@@ -1833,6 +1990,7 @@ impl ScreenBuffer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_pixel_label(
         &mut self,
         text: &str,
@@ -1842,6 +2000,22 @@ impl ScreenBuffer {
         alpha_scale: f64,
         scale: f64,
         attr: u8,
+    ) -> bool {
+        self.draw_pixel_label_styled(text, x, y, fg, Some(0x000000), alpha_scale, scale, attr, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pixel_label_styled(
+        &mut self,
+        text: &str,
+        x: f64,
+        y: f64,
+        fg: i32,
+        shadow_fg: Option<i32>,
+        alpha_scale: f64,
+        scale: f64,
+        attr: u8,
+        track_px: i32,
     ) -> bool {
         let Some(ref mut p) = self.pixels else {
             return false;
@@ -1873,32 +2047,107 @@ impl ScreenBuffer {
             };
             let is_prop = proportional && used_style >= 4;
             let offset = cursor - if is_prop { g.off_x } else { 0 };
-            cursor += if is_prop { g.adv.max(1) } else { cw_s as i32 };
+            let step = if is_prop { g.adv.max(1) } else { cw_s as i32 };
+            cursor += (step + track_px).max(1);
             glyphs.push((used_style, c, offset, g));
         }
 
         let left = (x - 1.0 / cw as f64).floor() as i32;
         let top = (y - 1.0 / ch as f64).floor() as i32;
-        let clip_w = ((x + (cursor + 2) as f64 / cw as f64).ceil() as i32 - left).max(1);
+        let clip_w = ((x + (cursor + 4) as f64 / cw as f64).ceil() as i32 - left).max(1);
         let clip_h = ((y + (ch_s + 2) as f64 / ch as f64).ceil() as i32 - top).max(1);
         self.push_clip(left, top, clip_w, clip_h);
-        for pass_ink in [false, true] {
+        if let Some(sh_col) = shadow_fg {
+            if alpha_scale < 0.99 {
+                // True CSS `opacity` compositing group: flatten `ink` OVER `shadow` first,
+                // then composite the flattened layer once at `alpha_scale` so semi-transparent
+                // ink never lets the shadow bleed through its interior (crucial for `.owned`:
+                // `color: #000; text-shadow: 0px 0px 8px #fff; opacity: 0.2;`).
+                let (ir, ig, ib) = (
+                    ((fg >> 16) & 0xff) as f64,
+                    ((fg >> 8) & 0xff) as f64,
+                    (fg & 0xff) as f64,
+                );
+                let (sr, sg, sb) = (
+                    ((sh_col >> 16) & 0xff) as f64,
+                    ((sh_col >> 8) & 0xff) as f64,
+                    (sh_col & 0xff) as f64,
+                );
+                let sh_strength = if sh_col == 0xffffff && fg == 0x000000 { 0.45 } else { 1.0 };
+                let flat_opts = BlitOpts {
+                    alpha_scale,
+                    ..Default::default()
+                };
+                for &(used_style, c, offset, ref g) in &glyphs {
+                    let key = format!(
+                        "gf:{used_style}:{cw_s}x{ch_s}:{}:{fg:06x}:{sh_col:06x}",
+                        c as u32
+                    );
+                    let bmp = if let Some(cached) = self.surface_cache.get(&key) {
+                        Arc::clone(cached)
+                    } else {
+                        let w = g.ink.width;
+                        let h = g.ink.height;
+                        let mut data = vec![0u8; w * h * 4];
+                        for px in 0..(w * h) {
+                            let ia = g.ink.data[px * 4 + 3] as f64 / 255.0;
+                            let sa = (g.shadow.data[px * 4 + 3] as f64 / 255.0) * sh_strength;
+                            let out_a = ia + sa * (1.0 - ia);
+                            if out_a > 0.001 {
+                                let pr = ir * ia + sr * sa * (1.0 - ia);
+                                let pg = ig * ia + sg * sa * (1.0 - ia);
+                                let pb = ib * ia + sb * sa * (1.0 - ia);
+                                data[px * 4] = (pr / out_a).round().clamp(0.0, 255.0) as u8;
+                                data[px * 4 + 1] = (pg / out_a).round().clamp(0.0, 255.0) as u8;
+                                data[px * 4 + 2] = (pb / out_a).round().clamp(0.0, 255.0) as u8;
+                                data[px * 4 + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                        let b = Arc::new(RgbaBitmap { width: w, height: h, data });
+                        self.surface_cache.insert(&key, &b, w * h * 4);
+                        b
+                    };
+                    self.blit_pixel_bitmap(
+                        &key,
+                        &bmp,
+                        x + (offset - 1) as f64 / cw as f64,
+                        y - 1.0 / ch as f64,
+                        &flat_opts,
+                    );
+                }
+                self.pop_clip();
+                return true;
+            }
             let opts = BlitOpts {
-                silhouette: Some(if pass_ink { fg } else { 0x000000 }),
+                silhouette: Some(sh_col),
                 alpha_scale,
                 ..Default::default()
             };
             for &(used_style, c, offset, ref g) in &glyphs {
-                let bmp = if pass_ink { &g.ink } else { &g.shadow };
-                let key = format!("g:{used_style}:{cw_s}x{ch_s}:{}:{pass_ink}", c as u32);
+                let key = format!("g:{used_style}:{cw_s}x{ch_s}:{}:false", c as u32);
                 self.blit_pixel_bitmap(
                     &key,
-                    bmp,
+                    &g.shadow,
                     x + (offset - 1) as f64 / cw as f64,
                     y - 1.0 / ch as f64,
                     &opts,
                 );
             }
+        }
+        let ink_opts = BlitOpts {
+            silhouette: Some(fg),
+            alpha_scale,
+            ..Default::default()
+        };
+        for &(used_style, c, offset, ref g) in &glyphs {
+            let key = format!("g:{used_style}:{cw_s}x{ch_s}:{}:true", c as u32);
+            self.blit_pixel_bitmap(
+                &key,
+                &g.ink,
+                x + (offset - 1) as f64 / cw as f64,
+                y - 1.0 / ch as f64,
+                &ink_opts,
+            );
         }
         self.pop_clip();
         true
@@ -2121,7 +2370,7 @@ impl ScreenBuffer {
     }
 
     /// Tile an alpha-transparent texture (e.g., `cookieShower1/2/3.png`, `snow2.jpg`, `heartStorm.png`)
-    /// directly over the existing pixel buffer with optional scroll offset and additive blending.
+    /// directly in-place over the pixel buffer with zero per-frame bitmap allocation and zero cache thrashing.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tiled_overlay(
         &mut self,
@@ -2135,47 +2384,94 @@ impl ScreenBuffer {
         oy: i32,
         opts: &BlitOpts,
     ) {
-        if w < 1 || h < 1 || self.pixels.is_none() || self.minimal {
+        if w < 1 || h < 1 || opts.alpha_scale <= 0.0 || self.pixels.is_none() || self.minimal {
             return;
         }
         let Some(img) = sprites.load_image(tex_name) else {
             return;
         };
-        let (cw, ch) = {
-            let p = self.pixels.as_ref().unwrap();
-            (p.cw, p.ch)
-        };
-        let pw = w as usize * cw;
-        let ph = h as usize * ch;
-        let (iw, ih) = (img.width.max(1), img.height.max(1));
-        // Quantize scroll to 2px steps so the cache stays warm during smooth scrolling
-        let tox = (ox.div_euclid(2) * 2).rem_euclid(iw as i32) as usize;
-        let toy = (oy.div_euclid(2) * 2).rem_euclid(ih as i32) as usize;
-        let full_key = format!("tileov:{tex_name}:{tox},{toy}/{pw}x{ph}");
-        let bmp = if let Some(b) = self.surface_cache.get(&full_key) {
-            Arc::clone(b)
-        } else {
-            let mut data = vec![0u8; pw * ph * 4];
-            let src = &img.data;
-            for j in 0..ph {
-                let sy = (j + ih - toy) % ih;
-                let srow = sy * iw;
-                let drow = j * pw;
-                for i in 0..pw {
-                    let sx = (i + iw - tox) % iw;
-                    let si = (srow + sx) * 4;
-                    let di = (drow + i) * 4;
-                    data[di] = src[si];
-                    data[di + 1] = src[si + 1];
-                    data[di + 2] = src[si + 2];
-                    data[di + 3] = src[si + 3];
+        let clip = self.get_clip();
+        let x0 = x.max(clip.x).max(0) as usize;
+        let y0 = y.max(clip.y).max(0) as usize;
+        let x1 = (x + w).min(clip.x + clip.w).min(self.width as i32).max(0) as usize;
+        let y1 = (y + h).min(clip.y + clip.h).min(self.height as i32).max(0) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // Flush any queued background blits first, then composite directly in-place.
+        self.pixels.as_mut().unwrap().flush();
+        let cols_total = self.width;
+        for cy in y0..y1 {
+            for cx in x0..x1 {
+                let cell = cy * cols_total + cx;
+                if self.pixels.as_ref().unwrap().mask[cell] == 0 {
+                    let _ = self.seed_cell(cell, opts.fallback_bg, opts.keep_text);
                 }
             }
-            let arc = Arc::new(RgbaBitmap { width: pw, height: ph, data });
-            self.surface_cache.insert(&full_key, &arc, arc.data.len());
-            arc
-        };
-        self.blit_pixel_bitmap(&full_key, &bmp, x as f64, y as f64, opts);
+        }
+        let p = self.pixels.as_mut().unwrap();
+        let (cw, ch, size) = (p.cw, p.ch, p.size);
+        let (iw, ih) = (img.width.max(1), img.height.max(1));
+        let tox = ox.rem_euclid(iw as i32) as usize;
+        let toy = oy.rem_euclid(ih as i32) as usize;
+        let base_x = x.max(0) as usize;
+        let base_y = y.max(0) as usize;
+        let src = &img.data;
+        let bright = opts.brightness.clamp(0.0, 4.0);
+        let scale_a = opts.alpha_scale.clamp(0.0, 1.0);
+        let additive = opts.additive;
+        let a_lut: [u32; 256] = std::array::from_fn(|i| {
+            let op = i as f64 * scale_a;
+            if op < 4.0 {
+                0
+            } else {
+                (op * (256.0 / 255.0)).round().min(256.0) as u32
+            }
+        });
+        let b_lut: [u32; 256] = std::array::from_fn(|i| {
+            (i as f64 * bright).round().clamp(0.0, 255.0) as u32
+        });
+
+        for cy in y0..y1 {
+            let py_base = (cy - base_y) * ch;
+            for cx in x0..x1 {
+                let cell = cy * cols_total + cx;
+                if p.mask[cell] == 0 {
+                    continue;
+                }
+                let px_base = (cx - base_x) * cw;
+                let cell_off = cell * size;
+                for v in 0..ch {
+                    let sy = (py_base + v + ih - toy) % ih;
+                    let srow = sy * iw;
+                    let drow = cell_off + v * cw;
+                    for u in 0..cw {
+                        let sx = (px_base + u + iw - tox) % iw;
+                        let si = (srow + sx) * 4;
+                        let a = a_lut[src[si + 3] as usize];
+                        if a == 0 {
+                            continue;
+                        }
+                        let sr = b_lut[src[si] as usize];
+                        let sg = b_lut[src[si + 1] as usize];
+                        let sb = b_lut[src[si + 2] as usize];
+                        let bg = p.colors[drow + u];
+                        p.colors[drow + u] = if additive {
+                            let r = (((bg >> 16) & 0xff) + ((sr * a) >> 8)).min(255);
+                            let g = (((bg >> 8) & 0xff) + ((sg * a) >> 8)).min(255);
+                            let b = ((bg & 0xff) + ((sb * a) >> 8)).min(255);
+                            (r << 16) | (g << 8) | b
+                        } else {
+                            let inv = 256 - a;
+                            let fg = (sr << 16) | (sg << 8) | sb;
+                            let rb = ((fg & 0xff00ff) * a + (bg & 0xff00ff) * inv) >> 8;
+                            let g = ((fg & 0xff00) * a + (bg & 0xff00) * inv) >> 8;
+                            (rb & 0xff00ff) | (g & 0xff00)
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// Render the REAL Cookie Clicker vertical wooden separator (`panelVertical.png` +
@@ -2652,8 +2948,9 @@ impl ScreenBuffer {
         self.blit_pixel_bitmap(&key, &bmp, dx, dy, opts);
     }
 
-    /// Render a quantized rotated real texture (72 steps = 5° increments) — ideal for
-    /// `shine.png`, `shineGold.png`, `shineRed.png`, `shimmeringVeil.png`, and `heavenRing1/2.jpg`.
+    /// Render a quantized rotated real texture (36 steps = 10° increments) — keeps large
+    /// `shine.png`, `shineGold.png`, `shineRed.png`, `shimmeringVeil.png`, and `heavenRing1/2.jpg`
+    /// bitmaps 100% cache-resident without thrashing `surface_cache`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_rotated_tex(
         &mut self,
@@ -2678,8 +2975,11 @@ impl ScreenBuffer {
         };
         let pw = (dw * cw as f64).round().max(1.0) as usize;
         let ph = (dh * ch as f64).round().max(1.0) as usize;
-        let step = ((angle_rad.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU) * 72.0).round() as usize % 72;
-        let q_angle = (step as f64 / 72.0) * std::f64::consts::TAU;
+        // `shine*.png` has 16-fold radial symmetry, so 36 steps across 360 deg (or 18 across 180)
+        // stays completely smooth while using 4x less cache memory!
+        let steps = if tex_name.starts_with("shine") { 36.0 } else { 48.0 };
+        let step = ((angle_rad.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU) * steps).round() as usize % (steps as usize);
+        let q_angle = (step as f64 / steps) * std::f64::consts::TAU;
         let key = format!("rottex:{tex_name}:{step}/{pw}x{ph}");
         let bmp = if let Some(b) = self.surface_cache.get(&key) {
             Arc::clone(b)

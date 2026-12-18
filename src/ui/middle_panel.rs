@@ -7,21 +7,23 @@ use cookie_engine::data::{
 use cookie_engine::state::upgrade_id_by_name;
 use cookie_engine::GameState;
 
-use crate::tui::richtext::{draw_rich_lines, parse_rich_html, strip_html};
+use crate::tui::richtext::{parse_rich_html, strip_html};
 use crate::tui::screen::{
-    display_width, is_wide_codepoint, lerp_color, wrap_text_lines, BlitOpts, HitAction, HitRegion,
-    ScreenBuffer, TooltipSource, WheelAction, ATTR_BOLD, ATTR_ITALIC, THEME,
+    display_width, is_wide_codepoint, lerp_color, truncate_text, wrap_text_lines, BlitOpts,
+    DisplayMode, FullStatus, GfxProtocol, HitAction, HitRegion, ScreenBuffer, TooltipSource,
+    WheelAction, ATTR_BOLD, ATTR_ITALIC, ATTR_SANS, ATTR_SANS_REG, THEME,
 };
 use crate::tui::sprites::SpriteAtlas;
 use crate::ui::helpers::{
-    building_name, fmt, fmt_time, get_milk_visual, get_pending_prestige, milk_color, ASCENSION_MODES,
+    building_name, fmt, fmt_time, get_building_badge, get_milk_visual, get_pending_prestige, milk_color, ASCENSION_MODES,
     LANGS,
 };
 use crate::ui::menu_style::{
-    banner, button, caption, crate_box_real, crate_icon_size, crate_size, divider_real, label_left,
-    over, palette, pref_row, section, subsection_title, tabs, volume_row, ButtonOpts, TabChoice,
-    MENU,
+    banner, button, caption, crate_box_real, crate_icon_size, crate_size, divider_real,
+    draw_menu_rich_line, label_left, label_right, over, palette, pref_row, section, slider_box,
+    subsection_title, subsection_title_colored, tabs, volume_row, ButtonOpts, TabChoice, MENU,
 };
+use crate::ui::minimal::{amount, heading, meter, pair, BAND, BRASS, MINT, RULE, SKY};
 use crate::ui::state::{DioramaPic, InfoCache, InfoRow, PanelRect, UiState};
 
 pub struct LumpFrames {
@@ -173,14 +175,19 @@ fn render_navigation(
     let (x, cur_y, w) = (rect.x, rect.y, rect.w);
     if screen.minimal {
         let legacy = if w >= 35 { format!("Legacy {:.0}%", progress * 100.0) } else { "Legacy".into() };
-        let options = if w >= 25 { "Options" } else { "Opts" };
-        let actions = [
-            (options, "navPrefs", "prefs"), ("Stats", "navStats", "stats"),
-            ("Info", "navLog", "log"), (legacy.as_str(), "navLegacy", ""),
-        ];
-        let mut spare = (w - 3 - actions.iter().map(|(s, _, _)| s.len() as i32).sum::<i32>()).max(0);
+        let labels = if w >= 25 { ["Options", "Stats", "Info", legacy.as_str()] }
+            else if w >= 22 { ["Opts", "Stats", "Info", "Legacy"] }
+            else if w >= 17 { ["Opt", "Stat", "Info", "Asc"] }
+            else if w >= 15 { ["Opt", "Stat", "Info", "A"] }
+            else { ["O", "T", "I", "A"] };
+        let actions = [("navPrefs", "prefs"), ("navStats", "stats"), ("navLog", "log"), ("navLegacy", "")];
+        let label_w = labels.iter().map(|s| s.len() as i32).sum::<i32>();
+        let gap = i32::from(w >= label_w + 3);
+        let mut spare = (w - 3 * gap - label_w).max(0);
+        screen.draw_h_line(x, cur_y, w, RULE, Some(BAND), '│');
         let mut left = x;
-        for (i, (label, id, menu)) in actions.into_iter().enumerate() {
+        for (i, (id, menu)) in actions.into_iter().enumerate() {
+            let label = labels[i];
             let rem_w = (x + w - left).max(1);
             let pad = spare / (4 - i as i32);
             let width = (label.len() as i32 + pad).min(rem_w).max(1);
@@ -188,12 +195,12 @@ fn render_navigation(
             button(screen, state, left, cur_y, width, label, ButtonOpts {
                 id: id.into(),
                 active: !ascend && g.on_menu == menu,
-                fg: (ascend && pending > 0.0).then_some(THEME.heavenly),
+                fg: ascend.then_some(if pending > 0.0 { MINT } else { SKY }),
                 on_click: Some(if ascend { HitAction::OpenAscendPrompt } else { HitAction::ShowMenu(menu.into()) }),
                 tooltip: ascend.then_some(TooltipSource::Ascend),
                 ..Default::default()
             });
-            left += width + 1;
+            left += width + gap;
             spare -= pad;
         }
         return;
@@ -352,7 +359,9 @@ pub fn render_middle_panel<F>(
     let side_w = (w / 5).clamp(if has_px { 5 } else { 6 }, 12).min(((w - 2).max(2)) / 2);
     let (pending, progress, _) = get_pending_prestige(g);
     render_navigation(screen, state, g, sprites, rect, side_w, pending, progress);
-    let (mut cur_y, header_h, inset) = if screen.minimal { (y + 1, 2, 1) } else { (y, 4, side_w + 1) };
+    let (mut cur_y, header_h, inset) = if screen.minimal {
+        (y + 1, if h >= 23 { 3 } else { 2 }, 1)
+    } else { (y, 4, side_w + 1) };
     let tick_x = x + inset;
     let tick_w = (w - 2 * inset).max(1);
     let right_x = tick_x + tick_w + 1;
@@ -386,6 +395,8 @@ pub fn render_middle_panel<F>(
         if ticker_hover { 0x1c5927 } else { 0x103818 }
     } else if ticker_hover {
         THEME.bg_hover
+    } else if screen.minimal {
+        THEME.bg_panel
     } else {
         THEME.bg_header
     };
@@ -393,6 +404,8 @@ pub fn render_middle_panel<F>(
         if ticker_hover { 0xd2ff00 } else { 0xade000 }
     } else if ticker_hover {
         0xffffff
+    } else if screen.minimal {
+        0xc4d7e9
     } else {
         0xeaeaea
     };
@@ -517,17 +530,33 @@ pub fn render_middle_panel<F>(
     if has_heralds {
         let h_val = g.heralds.floor() as i64;
         let h_lbl = h_val.to_string();
-        let flag_w = if pending > 0.0 && tick_w < 13 { 1 } else { 3 };
+        let flag_w = if screen.minimal && tick_w >= 26 { 8 } else if pending > 0.0 && tick_w < 13 { 1 } else { 3 };
         let hw = (flag_w + h_lbl.len() as i32)
             .min(tick_w - if pending > 0.0 { 3 } else { 0 })
             .max(1);
         if screen.minimal {
-            screen.draw_text(footer_x, footer_y, "H: ", THEME.pink, None, ATTR_BOLD, flag_w as usize);
+            let label = if flag_w == 8 { "Heralds " } else if flag_w == 1 { "H" } else { "H: " };
+            screen.draw_text(footer_x, footer_y, label, SKY, None, 0, flag_w as usize);
         } else if let Some(flag) = sprites.get_full_sprite("heraldFlag.png", flag_w as f64, 1.0) {
             screen.blit_sprite(&flag, footer_x as f64, footer_y as f64, &BlitOpts::default());
         }
         if hw > flag_w {
-            screen.draw_overlay_text((footer_x + flag_w) as f64, footer_y as f64, &h_lbl, THEME.pink, (hw - flag_w) as usize, 1.0);
+            if has_px {
+                // REAL `#heraldsAmount` (`index.html:46`): `#fff` text with `#ff00e4` glow!
+                screen.draw_pixel_label_styled(
+                    &h_lbl,
+                    (footer_x + flag_w) as f64,
+                    footer_y as f64 + 0.05,
+                    0xffffff,
+                    Some(0xff00e4),
+                    1.0,
+                    0.88,
+                    crate::tui::screen::ATTR_SANS,
+                    0,
+                );
+            } else {
+                screen.draw_overlay_text((footer_x + flag_w) as f64, footer_y as f64, &h_lbl, THEME.pink, (hw - flag_w) as usize, 1.0);
+            }
         }
         let mut hhit = HitRegion::new("navHeralds", footer_x, footer_y, hw, 1, 19);
         let born_note = if g.ascension_mode == 1 {
@@ -548,7 +577,9 @@ pub fn render_middle_panel<F>(
         if space >= 3 {
             let full = fmt(g, pending, 0);
             let number = if display_width(&full) as i32 + 1 <= space { full } else { format_compact_prestige(pending) };
-            let num_txt = format!("+{number}");
+            let num_txt = if screen.minimal && space >= number.len() as i32 + 13 {
+                format!("Legacy +{number}")
+            } else { format!("+{number}") };
             let nw = (display_width(&num_txt) as i32 + 3).min(space).max(3);
             let nx = right_x - 1 - nw;
             if has_px {
@@ -577,8 +608,17 @@ pub fn render_middle_panel<F>(
     cur_y += header_h;
 
     // REAL `separatorBottom`: `panelHorizontal.png` + `panelGradientLeft.png` + `panelGradientRight.png`
-    divider_real(screen, sprites, x, cur_y, w);
-    if g.can_lumps() && g.ascension_mode != 1 {
+    let show_lumps = g.can_lumps() && g.ascension_mode != 1;
+    if screen.minimal {
+        screen.draw_h_line(x, cur_y, w, RULE, Some(THEME.bg_deep), '─');
+        if g.on_menu.is_empty() && !state.minigame_expanded && w >= 14 && (!show_lumps || w >= 40) {
+            let ix = if show_lumps { x + w - 14 } else { x + 1 };
+            screen.draw_text(ix, cur_y, " Production ", BRASS, Some(THEME.bg_deep), ATTR_BOLD, (w - 1).max(0) as usize);
+        }
+    } else {
+        divider_real(screen, sprites, x, cur_y, w);
+    }
+    if show_lumps {
         // REAL `#lumps` hangs right over the left end of the horizontal wood beam (`style.css:1589-1624`)
         let now = g.current_time_ms();
         let age = now - g.lump_t;
@@ -604,8 +644,8 @@ pub fn render_middle_panel<F>(
             .max(1);
         let l_hover = over(state, x, cur_y, lw, 1);
         if screen.minimal {
-            let bg = if l_hover { THEME.bg_hover } else { THEME.bg_button };
-            screen.draw_text(x, cur_y, &label, lump_fg, Some(bg), ATTR_BOLD, lw as usize);
+            let bg = if l_hover { THEME.bg_hover } else { THEME.bg_deep };
+            screen.draw_text(x, cur_y, &label, if is_mature { lump_fg } else { SKY }, Some(bg), ATTR_BOLD, lw as usize);
         } else if has_px {
             // Subtle dark translucent backing just under the lump text so `#6cf` reads crisply over wood
             screen.paint_rgba_surface(
@@ -1037,30 +1077,71 @@ fn render_building_diorama(
     }
 }
 
+// Two-row type ornaments share their building colour with the store badges.
+const WORKSHOPS: [[&str; 2]; 20] = [
+    ["", ""], ["  (o)  ", " (o-o) "], [" \\|/ | ", "──┴──┴─"], ["  /\\ ^ ", " /▓▓\\/\\"],
+    [" ▌▌▄▟▟ ", " ▙▟▙▟▙ "], [" ▄▄◆▄▄ ", " ║║║║║ "], ["  /▲\\  ", " ║ ╬ ║ "], ["  /\\ + ", "  ║╫║  "],
+    ["  /▲\\  ", " /▐█▌\\ "], ["  ║ ║  ", " /▄▄▄\\ "], [" ╭─○─╮ ", " ╰─○─╯ "], [" ╭─┬─╮ ", " ╰─┴─╯ "],
+    ["  )●(  ", "  )●(  "], ["  /\\── ", " /__\\─ "], [" ◆ ○ ◆ ", " ○ ◆ ○ "], ["  /△\\  ", " △ ▴ △ "],
+    [" ┌───┐ ", " │>_ │ "], ["  ·○·  ", " ─╱○╲─ "], [" ╭╮╭╮  ", " ╰╯╰╯  "], ["  (•)  ", "  /|\\  "],
+];
+
 fn render_building_summary(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, bid: usize, rect: PanelRect) {
-    let (x, y, w) = (rect.x, rect.y, rect.w);
+    let PanelRect { x, y, w, h } = rect;
     let obj = &g.buildings[bid];
-    let bg = if over(state, x, y, w, rect.h) { THEME.bg_hover } else { THEME.bg_panel_alt };
-    screen.fill_rect(x, y, w, 1, ' ', THEME.text, Some(bg), 0);
-    let mut right = x + w - 1;
+    let hover = over(state, x, y, w, h);
+    let bg = if hover { THEME.bg_hover } else if bid % 2 == 1 { THEME.bg_panel_alt } else { THEME.bg_panel };
+    let badge = get_building_badge(bid);
+    let accent = lerp_color(badge.color, THEME.text, 0.18);
+    screen.fill_rect(x, y, w, h, ' ', THEME.text, Some(bg), 0);
+    if w >= 16 { screen.draw_v_line(x, y, h, accent, None, '▌'); }
+    let mut left = x + i32::from(w >= 16);
+    if h >= 3 && w >= 39 {
+        for (i, line) in WORKSHOPS[bid].iter().enumerate() {
+            screen.draw_text(left, y + i as i32, line, accent, None, 0, 7);
+        }
+        left += 8;
+    } else if w >= 29 {
+        screen.draw_text(left + 1, y, badge.glyph, accent, None, ATTR_BOLD, 1);
+        left += 3;
+    } else if w >= 16 {
+        left += 1;
+    }
+    let mut right = x + w - i32::from(w >= 16);
     // Keep the seasonal clickable variant available without decoding the scene.
     if bid == 1 && g.season == "christmas" {
         ensure_diorama_pics(state, g, bid, w as f64 * 16.0);
         if let Some(elf) = state.diorama_pics[bid].iter().find(|p| p.pic == "elfGrandma.png") {
             right -= 5;
-            button(screen, state, right, y, 5, "[Elf]", ButtonOpts {
-                id: format!("elf-{}", elf.id), fg: Some(THEME.green),
+            button(screen, state, right, y, 5, "Elf", ButtonOpts {
+                id: format!("elf-{}", elf.id), z: 18, fg: Some(MINT),
                 on_click: Some(HitAction::WinElfGrandma), ..Default::default()
             });
         }
     }
-    let count = format!("{}x", obj.amount);
-    let count_w = screen.draw_text(x + 1, y, &count, THEME.gold, None, ATTR_BOLD, (w / 3) as usize) as i32;
-    let name_x = x + count_w + 2;
-    let rate = format!("{}/s", fmt(g, obj.stored_total_cps * g.global_cps_mult, 1));
-    let rate_w = (display_width(&rate) as i32).min((right - name_x - 8).max(0));
-    screen.draw_text(name_x, y, &building_name(g, bid), THEME.text, None, ATTR_BOLD, (right - name_x - rate_w - 1) as usize);
-    screen.draw_right(right - rate_w, y, rate_w, &rate, THEME.cyan, None, 0);
+    let output = obj.stored_total_cps * g.global_cps_mult;
+    let qty = format!("×{}", obj.amount);
+    let rate = format!("{}/s", amount(g, output, 1, (right - left - 16).clamp(5, 16)));
+    let rate_w = rate.len() as i32;
+    let qty_w = display_width(&qty) as i32;
+    let room = (right - left - qty_w - 1).max(0);
+    let name = building_name(g, bid);
+    let show_rate = room >= rate_w + 4;
+    let available = if show_rate { room - rate_w - 1 } else { room };
+    let name_w = screen.draw_text(left, y, &name, THEME.text_bright, None, ATTR_BOLD, available.max(1) as usize);
+    if room > 0 {
+        screen.draw_text(left + name_w as i32 + 1, y, &qty, BRASS, None, 0, qty_w as usize);
+    }
+    if show_rate {
+        screen.draw_right(left, y, right - left, &rate, SKY, None, 0);
+    }
+    if h >= 3 {
+        let fraction = if g.cookies_ps > 0.0 { (output / g.cookies_ps).clamp(0.0, 1.0) } else { 0.0 };
+        let share = if fraction > 0.0 && fraction < 0.001 { "<0.1%".to_string() } else { format!("{:.1}%", fraction * 100.0) };
+        let room = x + w - left - 1;
+        meter(screen, left, y + 1, room - 7, fraction, accent);
+        screen.draw_right(left, y + 1, room, &share, THEME.text_muted, None, 0);
+    }
 }
 
 fn render_building_row(
@@ -1083,10 +1164,13 @@ fn render_building_row(
     let def = &BUILDINGS[bid];
     let controls_y = y + h - 1;
     let bar_bg = 0x101010;
-    let mut rbx = x + w - 1;
+    let tight = screen.minimal && w < 22;
+    let edge = i32::from(!tight);
+    let mut rbx = x + w - edge;
     let customize = bid == 19 && obj.amount > 0 && (!screen.minimal || h >= 2);
-    let controls_x = x + 1 + if customize { 12.min((w - 2).max(1)) } else { 0 };
-    let mute_space = if g.prefs.extra_buttons { 4 } else { 0 };
+    let custom_w = if tight { 3 } else { 11.min((w - 2).max(1)) };
+    let controls_x = x + edge + if customize { custom_w + 1 } else { 0 };
+    let mute_space = if !g.prefs.extra_buttons { 0 } else if tight { 2 } else { 4 };
 
     if g.can_lumps() && g.ascension_mode != 1 {
         let cost = (obj.level + 1) as f64;
@@ -1094,14 +1178,16 @@ fn render_building_row(
         let space = rbx - controls_x - mute_space;
         if space >= 3 {
             let has_px_arrow = !screen.minimal && screen.pixels.is_some() && space >= 9;
-            let lv_label = if space < 7 {
+            let lv_label = if tight {
+                format!("L{}", obj.level)
+            } else if space < 7 {
                 format!("Lv{}", obj.level)
             } else if has_px_arrow {
                 format!("lvl {}   ", obj.level)
             } else {
                 format!("lvl {}", obj.level)
             };
-            let lw = (lv_label.len() as i32 + 2).min(space).max(3);
+            let lw = (lv_label.len() as i32 + if tight { 0 } else { 2 }).min(space).max(3);
             rbx -= lw;
             let lv_hover = mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + lw;
             screen.draw_overlay_button(
@@ -1109,7 +1195,7 @@ fn render_building_row(
                 controls_y,
                 lw,
                 &lv_label,
-                if can_lv { THEME.lump } else { 0xc5bdb6 },
+                if screen.minimal { if can_lv { THEME.lump } else { 0xc5bdb6 } } else { 0xcccccc },
                 bar_bg,
                 lv_hover,
                 !can_lv,
@@ -1144,7 +1230,9 @@ fn render_building_row(
         } else {
             def.minigame_name
         };
-        let m_label = if w < 44 {
+        let m_label = if tight && w < 15 {
+            if is_open { "X".into() } else { short_mg.chars().take(3).collect() }
+        } else if w < 44 {
             if is_open { "Close".to_string() } else { short_mg.to_string() }
         } else if is_open {
             format!("Close {short_mg}")
@@ -1153,15 +1241,15 @@ fn render_building_row(
         };
         let space = rbx - controls_x - mute_space;
         if space >= 3 {
-            let mw = (display_width(&m_label) as i32 + 2).min(space).max(3);
+            let mw = (display_width(&m_label) as i32 + if tight { 0 } else { 2 }).min(space).max(3);
             rbx -= mw;
             screen.draw_overlay_button(
                 rbx,
                 controls_y,
                 mw,
                 &m_label,
-                THEME.cyan,
-                if is_open { 0x1e3d52 } else { bar_bg },
+                if screen.minimal { THEME.cyan } else if is_open { 0xffffff } else { 0xcccccc },
+                if !screen.minimal && is_open { 0x606060 } else if is_open { 0x1e3d52 } else { bar_bg },
                 mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + mw,
                 false,
                 format!("openMg-{bid}"),
@@ -1173,8 +1261,8 @@ fn render_building_row(
         }
     }
 
-    if g.prefs.extra_buttons && rbx - controls_x >= 3 {
-        let mw = if rbx - controls_x < 6 { 3 } else { 6 };
+    if g.prefs.extra_buttons && rbx - controls_x >= if tight { 1 } else { 3 } {
+        let mw = if tight { 1 } else if rbx - controls_x < 6 { 3 } else { 6 };
         rbx -= mw;
         screen.draw_overlay_button(
             rbx,
@@ -1249,15 +1337,15 @@ fn render_building_row(
     }
 
     if customize {
-        let cw = 11.min((w - 2).max(1));
+        let cw = custom_w;
         screen.draw_overlay_button(
-            x + 1,
+            x + edge,
             controls_y,
             cw,
-            "Customize",
+            if tight { "You" } else { "Customize" },
             THEME.pink,
             bar_bg,
-            mouse.y == controls_y && mouse.x >= x + 1 && mouse.x < x + 1 + cw,
+            mouse.y == controls_y && mouse.x >= x + edge && mouse.x < x + edge + cw,
             false,
             "customizeYou",
             18,
@@ -1270,6 +1358,61 @@ fn render_building_row(
     rhit.tooltip = Some(TooltipSource::Building(bid));
     screen.add_hit(rhit);
     screen.pop_clip();
+}
+
+fn bakery_ledger(screen: &mut ScreenBuffer, g: &GameState, rect: PanelRect) {
+    let PanelRect { x, y, w, h } = rect;
+    if w < 18 || h < 5 { return; }
+    let start = y + h - 4;
+    heading(screen, x + 1, start, w - 2, "This run");
+    for (i, (label, value)) in [("Baked", g.cookies_earned), ("By hand", g.handmade_cookies), ("Clicks", g.cookie_clicks as f64)].into_iter().enumerate() {
+        pair(screen, x + 1, start + 1 + i as i32, w - 2, label, &amount(g, value, 0, w - 11), SKY);
+    }
+}
+
+fn empty_bakery(screen: &mut ScreenBuffer, g: &GameState, rect: PanelRect, muted: bool) {
+    let PanelRect { x, y, w, h } = rect;
+    let ledger = h >= 17 && w >= 18;
+    let room = h - if ledger { 5 } else { 0 };
+    let art = w >= 21 && room >= 11;
+    let mut row = y + ((room - if art { 11 } else { 4 }) / 2).max(0);
+    if art {
+        let shop = [
+            ("       (   )      ", THEME.text_muted),
+            ("    ___ ) ( _╥_   ", SKY),
+            ("   /___________\\  ", SKY),
+            ("  ▐██░██░██░██░█▌ ", BRASS),
+            ("   │ ┌─┐  ┌───┐│  ", SKY),
+            ("   │ │·│  │○ ○││  ", SKY),
+            (" ──┴─┴─┴──┴───┴┴──", RULE),
+        ];
+        for (line, color) in shop {
+            screen.draw_centered(x, row, w, line, color, None, ATTR_BOLD);
+            row += 1;
+        }
+        row += 1;
+    }
+    let cursor = g.buildings[0].amount == 0 && g.cookies_earned < BUILDINGS[1].base_price;
+    let bid = usize::from(!cursor);
+    let price = g.get_building_price(bid);
+    let title = if muted { "Buildings muted" } else if cursor { "First purchase" } else { "First workshop" };
+    screen.draw_centered(x, row, w, title, BRASS, None, ATTR_BOLD);
+    let hint = if muted {
+        "Select a badge above to restore its row.".to_string()
+    } else {
+        let name = building_name(g, bid);
+        let cost = fmt(g, price, 0);
+        if g.cookies >= price { format!("Buy {name} for {cost}") } else { format!("{name} · {cost} cookies") }
+    };
+    for line in wrap_text_lines(&hint, (w - 2).max(1) as usize, 2) {
+        row += 1;
+        screen.draw_centered(x, row, w, &line, THEME.text, None, 0);
+    }
+    if !muted && w >= 12 && row + 1 < y + room {
+        let bar = (w - 6).min(24);
+        meter(screen, x + (w - bar) / 2, row + 1, bar, g.cookies / price.max(1.0), MINT);
+    }
+    if ledger { bakery_ledger(screen, g, rect); }
 }
 
 fn render_buildings_and_minigames<F>(
@@ -1322,7 +1465,7 @@ fn render_buildings_and_minigames<F>(
             let my = cur_y + (i / cols) as i32;
             let hover = mouse.y == my && mouse.x >= mx && mouse.x < mx + 3;
             let def = &BUILDINGS[bid];
-            let icon_row = if business { def.fool_icon } else { def.icon };
+            let icon_row = def.icon;
             if screen.minimal {
                 let name = building_name(g, bid);
                 let short: String = name.chars().take(2).collect();
@@ -1377,14 +1520,12 @@ fn render_buildings_and_minigames<F>(
         }
     }
     if unmuted.is_empty() {
+        if screen.minimal {
+            empty_bakery(screen, g, PanelRect { x, y: cur_y, w, h: avail_h }, !muted.is_empty());
+            return;
+        }
         let cursor_amt = g.buildings[0].amount;
-        let (title, hint) = if screen.minimal {
-            if muted.is_empty() {
-                (Some("Production".to_string()), "Buy a Grandma to start your building list. Hover over an item for details.")
-            } else {
-                (Some("All buildings muted".to_string()), "Select a building above to restore it.")
-            }
-        } else if !muted.is_empty() {
+        let (title, hint) = if !muted.is_empty() {
             (None, "All building dioramas are muted. Click a muted building above to restore it.")
         } else if cursor_amt > 0 {
             let verb = if cursor_amt == 1 { " is" } else { "s are" };
@@ -1425,8 +1566,9 @@ fn render_buildings_and_minigames<F>(
         0
     };
     let rows_h = (avail_h - game_h).max(0);
-    let row_h = if screen.minimal || rows_h < 15 { min_row_h } else if h >= 48 { 5 } else { 4 };
-    let gap = i32::from(!screen.minimal);
+    let spacious = screen.minimal && w >= 24 && rows_h >= 3 * unmuted.len() as i32;
+    let row_h = if spacious { 3 } else if screen.minimal || rows_h < 15 { min_row_h } else if h >= 48 { 5 } else { 4 };
+    let gap = i32::from(!screen.minimal || (spacious && rows_h >= 4 * unmuted.len() as i32));
     let visible = ((rows_h + gap) / (row_h + gap).max(1)).max(0) as usize;
     let max_scroll = unmuted.len().saturating_sub(visible);
     let start = state.scroll_get("centerBuildings").min(max_scroll);
@@ -1453,9 +1595,16 @@ fn render_buildings_and_minigames<F>(
             ry += game_h;
         }
         if gap > 0 && ry < y + h {
-            divider_real(screen, sprites, x, ry, list_w);
+            if screen.minimal {
+                screen.draw_h_line(x, ry, list_w, RULE, Some(THEME.bg_deep), '─');
+            } else {
+                divider_real(screen, sprites, x, ry, list_w);
+            }
             ry += 1;
         }
+    }
+    if screen.minimal && open_bid.is_none() && max_scroll == 0 {
+        bakery_ledger(screen, g, PanelRect { x, y: ry, w, h: y + h - ry });
     }
     if let Some(bid) = open_bid {
         render_minigame(screen, state, g, sprites, bid, PanelRect { x, y: game_y, w: list_w, h: game_h });
@@ -1485,8 +1634,9 @@ enum OptRow {
     Info(String),
     Volume,
     VolumeMusic,
-    Display,
-    Resolution,
+    DisplayMode,
+    Eco,
+    AutoUpdate,
     Toggle {
         pref_key: &'static str,
         label: &'static str,
@@ -1494,6 +1644,606 @@ enum OptRow {
         invert: bool,
         on: bool,
     },
+}
+
+fn render_display_mode_selector(
+    screen: &mut ScreenBuffer,
+    state: &UiState,
+    x: i32,
+    ry: i32,
+    avail_w: i32,
+    compact_steam: bool,
+) -> String {
+    let menu = palette(screen);
+    let mut hint = String::new();
+    let row_x = x + 1;
+    let row_w = (avail_w - 2).max(3);
+    let (btns_x, btns_w, desc_x, desc_w) = if compact_steam && row_w >= 46 {
+        // Real Steam style: compact 3-button selector on left + muted `(F7 cycles modes)` on right
+        let bw_total = 29.min(row_w - 14);
+        (row_x, bw_total, row_x + bw_total + 1, (row_w - bw_total - 1).max(0))
+    } else if !compact_steam && row_w >= 42 {
+        screen.draw_text(row_x, ry, "F7 Display", menu.muted, Some(menu.base), ATTR_BOLD, 11);
+        (row_x + 12, row_w - 12, 0, 0)
+    } else {
+        (row_x, row_w, 0, 0)
+    };
+
+    let gap = if btns_w >= 26 || (btns_w >= 14 && btns_w < 24) { 1 } else { 0 };
+    let usable = (btns_w - gap * 2).max(3);
+    let active_mode = if state.preferred_display == DisplayMode::Full
+        && state.full_status == FullStatus::Probing
+    {
+        DisplayMode::Full
+    } else {
+        state.effective_display
+    };
+
+    let mut bx = btns_x;
+    let mut rem_w = usable;
+    for (j, mode) in DisplayMode::ALL.into_iter().enumerate() {
+        let rem_cnt = (3 - j) as i32;
+        let bw = (rem_w / rem_cnt).max(1).min((btns_x + btns_w - bx).max(1));
+        rem_w = (rem_w - bw).max(0);
+
+        let label = if btns_w >= 24 {
+            mode.label()
+        } else if btns_w >= 11 {
+            mode.short_label()
+        } else {
+            mode.tiny_label()
+        };
+        let disabled = mode == DisplayMode::Full && state.full_status.is_disabled();
+        let is_active = mode == active_mode;
+
+        let (tip_html, mode_hint) = match mode {
+            DisplayMode::Minimal => (
+                "<div class=\"name\">Minimal</div><div class=\"line\"></div>Text-only terminal layout with native borders and labels. No sprite rendering.<br><small>Press F7 to cycle available modes.</small>".to_string(),
+                "Minimal: text-only layout, no sprite rendering (F7 cycles).".to_string(),
+            ),
+            DisplayMode::Classic => (
+                "<div class=\"name\">Classic</div><div class=\"line\"></div>Graphical layout rendered with TrueColor Unicode half-blocks. Works in any TrueColor terminal.<br><small>Press F7 to cycle available modes.</small>".to_string(),
+                "Classic: graphical layout using TrueColor half-blocks (F7 cycles).".to_string(),
+            ),
+            DisplayMode::Full => match state.full_status {
+                FullStatus::Available(proto) => {
+                    let pname = match proto {
+                        GfxProtocol::Sixel => "Sixel",
+                        GfxProtocol::Kitty => "Kitty",
+                        GfxProtocol::Text => "Pixels",
+                    };
+                    (
+                        format!(
+                            "<div class=\"name\">Full ({pname})</div><div class=\"line\"></div>High-resolution pixel graphics, real textures, custom fonts and sprites via {pname}.<br><small>Press F7 to cycle available modes.</small>"
+                        ),
+                        format!("Full: pixel graphics via {pname} (F7 cycles)."),
+                    )
+                }
+                FullStatus::Probing => (
+                    "<div class=\"name\">Full</div><div class=\"line\"></div>High-resolution pixel graphics using Sixel or Kitty.<br><small>Detecting terminal graphics support...</small>".to_string(),
+                    "Full: detecting Sixel/Kitty terminal graphics support...".to_string(),
+                ),
+                FullStatus::UnsupportedProtocol => {
+                    let saved_note = if state.preferred_display == DisplayMode::Full {
+                        " Your saved Full preference is kept for compatible terminals."
+                    } else {
+                        ""
+                    };
+                    (
+                        format!(
+                            "<div class=\"name\">Full (Unavailable)</div><div class=\"line\"></div>This terminal did not report Sixel or Kitty graphics support.{saved_note}<br><small>Supported terminals: Windows Terminal, Ghostty, Kitty, WezTerm, iTerm2.</small>"
+                        ),
+                        "Full unavailable: terminal does not support Sixel or Kitty graphics.".to_string(),
+                    )
+                }
+                FullStatus::InvalidCellSize { cw, ch } => (
+                    format!(
+                        "<div class=\"name\">Full (Temporarily unavailable)</div><div class=\"line\"></div>Reported terminal cell size ({cw}×{ch} px) is outside the supported pixel range. Falling back to Classic until cell dimensions change."
+                    ),
+                    format!("Full temporarily unavailable: unsupported cell size ({cw}×{ch} px)."),
+                ),
+                FullStatus::SixelBandMismatch { rows, ch } => (
+                    format!(
+                        "<div class=\"name\">Full (Temporarily unavailable)</div><div class=\"line\"></div>Current terminal height ({rows} rows at {ch}px/cell) cannot align to 6px Sixel bands. Resize the window taller to resume Full mode."
+                    ),
+                    format!("Full temporarily unavailable: resize taller for Sixel alignment ({rows} rows)."),
+                ),
+                FullStatus::ViewportTooLarge { width_px, height_px } => (
+                    format!(
+                        "<div class=\"name\">Full (Temporarily unavailable)</div><div class=\"line\"></div>Current viewport ({width_px}×{height_px} px) exceeds the 12 MP pixel buffer limit. Shrink the window or reduce font size to resume Full mode."
+                    ),
+                    format!("Full temporarily unavailable: viewport {width_px}×{height_px} px exceeds 12 MP limit."),
+                ),
+            },
+        };
+
+        button(
+            screen,
+            state,
+            bx,
+            ry,
+            bw,
+            label,
+            ButtonOpts {
+                id: format!("displayMode-{}", mode.as_str()),
+                active: is_active,
+                primary: !compact_steam && is_active,
+                disabled,
+                fg: if disabled {
+                    None
+                } else if is_active {
+                    Some(0xffffff)
+                } else {
+                    Some(menu.ink)
+                },
+                on_click: Some(HitAction::SetDisplayMode(mode)),
+                tooltip: Some(TooltipSource::Static(tip_html)),
+                ..Default::default()
+            },
+        );
+        if over(state, bx, ry, bw, 1) {
+            hint = mode_hint;
+        }
+        bx += bw + gap;
+    }
+
+    if desc_w >= 10 {
+        let lbl = "(display mode; F7 cycles)";
+        if screen.pixels.is_some() {
+            label_left(screen, desc_x as f64, ry as f64, desc_w as f64, lbl, 0x8f8f8f, 0.78, 0.85, false, false);
+        } else {
+            screen.draw_text(desc_x, ry, lbl, menu.muted, None, 0, desc_w as usize);
+        }
+    }
+    hint
+}
+
+fn render_options_menu_authentic(
+    screen: &mut ScreenBuffer,
+    state: &mut UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+) {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    let menu = palette(screen);
+    let list_y = y + 2;
+    let list_h = (h - 2).max(1) as usize;
+
+    enum SteamOptRow {
+        Blank,
+        Header(&'static str),
+        Language,
+        Listing {
+            btns: Vec<OptBtn>,
+            desc: String,
+            right_align: bool,
+        },
+        SliderPair { top_row: bool },
+        SliderSingle { music: bool, top_row: bool },
+        DisplayMode,
+        Eco,
+        AutoUpdate,
+        Toggle {
+            pref_key: &'static str,
+            label: &'static str,
+            desc: &'static str,
+            on: bool,
+        },
+    }
+
+    let mut rows: Vec<SteamOptRow> = Vec::new();
+    let cur_lang_name = LANGS
+        .iter()
+        .find(|(code, _)| *code == state.lang_code)
+        .map(|(_, name)| *name)
+        .unwrap_or("English");
+
+    // 1. General (`main.js:6610-6626`)
+    rows.push(SteamOptRow::Header("General"));
+    rows.push(SteamOptRow::Language);
+    rows.push(SteamOptRow::Listing {
+        btns: vec![OptBtn {
+            label: "Save & Quit".into(),
+            fg: 0xcccccc,
+            disabled: false,
+            primary: false,
+            danger: false,
+            action: HitAction::SaveAndQuit,
+            tooltip: None,
+        }],
+        desc: String::new(),
+        right_align: false,
+    });
+    rows.push(SteamOptRow::Listing {
+        btns: vec![OptBtn {
+            label: "Save".into(),
+            fg: 0xcccccc,
+            disabled: false,
+            primary: false,
+            danger: false,
+            action: HitAction::SaveNow,
+            tooltip: Some(TooltipSource::Static(format!(
+                "<b>Save file</b><br><small>{}</small>",
+                state.save_path_display
+            ))),
+        }],
+        desc: "Save manually (autosaves every 60s; shortcut: Ctrl+S)".into(),
+        right_align: false,
+    });
+    rows.push(SteamOptRow::Listing {
+        btns: vec![
+            OptBtn { label: "Export save".into(), fg: 0xcccccc, disabled: false, primary: false, danger: false, action: HitAction::ExportSave, tooltip: None },
+            OptBtn { label: "Import save".into(), fg: 0xcccccc, disabled: false, primary: false, danger: false, action: HitAction::ImportSave, tooltip: None },
+        ],
+        desc: "Backup or transfer your save (shortcut: Ctrl+O)".into(),
+        right_align: false,
+    });
+    let mut file_btns = vec![
+        OptBtn { label: "Save to file".into(), fg: 0xcccccc, disabled: false, primary: false, danger: false, action: HitAction::OpenSaveFileModal, tooltip: None },
+        OptBtn { label: "Load from file".into(), fg: 0xcccccc, disabled: false, primary: false, danger: false, action: HitAction::OpenLoadFileModal, tooltip: None },
+    ];
+    if state.has_steam_save {
+        file_btns.push(OptBtn {
+            label: "Import Steam".into(),
+            fg: 0xece2b6,
+            disabled: false,
+            primary: false,
+            danger: false,
+            action: HitAction::ImportSteamSave,
+            tooltip: Some(TooltipSource::Static(format!(
+                "<div class=\"name\">Import Steam save.cki</div><div class=\"line\"></div>Reads your Steam save (read-only) into this TUI.<br><small>{}</small>",
+                state.steam_save_display
+            ))),
+        });
+    }
+    rows.push(SteamOptRow::Listing {
+        btns: file_btns,
+        desc: "Use this to keep backups on your computer".into(),
+        right_align: false,
+    });
+    if g.has("Wrapping paper") && g.ascension_mode == 0 {
+        let gifted_out = g.has_buff("Gifted out").is_some();
+        let can_gift = g.cookies >= 1e9 && !gifted_out;
+        let gift_tip = |title: &str| {
+            let mut s = format!("<b>{title}</b>");
+            if gifted_out {
+                s.push_str("<br>You've already sent or redeemed a gift recently.");
+            }
+            if g.cookies < 1e9 {
+                s.push_str(&format!(
+                    "<br>You need at least {} cookies in bank to send and receive gifts.",
+                    fmt(g, 1e9, 0)
+                ));
+            }
+            Some(TooltipSource::Static(s))
+        };
+        rows.push(SteamOptRow::Listing {
+            btns: vec![
+                OptBtn { label: "Send gift".into(), fg: 0xcccccc, disabled: !can_gift, primary: false, danger: false, action: HitAction::OpenGiftSend, tooltip: gift_tip("Send a gift") },
+                OptBtn { label: "Redeem gift".into(), fg: 0xcccccc, disabled: !can_gift, primary: false, danger: false, action: HitAction::OpenGiftRedeem, tooltip: gift_tip("Redeem a gift") },
+            ],
+            desc: "Send or redeem cookie gifts".into(),
+            right_align: false,
+        });
+    }
+    rows.push(SteamOptRow::Listing {
+        btns: vec![
+            OptBtn {
+                label: match &state.available_update {
+                    Some(v) => format!("Update v{v}"),
+                    None => "Check updates".into(),
+                },
+                fg: if state.available_update.is_some() { 0xece2b6 } else { 0xcccccc },
+                disabled: state.update_in_progress,
+                primary: false,
+                danger: false,
+                action: HitAction::CheckForUpdates,
+                tooltip: Some(TooltipSource::Static(format!(
+                    "<div class=\"name\">Cookie Clicker TUI v{}</div><div class=\"line\"></div>Check GitHub Releases for a newer version and update in-place.",
+                    crate::updater::CURRENT_VERSION
+                ))),
+            },
+            OptBtn { label: "Hotkeys (?)".into(), fg: 0xcccccc, disabled: false, primary: false, danger: false, action: HitAction::ToggleHelp, tooltip: None },
+        ],
+        desc: state.save_path_display.clone(),
+        right_align: false,
+    });
+    rows.push(SteamOptRow::Listing {
+        btns: vec![OptBtn {
+            label: "Wipe save".into(),
+            fg: 0xcc2222,
+            disabled: false,
+            primary: false,
+            danger: true,
+            action: HitAction::TriggerHardReset,
+            tooltip: None,
+        }],
+        desc: "Delete all your progress, including your achievements".into(),
+        right_align: true,
+    });
+
+    // 2. Settings (`main.js:6628-6666`)
+    rows.push(SteamOptRow::Blank);
+    rows.push(SteamOptRow::Header("Settings"));
+    let side_by_side_sliders = w >= 48;
+    if side_by_side_sliders {
+        rows.push(SteamOptRow::SliderPair { top_row: true });
+        rows.push(SteamOptRow::SliderPair { top_row: false });
+    } else {
+        rows.push(SteamOptRow::SliderSingle { music: false, top_row: true });
+        rows.push(SteamOptRow::SliderSingle { music: false, top_row: false });
+        rows.push(SteamOptRow::SliderSingle { music: true, top_row: true });
+        rows.push(SteamOptRow::SliderSingle { music: true, top_row: false });
+    }
+    rows.push(SteamOptRow::DisplayMode);
+    rows.push(SteamOptRow::Eco);
+    rows.push(SteamOptRow::Toggle { pref_key: "bgMusic", label: "Music in background", desc: "music will keep playing when unfocused", on: g.prefs.bg_music });
+    rows.push(SteamOptRow::Toggle { pref_key: "fancy", label: "Fancy graphics", desc: "visual improvements; disabling may improve performance", on: g.prefs.fancy });
+    rows.push(SteamOptRow::Toggle { pref_key: "particles", label: "Particles", desc: "cookies falling down, etc; disabling may improve performance", on: g.prefs.particles });
+    rows.push(SteamOptRow::Toggle { pref_key: "numbers", label: "Numbers", desc: "numbers that pop up when clicking the cookie", on: g.prefs.numbers });
+    rows.push(SteamOptRow::Toggle { pref_key: "milk", label: "Milk", desc: "only appears with enough achievements", on: g.prefs.milk });
+    rows.push(SteamOptRow::Toggle { pref_key: "cursors", label: "Cursors", desc: "visual display of your cursors", on: g.prefs.cursors });
+    rows.push(SteamOptRow::Toggle { pref_key: "wobbly", label: "Wobbly cookie", desc: "your cookie will react when you click it", on: g.prefs.wobbly });
+    rows.push(SteamOptRow::Toggle { pref_key: "cookiesound", label: "Alt cookie sound", desc: "how your cookie sounds when you click on it", on: g.prefs.cookiesound });
+    rows.push(SteamOptRow::Toggle { pref_key: "crates", label: "Icon crates", desc: "display boxes around upgrades and achievements in Stats", on: g.prefs.crates });
+    rows.push(SteamOptRow::Toggle { pref_key: "monospace", label: "Alt font", desc: "your cookies are displayed using a monospace font", on: g.prefs.monospace });
+    rows.push(SteamOptRow::Toggle { pref_key: "format", label: "Short numbers", desc: "shorten big numbers", on: !g.prefs.format });
+    rows.push(SteamOptRow::Toggle { pref_key: "notifs", label: "Fast notes", desc: "notifications disappear much faster", on: g.prefs.notifs });
+    rows.push(SteamOptRow::Toggle { pref_key: "warn", label: "Closing warning", desc: "ask to confirm when quitting", on: g.prefs.warn });
+    rows.push(SteamOptRow::Toggle { pref_key: "extraButtons", label: "Extra buttons", desc: "add options on buildings like Mute", on: g.prefs.extra_buttons });
+    rows.push(SteamOptRow::Toggle { pref_key: "askLumps", label: "Lump confirmation", desc: "confirm before spending sugar lumps", on: g.prefs.ask_lumps });
+    rows.push(SteamOptRow::Toggle { pref_key: "customGrandmas", label: "Custom grandmas", desc: "some grandmas named after Patreon supporters", on: g.prefs.custom_grandmas });
+    rows.push(SteamOptRow::Toggle { pref_key: "notScary", label: "Scary stuff", desc: "grandmapocalypse visuals", on: !g.prefs.not_scary });
+    rows.push(SteamOptRow::Toggle { pref_key: "timeout", label: "Sleep mode timeout", desc: "offline CpS kicks in when inactive", on: g.prefs.timeout });
+    rows.push(SteamOptRow::Toggle { pref_key: "autosave", label: "Autosave", desc: "save automatically every 60 seconds", on: g.prefs.autosave });
+    rows.push(SteamOptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "remind to back up your save when due", on: g.prefs.show_backup_warning });
+    rows.push(SteamOptRow::AutoUpdate);
+    rows.push(SteamOptRow::Listing {
+        btns: vec![OptBtn {
+            label: "Check mod data".into(),
+            fg: 0xcccccc,
+            disabled: false,
+            primary: false,
+            danger: false,
+            action: HitAction::CheckModData,
+            tooltip: None,
+        }],
+        desc: "(view and delete save data created by mods)".into(),
+        right_align: false,
+    });
+
+    // Owned Heavenly Selectors
+    let sel_names = [
+        ("Milk selector", "Milk selector"),
+        ("Background selector", "Background selector"),
+        ("Golden cookie sound selector", "GC Chime"),
+        ("Jukebox", "Jukebox"),
+    ];
+    let mut owned_sels = Vec::new();
+    for (uname, lbl) in sel_names {
+        if let Some(uid) = upgrade_id_by_name(uname) {
+            if g.upgrades[uid].unlocked {
+                owned_sels.push(OptBtn {
+                    label: lbl.to_string(),
+                    fg: 0xece2b6,
+                    disabled: false,
+                    primary: false,
+                    danger: false,
+                    action: HitAction::ClickUpgradeStore(uid),
+                    tooltip: None,
+                });
+            }
+        }
+    }
+    if !owned_sels.is_empty() {
+        rows.push(SteamOptRow::Blank);
+        rows.push(SteamOptRow::Header("Selectors & Jukebox"));
+        rows.push(SteamOptRow::Listing { btns: owned_sels, desc: String::new(), right_align: false });
+    }
+    if g.sesame {
+        rows.push(SteamOptRow::Blank);
+        rows.push(SteamOptRow::Header("Debug (Open Sesame)"));
+        rows.push(SteamOptRow::Listing {
+            btns: vec![
+                OptBtn { label: "Debug Panel".into(), fg: THEME.pink, disabled: false, primary: false, danger: false, action: HitAction::ToggleSesamePanel, tooltip: None },
+                OptBtn { label: "x1000".into(), fg: MENU.gold, disabled: false, primary: false, danger: false, action: HitAction::SesameAction("x1000".into()), tooltip: None },
+                OptBtn { label: "Golden".into(), fg: MENU.gold, disabled: false, primary: false, danger: false, action: HitAction::SpawnSesameGolden, tooltip: None },
+                OptBtn { label: "Ruin The Fun".into(), fg: MENU.red, disabled: false, primary: false, danger: true, action: HitAction::SesameAction("ruin".into()), tooltip: None },
+            ],
+            desc: String::new(),
+            right_align: false,
+        });
+    }
+
+    let max_scroll = rows.len().saturating_sub(list_h);
+    let start = state.scroll_get("options").min(max_scroll);
+    state.scroll_set("options", start);
+    state.options_anchors.clear();
+
+    let mut scroll_hit = HitRegion::new("optionsScrollArea", x, list_y, w, list_h as i32, 11);
+    scroll_hit.on_wheel = Some(WheelAction::Scroll {
+        key: "options".to_string(),
+        step: 2,
+        max: max_scroll,
+    });
+    screen.add_hit(scroll_hit);
+
+    let avail_w = if max_scroll > 0 { w - 1 } else { w };
+    let px_mode = screen.pixels.is_some();
+    screen.push_clip(x, list_y, avail_w, list_h as i32);
+
+    for i in 0..list_h {
+        let idx = start + i;
+        if idx >= rows.len() {
+            break;
+        }
+        let ry = list_y + i as i32;
+        match &rows[idx] {
+            SteamOptRow::Blank => {}
+            SteamOptRow::Header(text) => subsection_title(screen, x, ry, avail_w, text),
+            SteamOptRow::Language => {
+                // Centered `Language: English  [globe]  [Change language]` (`main.js:6619`)
+                let lbl = format!("Language: {cur_lang_name}");
+                let lbl_w = (display_width(&lbl) as i32 + 1).min(avail_w / 2);
+                let btn_w = 17.min((avail_w - 4).max(8));
+                let has_icon = avail_w >= lbl_w + btn_w + 5;
+                let total_w = lbl_w + if has_icon { 3 } else { 1 } + btn_w;
+                let lx = x + ((avail_w - total_w) / 2).max(1);
+                if px_mode {
+                    label_left(screen, lx as f64, ry as f64, lbl_w as f64, &lbl, 0xcccccc, 0.84, 0.85, false, true);
+                } else {
+                    screen.draw_text(lx, ry, &lbl, menu.muted, None, ATTR_BOLD, lbl_w as usize);
+                }
+                let mut cx = lx + lbl_w;
+                if has_icon {
+                    let iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.2);
+                    if let Some(sp) = sprites.get_icon([30, 29], iw, 1.0) {
+                        screen.blit_sprite(&sp, cx as f64 + 0.3, ry as f64, &BlitOpts::default());
+                    }
+                    cx += 3;
+                } else {
+                    cx += 1;
+                }
+                button(
+                    screen,
+                    state,
+                    cx,
+                    ry,
+                    btn_w.min((x + avail_w - cx - 1).max(4)),
+                    "Change language",
+                    ButtonOpts {
+                        id: "changeLanguageOption".into(),
+                        fg: Some(0xcccccc),
+                        on_click: Some(HitAction::ShowLangSelection),
+                        tooltip: Some(TooltipSource::Static(format!(
+                            "<div class=\"name\">Change language</div><div class=\"line\"></div>Current: <b>{cur_lang_name}</b>"
+                        ))),
+                        ..Default::default()
+                    },
+                );
+            }
+            SteamOptRow::Listing { btns, desc, right_align } => {
+                if *right_align && !btns.is_empty() {
+                    let b = &btns[0];
+                    let bw = (display_width(&b.label) as i32 + 4).clamp(11, 16).min((avail_w - 2).max(4));
+                    let bx = (x + avail_w - 1 - bw).max(x + 1);
+                    if !desc.is_empty() && bx > x + 6 {
+                        let dw = bx - (x + 2);
+                        if px_mode {
+                            label_right(screen, (x + 1) as f64, ry as f64, dw as f64, desc, 0x8f8f8f, 0.78, 0.85, false, false);
+                        } else {
+                            screen.draw_right(x + 1, ry, dw, desc, menu.muted, None, 0);
+                        }
+                    }
+                    button(
+                        screen,
+                        state,
+                        bx,
+                        ry,
+                        bw,
+                        &b.label,
+                        ButtonOpts {
+                            id: format!("optBtn-{idx}-0"),
+                            disabled: b.disabled,
+                            fg: Some(b.fg),
+                            primary: b.primary,
+                            danger: b.danger,
+                            on_click: Some(b.action.clone()),
+                            tooltip: b.tooltip.clone(),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    let mut bx = x + 1;
+                    let right_lim = x + avail_w - 1;
+                    for (j, b) in btns.iter().enumerate() {
+                        let natural = (display_width(&b.label) as i32 + 4).clamp(10, 18);
+                        let rem = (right_lim - bx).max(1);
+                        if j > 0 && rem < 6 {
+                            break;
+                        }
+                        let bw = natural.min(rem);
+                        button(
+                            screen,
+                            state,
+                            bx,
+                            ry,
+                            bw,
+                            &b.label,
+                            ButtonOpts {
+                                id: format!("optBtn-{idx}-{j}"),
+                                disabled: b.disabled,
+                                fg: Some(b.fg),
+                                primary: b.primary,
+                                danger: b.danger,
+                                on_click: Some(b.action.clone()),
+                                tooltip: b.tooltip.clone(),
+                                ..Default::default()
+                            },
+                        );
+                        bx += bw + 1;
+                    }
+                    if !desc.is_empty() && bx + 4 < right_lim {
+                        let dw = right_lim - bx;
+                        if px_mode {
+                            let cw = screen.pixels.as_ref().map(|p| p.cw).unwrap_or(10);
+                            let measured = screen
+                                .pixels
+                                .as_mut()
+                                .map(|p| p.measure_label(desc, 0.78, ATTR_SANS_REG))
+                                .unwrap_or(0);
+                            let ul_w = if measured > 0 {
+                                ((measured as f64 / cw as f64).ceil() as i32 + 1).min(dw).max(1)
+                            } else {
+                                dw
+                            };
+                            screen.paint_rgba_surface(bx, ry, ul_w, 1, "ccLabelDash", &BlitOpts::default(), |i, j, _, hh| {
+                                if j + 1 == hh && (i / 3) % 2 == 0 {
+                                    [255, 255, 255, 48]
+                                } else {
+                                    [0, 0, 0, 0]
+                                }
+                            });
+                            label_left(screen, bx as f64, ry as f64, dw as f64, desc, 0x8f8f8f, 0.78, 0.85, false, false);
+                        } else {
+                            screen.draw_text(bx, ry, desc, menu.muted, None, 0, dw as usize);
+                        }
+                    }
+                }
+            }
+            SteamOptRow::SliderPair { top_row } => {
+                if *top_row && i + 1 < list_h {
+                    let sw = ((avail_w - 4) / 2).clamp(16, 26);
+                    slider_box(screen, state, g, x + 1, ry, sw, false);
+                    slider_box(screen, state, g, x + 2 + sw, ry, sw, true);
+                }
+            }
+            SteamOptRow::SliderSingle { music, top_row } => {
+                if *top_row && i + 1 < list_h {
+                    let sw = (avail_w - 2).clamp(12, 28);
+                    slider_box(screen, state, g, x + 1, ry, sw, *music);
+                }
+            }
+            SteamOptRow::DisplayMode => {
+                let _ = render_display_mode_selector(screen, state, x, ry, avail_w, true);
+            }
+            SteamOptRow::Eco => {
+                pref_row(screen, state, x, ry, avail_w, "Eco mode", "8 FPS cap with normal game speed", state.eco, "optToggle-eco", HitAction::ToggleEco);
+            }
+            SteamOptRow::AutoUpdate => {
+                pref_row(screen, state, x, ry, avail_w, "Auto-check updates", "check GitHub Releases on startup", state.update_check_enabled, "optToggle-updateCheck", HitAction::ToggleUpdateCheck);
+            }
+            SteamOptRow::Toggle { pref_key, label, desc, on } => {
+                pref_row(screen, state, x, ry, avail_w, label, desc, *on, &format!("optToggle-{pref_key}"), HitAction::TogglePref((*pref_key).to_string()));
+            }
+        }
+    }
+    screen.pop_clip();
+
+    if max_scroll > 0 {
+        screen.draw_scrollbar(x + w - 1, list_y, list_h as i32, start, rows.len(), list_h);
+    }
 }
 
 fn render_options_menu(
@@ -1521,6 +2271,10 @@ fn render_options_menu(
         Some(HitAction::ShowMenu(String::new())),
         18,
     );
+    if !screen.minimal {
+        render_options_menu_authentic(screen, state, g, sprites, rect);
+        return;
+    }
 
     let mut rows: Vec<OptRow> = Vec::new();
     let add_buttons = |rows: &mut Vec<OptRow>, btns: Vec<OptBtn>| {
@@ -1591,6 +2345,21 @@ fn render_options_menu(
                 ))),
             },
             OptBtn { label: "Check mod data".into(), fg: MENU.ink, disabled: false, primary: false, danger: false, action: HitAction::CheckModData, tooltip: None },
+            OptBtn {
+                label: match &state.available_update {
+                    Some(v) => format!("Update v{v}"),
+                    None => "Check updates".into(),
+                },
+                fg: if state.available_update.is_some() { MENU.gold } else { MENU.ink },
+                disabled: state.update_in_progress,
+                primary: state.available_update.is_some(),
+                danger: false,
+                action: HitAction::CheckForUpdates,
+                tooltip: Some(TooltipSource::Static(format!(
+                    "<div class=\"name\">Cookie Clicker TUI v{}</div><div class=\"line\"></div>Check GitHub Releases for a newer version and update in-place.",
+                    crate::updater::CURRENT_VERSION
+                ))),
+            },
             OptBtn { label: "Hotkeys (?)".into(), fg: MENU.ink, disabled: false, primary: false, danger: false, action: HitAction::ToggleHelp, tooltip: None },
         ],
     );
@@ -1603,8 +2372,8 @@ fn render_options_menu(
     rows.push(OptRow::Toggle { pref_key: "cookiesound", label: "Alt cookie sound", desc: "How your cookie sounds when clicked", invert: false, on: g.prefs.cookiesound });
 
     rows.push(OptRow::Header { text: "Display".into(), anchor: Some("view") });
-    rows.push(OptRow::Display);
-    rows.push(OptRow::Resolution);
+    rows.push(OptRow::DisplayMode);
+    rows.push(OptRow::Eco);
     rows.push(OptRow::Toggle { pref_key: "fancy", label: "Fancy graphics", desc: "Visual improvements; disable for speed", invert: false, on: g.prefs.fancy });
     rows.push(OptRow::Toggle { pref_key: "particles", label: "Particles", desc: "Cookies falling down, click crumbs", invert: false, on: g.prefs.particles });
     rows.push(OptRow::Toggle { pref_key: "numbers", label: "Numbers", desc: "Numbers that pop up on cookie clicks", invert: false, on: g.prefs.numbers });
@@ -1625,6 +2394,7 @@ fn render_options_menu(
     rows.push(OptRow::Toggle { pref_key: "timeout", label: "Sleep mode timeout", desc: "Offline CpS kicks in when inactive", invert: false, on: g.prefs.timeout });
     rows.push(OptRow::Toggle { pref_key: "autosave", label: "Autosave", desc: "Save automatically every 60 seconds", invert: false, on: g.prefs.autosave });
     rows.push(OptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "Show the backup reminder when due", invert: false, on: g.prefs.show_backup_warning });
+    rows.push(OptRow::AutoUpdate);
 
     // Owned Heavenly Selectors
     let sel_names = [
@@ -1707,8 +2477,13 @@ fn render_options_menu(
         }],
     );
 
-    let list_y = y + 3;
-    let list_h = (h - 5).max(1) as usize;
+    // On short screens put the tabs on the banner rule. Keep the section
+    // heading and its first control visible together when jumping with Tab.
+    let tight = screen.minimal && h < 8;
+    let tabs_y = y + if tight { 1 } else { 2 };
+    let list_y = tabs_y + 1;
+    let hint_h = if tight { (h - 4).clamp(0, 1) } else { 2 };
+    let list_h = (y + h - list_y - hint_h).max(1) as usize;
     let max_scroll = rows.len().saturating_sub(list_h);
     let start = state.scroll_get("options").min(max_scroll);
     state.scroll_set("options", start);
@@ -1743,7 +2518,7 @@ fn render_options_menu(
         TabChoice { id: "view", label: "Display", short: "View", action: HitAction::OptionsJump("view".into()) },
         TabChoice { id: "play", label: "Gameplay", short: "Play", action: HitAction::OptionsJump("play".into()) },
     ];
-    tabs(screen, state, x, y + 2, w, &tab_choices, &current, "optionsSection-", false);
+    tabs(screen, state, x, tabs_y, w, &tab_choices, &current, "optionsSection-", false);
 
     let mut scroll_hit = HitRegion::new("optionsScrollArea", x, list_y, w, list_h as i32, 11);
     scroll_hit.on_wheel = Some(WheelAction::Scroll {
@@ -1765,64 +2540,46 @@ fn render_options_menu(
         let ry = list_y + i as i32;
         match &rows[idx] {
             OptRow::Header { text, .. } => subsection_title(screen, x, ry, avail_w, text),
-            OptRow::Display => {
-                let label = if screen.minimal { "F7  Mode: Minimal" } else { "F7  Mode: Full" };
-                button(screen, state, x + 1, ry, avail_w - 2, label, ButtonOpts {
-                    id: "displayToggle".into(),
-                    fg: Some(THEME.cyan),
-                    on_click: Some(HitAction::ToggleDisplay),
-                    ..Default::default()
-                });
-                if over(state, x, ry, avail_w, 1) {
-                    hint = "Switch between text and graphics.".into();
+            OptRow::DisplayMode => {
+                let mode_hint = render_display_mode_selector(screen, state, x, ry, avail_w, false);
+                if !mode_hint.is_empty() {
+                    hint = mode_hint;
                 }
             }
-            OptRow::Resolution => {
-                let has_px = screen.pixels.is_some();
-                let mode = if !state.high_res {
-                    "Low"
-                } else if has_px {
-                    "High"
-                } else {
-                    "Auto"
-                };
-                let label = if screen.minimal {
-                    format!("F6  Full res: {}", if state.high_res { "High" } else { "Low" })
-                } else if avail_w >= 34 {
-                    let backend = match screen.protocol {
-                        crate::tui::screen::GfxProtocol::Kitty => "Kitty",
-                        crate::tui::screen::GfxProtocol::Sixel => "Sixel",
-                        crate::tui::screen::GfxProtocol::Text => "blocks",
-                    };
-                    format!("F6   Resolution   {mode} ({backend})")
-                } else {
-                    format!("F6  Resolution  {mode}")
-                };
-                button(
+            OptRow::Eco => {
+                let desc = "8 FPS cap with normal game speed";
+                let hot = pref_row(
                     screen,
                     state,
-                    x + 1,
+                    x,
                     ry,
-                    avail_w - 2,
-                    &label,
-                    ButtonOpts {
-                        id: "resolutionToggle".into(),
-                        fg: Some(MENU.gold),
-                        on_click: Some(HitAction::ToggleResolution),
-                        ..Default::default()
-                    },
+                    avail_w,
+                    "Eco mode",
+                    desc,
+                    state.eco,
+                    "optToggle-eco",
+                    HitAction::ToggleEco,
                 );
-                if over(state, x, ry, avail_w, 1) {
-                    hint = if screen.minimal {
-                        "Changes resolution in Full mode only."
-                    } else if has_px {
-                        "High uses pixel graphics and transparent labels."
-                    } else if state.high_res {
-                        "Using blocks until graphics support is detected."
-                    } else {
-                        "Low uses half-blocks. Press F6 for High."
-                    }
-                    .to_string();
+                if hot {
+                    hint = desc.to_string();
+                }
+            }
+            OptRow::AutoUpdate => {
+                let desc = "Check GitHub Releases on startup";
+                let hot = pref_row(
+                    screen,
+                    state,
+                    x,
+                    ry,
+                    avail_w,
+                    "Auto-check updates",
+                    desc,
+                    state.update_check_enabled,
+                    "optToggle-updateCheck",
+                    HitAction::ToggleUpdateCheck,
+                );
+                if hot {
+                    hint = desc.to_string();
                 }
             }
             OptRow::Info(path) => {
@@ -1918,13 +2675,15 @@ fn render_options_menu(
     if max_scroll > 0 {
         screen.draw_scrollbar(x + w - 1, list_y, list_h as i32, start, rows.len(), list_h);
     }
+    if hint_h == 0 { return; }
     if hint.is_empty() {
-        hint = "Hover for details. Tab jumps between sections.".to_string();
+        hint = if tight { "Tab: next section" } else { "Hover for details. Tab jumps between sections." }.into();
     }
     if screen.minimal || screen.pixels.is_none() {
-        screen.fill_rect(x, y + h - 2, w, 2, ' ', menu.muted, Some(menu.well), 0);
-        for (i, t) in wrap_text_lines(&hint, (w - 2).max(4) as usize, 2).iter().enumerate() {
-            screen.draw_centered(x + 1, y + h - 2 + i as i32, w - 2, t, menu.muted, Some(menu.well), ATTR_ITALIC);
+        let hint_y = y + h - hint_h;
+        screen.fill_rect(x, hint_y, w, hint_h, ' ', menu.muted, Some(menu.well), 0);
+        for (i, t) in wrap_text_lines(&hint, (w - 2).max(4) as usize, hint_h as usize).iter().enumerate() {
+            screen.draw_centered(x + 1, hint_y + i as i32, w - 2, t, menu.muted, Some(menu.well), ATTR_ITALIC);
         }
     } else {
         screen.paint_rgba_surface(x, y + h - 2, w, 2, "optHintBar", &BlitOpts::default(), |_, j, _, _| {
@@ -1986,6 +2745,860 @@ fn get_stats_totals(g: &GameState) -> StatsTotals {
     }
 }
 
+fn draw_inline_stat_listing(
+    screen: &mut ScreenBuffer,
+    sprites: &mut SpriteAtlas,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: &str,
+    value: &str,
+    suffix: &str,
+    suffix_fg: i32,
+    icon_kind: Option<&'static str>,
+    tiny_cookie_clickable: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+) {
+    let px_mode = screen.pixels.is_some();
+    if !px_mode {
+        let mut cx = x + 2;
+        let lim = x + w - 1;
+        if !label.is_empty() {
+            let n = screen.draw_text(cx, y, label, 0x999999, None, ATTR_BOLD, (lim - cx).max(1) as usize) as i32;
+            cx += n + 1;
+        }
+        if icon_kind == Some("cookie") && cx + 2 < lim {
+            let hot = mouse_y == y && mouse_x >= cx && mouse_x < cx + 2;
+            if let Some(sp) = sprites.get_full_sprite("perfectCookie.png", 1.5, 1.0) {
+                screen.blit_sprite(&sp, cx as f64, y as f64, &BlitOpts { brightness: if hot { 1.3 } else { 1.0 }, ..Default::default() });
+            }
+            if tiny_cookie_clickable {
+                let mut tch = HitRegion::new("tinyCookieEasterEgg", cx, y, 2, 1, 18);
+                tch.on_click = Some(HitAction::ClickTinyCookie);
+                screen.add_hit(tch);
+            }
+            cx += 2;
+        }
+        if !value.is_empty() && cx < lim {
+            let n = screen.draw_text(cx, y, value, 0xffffff, None, ATTR_BOLD, (lim - cx).max(1) as usize) as i32;
+            cx += n + 1;
+        }
+        if !suffix.is_empty() && cx < lim {
+            if let Some((pre, warn)) = suffix.split_once("|WARN|") {
+                let n = screen.draw_text(cx, y, pre, 0xaaaaaa, None, 0, (lim - cx).max(1) as usize) as i32;
+                cx += n + 1;
+                if cx < lim {
+                    screen.draw_text(cx, y, warn, suffix_fg, None, 0, (lim - cx).max(1) as usize);
+                }
+            } else {
+                screen.draw_text(cx, y, suffix, suffix_fg, None, 0, (lim - cx).max(1) as usize);
+            }
+        }
+        return;
+    }
+
+    let cw = screen.pixels.as_ref().map(|p| p.cw as f64).unwrap_or(10.0);
+    let mut cx = (x + 2) as f64;
+    let right_lim = (x + w - 1) as f64;
+    let scale = 0.82;
+    let top = y as f64 + 0.08;
+
+    if !label.is_empty() {
+        let lbl = format!("{label} ");
+        let px_w = screen.pixels.as_mut().map(|p| p.measure_label(&lbl, scale, ATTR_SANS)).unwrap_or(0);
+        // Real `.listing b` (`style.css:222-226`): bold muted white (`opacity: 0.6`)
+        let _ = screen.draw_pixel_label(&lbl, cx, top, 0x999999, 1.0, scale, ATTR_SANS);
+        cx += px_w as f64 / cw;
+    }
+
+    if let Some(kind) = icon_kind {
+        let iw = (0.85 / screen.cell_aspect().max(0.25)).clamp(1.1, 1.9);
+        let ix = cx.floor() as i32;
+        let hot = mouse_y == y && mouse_x >= ix && mouse_x < ix + 2;
+        if kind == "cookie" {
+            if let Some(sp) = sprites.get_full_sprite("perfectCookie.png", iw, 0.85) {
+                screen.blit_sprite(
+                    &sp,
+                    cx,
+                    y as f64 + 0.07,
+                    &BlitOpts {
+                        brightness: if hot && tiny_cookie_clickable { 1.35 } else { 1.0 },
+                        ..Default::default()
+                    },
+                );
+            }
+            if tiny_cookie_clickable {
+                let mut tch = HitRegion::new("tinyCookieEasterEgg", ix, y, 2, 1, 18);
+                tch.on_click = Some(HitAction::ClickTinyCookie);
+                tch.tooltip = Some(TooltipSource::Static(
+                    "<div class=\"name\">Tiny Cookie</div><div class=\"line\"></div>Wait... is that a tiny clickable cookie?".to_string(),
+                ));
+                screen.add_hit(tch);
+            }
+            cx += iw + 0.25;
+        } else if kind == "lump" {
+            if let Some(sp) = sprites.get_icon([29, 14], iw, 0.90) {
+                screen.blit_sprite(&sp, cx, y as f64 + 0.05, &BlitOpts::default());
+            }
+            cx += iw + 0.25;
+        } else if kind == "hc" {
+            if let Some(sp) = sprites.get_icon([19, 7], iw, 0.90) {
+                screen.blit_sprite(&sp, cx, y as f64 + 0.05, &BlitOpts::default());
+            }
+            cx += iw + 0.25;
+        }
+    }
+
+    if !value.is_empty() && cx < right_lim {
+        let rem = (right_lim - cx).max(1.0);
+        let t = truncate_text(value, (rem * 1.45).ceil() as usize);
+        let px_w = screen.pixels.as_mut().map(|p| p.measure_label(&t, scale, ATTR_SANS)).unwrap_or(0);
+        let _ = screen.draw_pixel_label(&t, cx, top, 0xffffff, 1.0, scale, ATTR_SANS);
+        cx += px_w as f64 / cw + 0.30;
+    }
+
+    if !suffix.is_empty() && cx < right_lim {
+        let rem = (right_lim - cx).max(1.0);
+        // Support `main.js:6871-6874`: split `|WARN|` marker so `(multiplier: ...)` renders
+        // in muted `<small>` and ONLY `(withered: N%)` renders in red `.warning`.
+        if let Some((pre, warn)) = suffix.split_once("|WARN|") {
+            let pre_t = truncate_text(pre, (rem * 1.6).ceil() as usize);
+            let pre_px = screen.pixels.as_mut().map(|p| p.measure_label(&pre_t, 0.74, ATTR_SANS_REG)).unwrap_or(0);
+            let _ = screen.draw_pixel_label(&pre_t, cx, top + 0.03, 0xaaaaaa, 0.95, 0.74, ATTR_SANS_REG);
+            cx += pre_px as f64 / cw + 0.25;
+            if cx < right_lim {
+                let wrem = (right_lim - cx).max(1.0);
+                let wt = truncate_text(warn, (wrem * 1.6).ceil() as usize);
+                let _ = screen.draw_pixel_label(&wt, cx, top + 0.03, suffix_fg, 1.0, 0.74, ATTR_SANS_REG);
+            }
+        } else {
+            let t = truncate_text(suffix, (rem * 1.6).ceil() as usize);
+            let _ = screen.draw_pixel_label(&t, cx, top + 0.03, suffix_fg, 0.95, 0.74, ATTR_SANS_REG);
+        }
+    }
+}
+
+fn render_stats_unified(
+    screen: &mut ScreenBuffer,
+    state: &mut UiState,
+    g: &GameState,
+    sprites: &mut SpriteAtlas,
+    rect: PanelRect,
+) {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    let bg = palette(screen).base;
+    let totals = get_stats_totals(g);
+    let (crate_w, crate_h) = crate_size(screen);
+    let (icon_w, icon_h) = crate_icon_size(screen, crate_w, crate_h);
+    let avail_w = (w - 1).max(8);
+    let crate_cols = ((avail_w - 3) / crate_w).max(1) as usize;
+    let trophy_w = (1.5 / screen.cell_aspect().max(0.25)).clamp(2.0, 3.4);
+    let trophy_step = trophy_w.ceil() as i32;
+    let per_strip = ((avail_w - 4) / trophy_step.max(2)).max(1) as usize;
+
+    enum UniStatRow {
+        Blank,
+        Sec(&'static str),
+        SubLabel(String, i32),
+        Listing {
+            label: String,
+            value: String,
+            suffix: String,
+            suffix_fg: i32,
+            icon: Option<&'static str>,
+            tiny_cookie: bool,
+        },
+        MilkStrip { offset: usize, max_rank: usize },
+        SantaStrip { offset: usize, level: usize },
+        DragonStrip { offset: usize, level: usize },
+        CrateRow { is_upg: bool, mode: &'static str, ids: Vec<usize>, sub_row: usize },
+    }
+
+    let mut rows: Vec<UniStatRow> = Vec::new();
+    let push_crates = |rows: &mut Vec<UniStatRow>, is_upg: bool, mode: &'static str, items: &[usize]| {
+        if items.is_empty() {
+            return;
+        }
+        for chunk in items.chunks(crate_cols) {
+            for sr in 0..(crate_h as usize) {
+                rows.push(UniStatRow::CrateRow {
+                    is_upg,
+                    mode,
+                    ids: if sr == 0 { chunk.to_vec() } else { Vec::new() },
+                    sub_row: sr,
+                });
+            }
+        }
+    };
+
+    let now = g.current_time_ms();
+    let time_in_secs = ((now - g.start_date) / 1000.0).max(0.0);
+    let full_secs = ((now - g.full_date) / 1000.0).max(0.0);
+    let drop_mult = g.drop_rate_mult();
+    let heavenly_mult = g.get_heavenly_multiplier();
+
+    // 1. General (`main.js:6860-6886`)
+    rows.push(UniStatRow::Sec("General"));
+    let can_tiny = !g.has_achiev("Tiny cookie");
+    rows.push(UniStatRow::Listing {
+        label: "Cookies in bank:".into(),
+        value: fmt(g, g.cookies, 0),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: Some("cookie"),
+        tiny_cookie: can_tiny,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Cookies baked (this ascension):".into(),
+        value: fmt(g, g.cookies_earned, 0),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: Some("cookie"),
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Cookies baked (all time):".into(),
+        value: fmt(g, g.cookies_earned + g.cookies_reset, 0),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: Some("cookie"),
+        tiny_cookie: false,
+    });
+    if g.cookies_reset > 0.0 {
+        rows.push(UniStatRow::Listing {
+            label: "Cookies forfeited by ascending:".into(),
+            value: fmt(g, g.cookies_reset, 0),
+            suffix: String::new(),
+            suffix_fg: 0xaaaaaa,
+            icon: Some("cookie"),
+            tiny_cookie: false,
+        });
+    }
+    if g.resets > 0 {
+        let full_str = if g.full_date == 0.0 {
+            "a long while ago".to_string()
+        } else if full_secs < 1.0 {
+            "just now".to_string()
+        } else {
+            format!("{} ago", fmt_time(g, full_secs * g.fps))
+        };
+        rows.push(UniStatRow::Listing {
+            label: "Legacy started:".into(),
+            value: format!(
+                "{full_str}, with {} ascension{}",
+                fmt(g, g.resets as f64, 0),
+                if g.resets == 1 { "" } else { "s" }
+            ),
+            suffix: String::new(),
+            suffix_fg: 0xaaaaaa,
+            icon: None,
+            tiny_cookie: false,
+        });
+    }
+    let start_str = if time_in_secs < 1.0 {
+        "just now".to_string()
+    } else {
+        format!("{} ago", fmt_time(g, time_in_secs * g.fps))
+    };
+    rows.push(UniStatRow::Listing {
+        label: "Run started:".into(),
+        value: start_str,
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Buildings owned:".into(),
+        value: fmt(g, g.buildings_owned as f64, 0),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    let mult_str = format!("(multiplier: {}%)", fmt(g, (g.global_cps_mult * 100.0).round(), 0));
+    if g.cps_sucked > 0.0 {
+        let wpct = (g.cps_sucked * 100.0).round();
+        rows.push(UniStatRow::Listing {
+            label: "Cookies per second:".into(),
+            value: fmt(g, g.cookies_ps, 1),
+            suffix: format!("{mult_str}|WARN|(withered: {}%)", fmt(g, wpct, 0)),
+            suffix_fg: 0xcc3333,
+            icon: None,
+            tiny_cookie: false,
+        });
+    } else {
+        rows.push(UniStatRow::Listing {
+            label: "Cookies per second:".into(),
+            value: fmt(g, g.cookies_ps, 1),
+            suffix: mult_str,
+            suffix_fg: 0xaaaaaa,
+            icon: None,
+            tiny_cookie: false,
+        });
+    }
+    rows.push(UniStatRow::Listing {
+        label: "Raw cookies per second:".into(),
+        value: fmt(g, g.cookies_ps_raw, 1),
+        suffix: format!("(highest this ascension: {})", fmt(g, g.cookies_ps_raw_highest, 1)),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Cookies per click:".into(),
+        value: fmt(g, g.computed_mouse_cps, 1),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Cookie clicks:".into(),
+        value: fmt(g, g.cookie_clicks as f64, 0),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Hand-made cookies:".into(),
+        value: fmt(g, g.handmade_cookies, 0),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::Listing {
+        label: "Golden cookie clicks:".into(),
+        value: fmt(g, g.golden_clicks_local as f64, 0),
+        suffix: format!("(all time: {})", fmt(g, g.golden_clicks as f64, 0)),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    if (drop_mult - 1.0).abs() > 1e-6 {
+        rows.push(UniStatRow::Listing {
+            label: "Random drop multiplier:".into(),
+            value: format!("x{}", fmt(g, drop_mult, 2)),
+            suffix: String::new(),
+            suffix_fg: 0xaaaaaa,
+            icon: None,
+            tiny_cookie: false,
+        });
+    }
+    if g.cookies_sent > 0 || g.cookies_received > 0 {
+        rows.push(UniStatRow::Listing {
+            label: "Cookies gifted / received:".into(),
+            value: format!(
+                "{} / {}",
+                fmt(g, g.cookies_sent as f64, 0),
+                fmt(g, g.cookies_received as f64, 0)
+            ),
+            suffix: String::new(),
+            suffix_fg: 0xaaaaaa,
+            icon: None,
+            tiny_cookie: false,
+        });
+    }
+    rows.push(UniStatRow::Listing {
+        label: "Running version:".into(),
+        value: g.version.to_string(),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+
+    // 2. Special (`main.js:6887-6909`)
+    let wrath_label = match g.elder_wrath {
+        1 => "awoken",
+        2 => "displeased",
+        3 => "angered",
+        _ if g.pledges > 0 => "appeased",
+        _ => "",
+    };
+    let has_special = g.resets > 0
+        || !g.season.is_empty()
+        || g.research_t > 0.0
+        || !wrath_label.is_empty()
+        || g.pledge_t > 0.0
+        || g.wrinklers_popped > 0
+        || g.reindeer_clicked > 0
+        || (g.can_lumps() && g.lumps_total > -1.0)
+        || g.has("A festive hat")
+        || g.has("A crumbly egg");
+    if has_special {
+        rows.push(UniStatRow::Blank);
+        rows.push(UniStatRow::Sec("Special"));
+        if g.resets > 0 {
+            if let Some((mname, _)) = ASCENSION_MODES.get(g.ascension_mode as usize) {
+                rows.push(UniStatRow::Listing {
+                    label: "Challenge mode:".into(),
+                    value: (*mname).to_string(),
+                    suffix: String::new(),
+                    suffix_fg: 0xaaaaaa,
+                    icon: None,
+                    tiny_cookie: false,
+                });
+            }
+        }
+        if !g.season.is_empty() {
+            let s_name = SEASONS.iter().find(|s| s.key == g.season).map(|s| s.name).unwrap_or(g.season.as_str());
+            let s_rem = if g.season_t > 0.0 { format!("({} remaining)", fmt_time(g, g.season_t)) } else { String::new() };
+            rows.push(UniStatRow::Listing {
+                label: "Seasonal event:".into(),
+                value: s_name.to_string(),
+                suffix: s_rem,
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+            if g.season == "fools" {
+                rows.push(UniStatRow::Listing {
+                    label: "Money made from selling cookies:".into(),
+                    value: format!("{} cookie dollars", fmt(g, g.cookies_earned * 0.08, 2)),
+                    suffix: String::new(),
+                    suffix_fg: 0xaaaaaa,
+                    icon: None,
+                    tiny_cookie: false,
+                });
+            }
+        }
+        if g.research_t > 0.0 {
+            rows.push(UniStatRow::Listing {
+                label: "Research:".into(),
+                value: format!("{} remaining", fmt_time(g, g.research_t)),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+        }
+        if !wrath_label.is_empty() {
+            rows.push(UniStatRow::Listing {
+                label: "Grandmatriarchs status:".into(),
+                value: wrath_label.to_string(),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+        }
+        if g.pledge_t > 0.0 {
+            rows.push(UniStatRow::Listing {
+                label: "Pledge:".into(),
+                value: format!("{} remaining", fmt_time(g, g.pledge_t)),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+        }
+        if g.wrinklers_popped > 0 {
+            rows.push(UniStatRow::Listing {
+                label: "Wrinklers popped:".into(),
+                value: fmt(g, g.wrinklers_popped as f64, 0),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+        }
+        if g.can_lumps() && g.lumps_total > -1.0 {
+            rows.push(UniStatRow::Listing {
+                label: "Sugar lumps harvested:".into(),
+                value: fmt(g, g.lumps_total, 0),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: Some("lump"),
+                tiny_cookie: false,
+            });
+        }
+        if g.reindeer_clicked > 0 {
+            rows.push(UniStatRow::Listing {
+                label: "Reindeer found:".into(),
+                value: fmt(g, g.reindeer_clicked as f64, 0),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+        }
+        if g.has("A festive hat") {
+            let slv = g.santa_level.min(14);
+            rows.push(UniStatRow::SubLabel("Santa stages unlocked:".into(), 0x999999));
+            let mut off = 0;
+            while off <= slv {
+                rows.push(UniStatRow::SantaStrip { offset: off, level: slv });
+                off += per_strip;
+            }
+        }
+        if g.has("A crumbly egg") {
+            rows.push(UniStatRow::SubLabel("Dragon training:".into(), 0x999999));
+            let main_levels = [0usize, 4, 8, DRAGON_LEVELS.len() - 3, DRAGON_LEVELS.len() - 2, DRAGON_LEVELS.len() - 1];
+            let shown_n = main_levels.iter().filter(|&&lv| g.dragon_level >= lv).count();
+            let mut off = 0;
+            while off < shown_n {
+                rows.push(UniStatRow::DragonStrip { offset: off, level: g.dragon_level });
+                off += per_strip;
+            }
+        }
+    }
+
+    // Partition upgrades identically to `main.js:6702-6730`
+    let mut all_upgs: Vec<usize> = (0..UPGRADES.len()).collect();
+    all_upgs.sort_by(|&a, &b| {
+        UPGRADES[a].order.partial_cmp(&UPGRADES[b].order).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut prestige_upgs = Vec::new();
+    let mut normal_upgs = Vec::new();
+    let mut cookie_upgs = Vec::new();
+    let mut debug_upgs = Vec::new();
+    for id in all_upgs {
+        if !g.upgrades[id].bought {
+            continue;
+        }
+        match UPGRADES[id].pool {
+            Pool::Prestige => prestige_upgs.push(id),
+            Pool::Cookie => cookie_upgs.push(id),
+            Pool::Debug => debug_upgs.push(id),
+            Pool::Toggle => {}
+            _ => normal_upgs.push(id),
+        }
+    }
+
+    // 3. Prestige (`main.js:6910-6921`)
+    if g.prestige > 0.0 || !prestige_upgs.is_empty() {
+        rows.push(UniStatRow::Blank);
+        rows.push(UniStatRow::Sec("Prestige"));
+        rows.push(UniStatRow::Listing {
+            label: "Prestige level:".into(),
+            value: fmt(g, g.prestige, 0),
+            suffix: format!(
+                "at {}% of its potential (+{}% CpS)",
+                fmt(g, heavenly_mult * 100.0, 1),
+                fmt(g, g.prestige * g.heavenly_power * heavenly_mult, 1)
+            ),
+            suffix_fg: 0xcccccc,
+            icon: Some("hc"),
+            tiny_cookie: false,
+        });
+        rows.push(UniStatRow::Listing {
+            label: "Heavenly chips:".into(),
+            value: fmt(g, g.heavenly_chips, 0),
+            suffix: String::new(),
+            suffix_fg: 0xaaaaaa,
+            icon: None,
+            tiny_cookie: false,
+        });
+        if !prestige_upgs.is_empty() {
+            let pct = (totals.prestige_owned * 100) / totals.prestige_total.max(1);
+            rows.push(UniStatRow::Listing {
+                label: "Prestige upgrades unlocked:".into(),
+                value: format!("{}/{} ({pct}%)", totals.prestige_owned, totals.prestige_total),
+                suffix: String::new(),
+                suffix_fg: 0xaaaaaa,
+                icon: None,
+                tiny_cookie: false,
+            });
+            push_crates(&mut rows, true, "prestige", &prestige_upgs);
+        }
+    }
+
+    // 4. Upgrades (`main.js:6923-6932`)
+    rows.push(UniStatRow::Blank);
+    let upgrades_anchor = rows.len();
+    rows.push(UniStatRow::Sec("Upgrades"));
+    if !debug_upgs.is_empty() {
+        rows.push(UniStatRow::SubLabel("Debug".into(), 0x999999));
+        push_crates(&mut rows, true, "debug", &debug_upgs);
+    }
+    let upg_pct = (g.upgrades_owned as usize * 100) / totals.normal_upgrades.max(1);
+    rows.push(UniStatRow::Listing {
+        label: "Upgrades unlocked:".into(),
+        value: format!("{}/{} ({upg_pct}%)", g.upgrades_owned, totals.normal_upgrades),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    push_crates(&mut rows, true, "upgrades", &normal_upgs);
+    if !cookie_upgs.is_empty() {
+        rows.push(UniStatRow::SubLabel("Cookies".into(), 0x999999));
+        push_crates(&mut rows, true, "cookie", &cookie_upgs);
+    }
+
+    // 5. Achievements (`main.js:6933-6943`)
+    rows.push(UniStatRow::Blank);
+    let achievs_anchor = rows.len();
+    rows.push(UniStatRow::Sec("Achievements"));
+    let ach_pct = (g.achievements_owned as usize * 100) / totals.normal_achievs.max(1);
+    rows.push(UniStatRow::Listing {
+        label: "Achievements unlocked:".into(),
+        value: format!("{}/{} ({ach_pct}%)", g.achievements_owned, totals.normal_achievs),
+        suffix: if totals.shadow_owned > 0 {
+            format!("(+{})", totals.shadow_owned)
+        } else {
+            String::new()
+        },
+        suffix_fg: 0x9944cc,
+        icon: None,
+        tiny_cookie: false,
+    });
+    if g.kitten_mult > 1.0001 {
+        rows.push(UniStatRow::Listing {
+            label: "Kitten multiplier:".into(),
+            value: format!("{}%", fmt(g, (g.kitten_mult * 100.0).round(), 0)),
+            suffix: String::new(),
+            suffix_fg: 0xaaaaaa,
+            icon: None,
+            tiny_cookie: false,
+        });
+    }
+    let milk_vis = get_milk_visual(g);
+    let max_milk_rank = (g.milk_progress.floor() as usize).min(MILKS.len() - 1);
+    rows.push(UniStatRow::Listing {
+        label: "Milk:".into(),
+        value: milk_vis.name.to_string(),
+        suffix: String::new(),
+        suffix_fg: 0xaaaaaa,
+        icon: None,
+        tiny_cookie: false,
+    });
+    rows.push(UniStatRow::SubLabel("Milk flavors unlocked:".into(), 0x999999));
+    let mut moff = 0;
+    while moff <= max_milk_rank {
+        rows.push(UniStatRow::MilkStrip { offset: moff, max_rank: max_milk_rank });
+        moff += per_strip;
+    }
+    rows.push(UniStatRow::SubLabel(
+        "(Milk is gained with each achievement. It can unlock unique upgrades over time.)".into(),
+        0x777777,
+    ));
+
+    let mut normal_ach: Vec<usize> = (0..ACHIEVEMENTS.len())
+        .filter(|&id| ACHIEVEMENTS[id].pool == AchievPool::Normal)
+        .collect();
+    normal_ach.sort_unstable_by(|&a, &b| {
+        ACHIEVEMENTS[a]
+            .order
+            .partial_cmp(&ACHIEVEMENTS[b].order)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    push_crates(&mut rows, false, "achievs", &normal_ach);
+
+    let mut shadow_ach: Vec<usize> = (0..ACHIEVEMENTS.len())
+        .filter(|&id| ACHIEVEMENTS[id].pool == AchievPool::Shadow && (g.achievements[id].won || g.sesame))
+        .collect();
+    shadow_ach.sort_unstable_by(|&a, &b| {
+        ACHIEVEMENTS[a]
+            .order
+            .partial_cmp(&ACHIEVEMENTS[b].order)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+    if !shadow_ach.is_empty() {
+        rows.push(UniStatRow::Blank);
+        rows.push(UniStatRow::SubLabel(
+            "Shadow achievements (These do not give milk.)".into(),
+            0x999999,
+        ));
+        push_crates(&mut rows, false, "shadow", &shadow_ach);
+    }
+
+    // Honor programmatic/Tab section jumps (e.g. `awards.png` preview & crate tests)
+    if state.stats_tab != state.stats_tab_synced {
+        let jump_to = match state.stats_tab.as_str() {
+            "upgrades" => upgrades_anchor,
+            "achievs" => achievs_anchor,
+            _ => 0,
+        };
+        state.scroll_set("stats", jump_to);
+        state.stats_tab_synced = state.stats_tab.clone();
+    }
+
+    let vis_h = h.max(1) as usize;
+    let max_scroll = rows.len().saturating_sub(vis_h);
+    let cur_scroll = state.scroll_get("stats").min(max_scroll);
+    state.scroll_set("stats", cur_scroll);
+
+    let mut scroll_hit = HitRegion::new("statsScrollArea", x, y, w, h, 11);
+    scroll_hit.on_wheel = Some(WheelAction::Scroll {
+        key: "stats".to_string(),
+        step: 3,
+        max: max_scroll,
+    });
+    screen.add_hit(scroll_hit);
+
+    let mouse = state.mouse;
+    let pixel_mode = screen.pixels.is_some();
+    screen.push_clip(x, y, avail_w, h);
+
+    for i in 0..vis_h {
+        let idx = cur_scroll + i;
+        if idx >= rows.len() {
+            break;
+        }
+        let ry = y + i as i32;
+        match &rows[idx] {
+            UniStatRow::Blank => {}
+            UniStatRow::Sec(title) => subsection_title(screen, x, ry, avail_w, title),
+            UniStatRow::SubLabel(txt, fg) => {
+                if pixel_mode {
+                    label_left(screen, (x + 2) as f64, ry as f64, (avail_w - 3).max(1) as f64, txt, *fg, 0.80, 0.92, false, *fg == 0x999999);
+                } else {
+                    screen.draw_text(x + 2, ry, txt, *fg, None, 0, (avail_w - 3).max(1) as usize);
+                }
+            }
+            UniStatRow::Listing { label, value, suffix, suffix_fg, icon, tiny_cookie } => {
+                draw_inline_stat_listing(
+                    screen, sprites, x, ry, avail_w, label, value, suffix, *suffix_fg, *icon, *tiny_cookie, mouse.x, mouse.y,
+                );
+            }
+            UniStatRow::MilkStrip { offset, max_rank } => {
+                let mut mx = x + 2;
+                let iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                for rank in *offset..=(*max_rank).min(*offset + per_strip - 1) {
+                    if mx + trophy_step > x + avail_w {
+                        break;
+                    }
+                    let m = &MILKS[rank];
+                    if let Some(sp) = sprites.get_icon(m.icon, iw, 1.0) {
+                        screen.blit_sprite(&sp, mx as f64, ry as f64, &BlitOpts { fallback_bg: Some(bg), ..Default::default() });
+                    }
+                    let mut mhit = HitRegion::new(format!("milkRank-{rank}"), mx, ry, trophy_step.max(2), 1, 18);
+                    let req = if rank == 0 { "starter milk".to_string() } else { format!("for {} achievements", fmt(g, (rank * 25) as f64, 0)) };
+                    mhit.tooltip = Some(TooltipSource::Static(format!(
+                        "<div class=\"name\">Rank {} - {}</div><div class=\"line\"></div><small>({req})</small>",
+                        rank + 1, m.name
+                    )));
+                    screen.add_hit(mhit);
+                    mx += trophy_step;
+                }
+            }
+            UniStatRow::SantaStrip { offset, level } => {
+                let mut sx = x + 2;
+                let iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                for lv in *offset..=(*level).min(*offset + per_strip - 1) {
+                    if sx + trophy_step > x + avail_w {
+                        break;
+                    }
+                    if let Some(sp) = sprites.get_santa_frame(lv, iw, 1.0) {
+                        screen.blit_sprite(&sp, sx as f64, ry as f64, &BlitOpts { fallback_bg: Some(bg), ..Default::default() });
+                    }
+                    let mut sh = HitRegion::new(format!("santaStage-{lv}"), sx, ry, trophy_step.max(2), 1, 18);
+                    sh.tooltip = Some(TooltipSource::Static(format!(
+                        "<div class=\"name\">{}</div><div class=\"line\"></div>Santa stage {lv}/14.",
+                        SANTA_LEVELS[lv]
+                    )));
+                    screen.add_hit(sh);
+                    sx += trophy_step;
+                }
+            }
+            UniStatRow::DragonStrip { offset, level } => {
+                let mut dx = x + 2;
+                let iw = (1.0 / screen.cell_aspect().max(0.25)).clamp(1.2, 2.4);
+                let main_levels = [0usize, 4, 8, DRAGON_LEVELS.len() - 3, DRAGON_LEVELS.len() - 2, DRAGON_LEVELS.len() - 1];
+                let unlocked: Vec<usize> = main_levels.into_iter().filter(|&lv| lv <= *level).collect();
+                for &lv in unlocked.iter().skip(*offset).take(per_strip) {
+                    if dx + trophy_step > x + avail_w {
+                        break;
+                    }
+                    let dl = &DRAGON_LEVELS[lv];
+                    if let Some(sp) = sprites.get_dragon_frame(dl.pic as usize, iw, 1.0) {
+                        screen.blit_sprite(&sp, dx as f64, ry as f64, &BlitOpts { fallback_bg: Some(bg), ..Default::default() });
+                    }
+                    let mut dh = HitRegion::new(format!("dragonStage-{lv}"), dx, ry, trophy_step.max(2), 1, 18);
+                    dh.tooltip = Some(TooltipSource::Static(format!(
+                        "<div class=\"name\">{}</div><div class=\"line\"></div>Dragon training stage {lv}.",
+                        dl.name
+                    )));
+                    screen.add_hit(dh);
+                    dx += trophy_step;
+                }
+            }
+            UniStatRow::CrateRow { is_upg, mode, ids, sub_row } => {
+                // Only draw a crate row when its full `crate_h` fits cleanly inside the viewport!
+                if *sub_row != 0 || ry + crate_h > y + h {
+                    continue;
+                }
+                for (c, &id) in ids.iter().enumerate() {
+                    let cx = x + 2 + c as i32 * crate_w;
+                    if cx + crate_w > x + avail_w {
+                        break;
+                    }
+                    let hover = mouse.y >= ry && mouse.y < ry + crate_h && mouse.x >= cx && mouse.x < cx + crate_w;
+                    let owned = if *is_upg { g.upgrades[id].bought } else { g.achievements[id].won };
+                    let is_shadow = !*is_upg && ACHIEVEMENTS[id].pool == AchievPool::Shadow;
+                    let revealed = owned || *is_upg || ACHIEVEMENTS[id].name == "Here you go";
+
+                    if g.prefs.crates {
+                        crate_box_real(screen, sprites, cx, ry, crate_w, crate_h, owned, hover, is_shadow);
+                    } else if pixel_mode {
+                        if hover {
+                            screen.paint_rgba_surface(cx, ry, crate_w, crate_h, "crateHov", &BlitOpts::default(), |_, _, _, _| [255, 224, 150, 38]);
+                        }
+                    } else {
+                        let tile_bg = if hover { 0x382b18 } else if owned { if is_shadow { 0x2b1336 } else { 0x241c13 } } else { 0x181411 };
+                        screen.fill_rect(cx, ry, crate_w, crate_h, ' ', 0x9c7b41, Some(tile_bg), 0);
+                    }
+
+                    let icon = if !revealed {
+                        [0, 7]
+                    } else if *is_upg {
+                        UPGRADES[id].icon
+                    } else {
+                        ACHIEVEMENTS[id].icon
+                    };
+                    let no_frame_alpha = if !g.prefs.crates && pixel_mode && !owned && !hover {
+                        0.35
+                    } else {
+                        1.0
+                    };
+                    if let Some(sp) = sprites.get_icon(icon, icon_w, icon_h) {
+                        screen.blit_sprite(
+                            &sp,
+                            cx as f64 + (crate_w as f64 - icon_w) / 2.0,
+                            ry as f64 + (crate_h as f64 - icon_h) / 2.0,
+                            &BlitOpts {
+                                brightness: if owned {
+                                    if hover { 1.18 } else { 1.05 }
+                                } else if revealed {
+                                    0.55
+                                } else {
+                                    0.75
+                                },
+                                alpha_scale: no_frame_alpha,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    let mut chit = HitRegion::new(format!("crate-{mode}-{id}"), cx, ry, crate_w, crate_h, 16);
+                    chit.on_click = Some(if *is_upg {
+                        HitAction::ClickUpgradeCrate(id)
+                    } else {
+                        HitAction::ClickAchievCrate(id)
+                    });
+                    chit.tooltip = Some(if *is_upg {
+                        TooltipSource::Upgrade(id, "stats")
+                    } else {
+                        TooltipSource::Achiev(id)
+                    });
+                    screen.add_hit(chit);
+                }
+            }
+        }
+    }
+    screen.pop_clip();
+
+    if max_scroll > 0 {
+        screen.draw_scrollbar(x + w - 1, y, h, cur_scroll, rows.len(), vis_h);
+    }
+}
+
 fn render_stats_menu(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
@@ -2010,6 +3623,10 @@ fn render_stats_menu(
         Some(HitAction::ShowMenu(String::new())),
         18,
     );
+    if !screen.minimal {
+        render_stats_unified(screen, state, g, sprites, PanelRect { x, y: y + 2, w, h: (h - 2).max(1) });
+        return;
+    }
     let sub_tab = state.stats_tab.clone();
     let choices = [
         TabChoice { id: "overview", label: "General", short: "Stats", action: HitAction::StatsTab("overview".into()) },
@@ -2490,12 +4107,14 @@ fn render_stats_overview(
                 let last = x + avail_w - 2;
                 let value_w = avail_w - 4 - if extra.is_some() { 3 } else { 0 };
                 if screen.minimal || screen.pixels.is_none() {
-                    screen.fill_rect(x, ry, avail_w, 1, ' ', MENU.ink, Some(row_bg), 0);
+                    let menu = palette(screen);
+                    screen.fill_rect(x, ry, avail_w, 1, ' ', menu.ink, Some(row_bg), 0);
                     if !k.is_empty() {
-                        screen.draw_text(x + 2, ry, k, MENU.muted, Some(row_bg), 0, (avail_w - 4).max(1) as usize);
+                        screen.draw_text(x + 2, ry, k, menu.muted, Some(row_bg), 0, (avail_w - 4).max(1) as usize);
                     }
                     if !v.is_empty() {
-                        screen.draw_right(x + 2, ry, value_w.max(1), v, *v_fg, Some(row_bg), ATTR_BOLD);
+                        let ink = if screen.minimal && *v_fg == MENU.ink { SKY } else { *v_fg };
+                        screen.draw_right(x + 2, ry, value_w.max(1), v, ink, Some(row_bg), ATTR_BOLD);
                     }
                 } else {
                     if i % 2 != 0 {
@@ -2571,7 +4190,7 @@ fn render_stats_crate_grid(
     is_upg: bool,
 ) {
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
-    let bg = 0x120e0b;
+    let bg = if screen.minimal { THEME.bg_panel } else { 0x120e0b };
     let mode = if is_upg { "upgrades" } else { "achievs" };
 
     let mut cur_y = y;
@@ -2635,9 +4254,7 @@ fn render_stats_crate_grid(
             })
             .collect()
     } else {
-        let mut all: Vec<usize> = (0..ACHIEVEMENTS.len()).collect();
-        all.sort_by(|&a, &b| ACHIEVEMENTS[a].order.partial_cmp(&ACHIEVEMENTS[b].order).unwrap_or(std::cmp::Ordering::Equal));
-        all.into_iter()
+        let mut items: Vec<_> = (0..ACHIEVEMENTS.len())
             .filter(|&id| {
                 let a = &ACHIEVEMENTS[id];
                 let won = g.achievements[id].won;
@@ -2648,7 +4265,16 @@ fn render_stats_crate_grid(
                     _ => a.pool != AchievPool::Shadow && a.pool != AchievPool::Dungeon,
                 }
             })
-            .collect()
+            .collect();
+        // A text list can otherwise open on several screens of identical locked rows.
+        let earned_first = screen.minimal && cur_filter == "all";
+        items.sort_unstable_by(|&a, &b| {
+            let locked = |id: usize| earned_first && !g.achievements[id].won;
+            locked(a).cmp(&locked(b))
+                .then_with(|| ACHIEVEMENTS[a].order.partial_cmp(&ACHIEVEMENTS[b].order).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.cmp(&b))
+        });
+        items
     };
 
     let totals = get_stats_totals(g);
@@ -2677,7 +4303,7 @@ fn render_stats_crate_grid(
     let inspect_h = if h >= 12 { 4 } else { 0 };
     let (crate_w, crate_h) = if screen.minimal {
         let cols = ((w - 2) / 34).max(1);
-        ((w - 2) / cols, 1)
+        (((w - 2) / cols).max(1), 1)
     } else {
         crate_size(screen)
     };
@@ -2750,12 +4376,17 @@ fn render_stats_crate_grid(
             let revealed = owned || is_upg || ACHIEVEMENTS[id].name == "Here you go";
             if screen.minimal {
                 let bg = if hover || is_selected { THEME.bg_hover } else if r % 2 == 0 { THEME.bg_panel_alt } else { THEME.bg_panel };
-                let mark = if owned { "[+]" } else { "[ ]" };
-                let fg = if owned { THEME.green } else { THEME.text_muted };
+                let mark = if owned { '◆' } else { '◇' };
+                let fg = if !owned { THEME.text_muted } else if is_shadow { THEME.purple } else { MINT };
                 screen.fill_rect(cx, ry, crate_w, 1, ' ', fg, Some(bg), 0);
-                screen.draw_text(cx, ry, mark, fg, None, ATTR_BOLD, 3);
-                let name = if is_upg { UPGRADES[id].name } else if revealed { ACHIEVEMENTS[id].name } else { "???" };
-                screen.draw_text(cx + 4, ry, name, THEME.text, None, 0, (crate_w - 5) as usize);
+                screen.set_cell(cx, ry, mark, fg, None, ATTR_BOLD);
+                let room = (crate_w - 3).max(0);
+                if revealed {
+                    let name = if is_upg { UPGRADES[id].name } else { ACHIEVEMENTS[id].name };
+                    screen.draw_text(cx + 2, ry, name, THEME.text, None, 0, room as usize);
+                } else {
+                    pair(screen, cx + 2, ry, room, "Locked", &format!("#{id:03}"), THEME.text_muted);
+                }
             } else if g.prefs.crates {
                 // REAL `upgradeFrame.png` 60x60 golden / purple-shadow crate (`style.css:2217-2258`)
                 crate_box_real(screen, sprites, cx, ry, crate_w, crate_h, owned, hover || is_selected, is_shadow);
@@ -2990,19 +4621,24 @@ fn render_info_menu(
     if !screen.minimal && screen.pixels.is_some() {
         screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, y, w, h, 0, 0, 0.0, Some("shadedBorders.png"));
     }
+    let info_title = if screen.minimal {
+        format!("Info · v{}", g.version)
+    } else {
+        "Info".to_string()
+    };
     banner(
         screen,
         state,
         x,
         y,
         w,
-        &format!("Info · v{}", g.version),
+        &info_title,
         "closeInfoMenu",
         Some(HitAction::ShowMenu(String::new())),
         18,
     );
-    let list_y = y + 3;
-    let list_h = (h - 3).max(1) as usize;
+    let list_y = y + if screen.minimal { 3 } else { 2 };
+    let list_h = (y + h - list_y).max(1) as usize;
     let avail_w = (w - 5).max(4).min(w.max(4)) as usize;
 
     if state.info_cache.as_ref().map(|c| c.width) != Some(avail_w) {
@@ -3026,19 +4662,21 @@ fn render_info_menu(
     });
     screen.add_hit(scroll_hit);
 
-    let active = if start == max_scroll && max_scroll > 0 {
-        "end"
-    } else if start >= history_idx && history_idx > 0 {
-        "updates"
-    } else {
-        "about"
-    };
-    let choices = [
-        TabChoice { id: "about", label: "About", short: "About", action: HitAction::InfoJump(0) },
-        TabChoice { id: "updates", label: "Updates", short: "Updates", action: HitAction::InfoJump(history_idx) },
-        TabChoice { id: "end", label: "Oldest", short: "Oldest", action: HitAction::InfoJump(max_scroll) },
-    ];
-    tabs(screen, state, x, y + 2, w, &choices, active, "infoSection-", false);
+    if screen.minimal {
+        let active = if start == max_scroll && max_scroll > 0 {
+            "end"
+        } else if start >= history_idx && history_idx > 0 {
+            "updates"
+        } else {
+            "about"
+        };
+        let choices = [
+            TabChoice { id: "about", label: "About", short: "About", action: HitAction::InfoJump(0) },
+            TabChoice { id: "updates", label: "Updates", short: "Updates", action: HitAction::InfoJump(history_idx) },
+            TabChoice { id: "end", label: "Oldest", short: "Oldest", action: HitAction::InfoJump(max_scroll) },
+        ];
+        tabs(screen, state, x, y + 2, w, &choices, active, "infoSection-", false);
+    }
 
     let cache = state.info_cache.as_ref().unwrap();
     for i in 0..list_h {
@@ -3050,14 +4688,26 @@ fn render_info_menu(
             InfoRow::Heading(heading) => {
                 if is_update_date_heading(heading) {
                     let is_small = UPDATE_LOG.contains(&format!("update small\"><div class=\"title\">{heading}"));
-                    section(screen, x, list_y + i as i32, w - 1, heading, Some(if is_small { 0xcccccc } else { 0x6699cc }));
+                    if screen.minimal {
+                        section(screen, x, list_y + i as i32, w - 1, heading, Some(if is_small { 0xcccccc } else { 0x6699cc }));
+                    } else {
+                        // Real `.update .title` (`style.css:207-216`): left-aligned Merriweather in `#69c` (or `#fff` small)
+                        subsection_title_colored(
+                            screen,
+                            x,
+                            list_y + i as i32,
+                            w - 1,
+                            heading,
+                            Some(if is_small { 0xcccccc } else { 0x6699cc }),
+                        );
+                    }
                 } else {
                     subsection_title(screen, x, list_y + i as i32, w - 1, heading);
                 }
             }
             InfoRow::Rich(rl) => {
                 let row_bg = if !screen.minimal && screen.pixels.is_some() { None } else { Some(bg) };
-                draw_rich_lines(screen, std::slice::from_ref(rl), x + 2, list_y + i as i32, avail_w as i32, 1, row_bg, 0);
+                draw_menu_rich_line(screen, rl, x + 2, list_y + i as i32, avail_w as i32, row_bg);
             }
         }
     }

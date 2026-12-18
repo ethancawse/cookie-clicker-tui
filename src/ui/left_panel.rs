@@ -18,6 +18,7 @@ use crate::ui::menu_style::{
     button, caption, crate_box_real, crate_icon_size, crate_size, dialog_framed, label_left,
     over, ButtonOpts,
 };
+use crate::ui::minimal::{amount, meter, pair, BAND, BRASS, CORAL, MINT, SKY};
 use crate::ui::state::{PanelRect, UiState};
 
 #[allow(clippy::too_many_arguments)]
@@ -398,9 +399,12 @@ fn render_minimal_buffs(screen: &mut ScreenBuffer, state: &UiState, g: &GameStat
             }
             screen.draw_centered(x, row, w, &format!("+{count} more effects"), THEME.cyan, None, 0);
         } else {
-            let name_w = (w as usize).saturating_sub(time.len() + 1).max(1);
-            let fg = if harmful_buff(buff) { THEME.red } else { THEME.gold };
-            screen.draw_text(x, row, buff_name(buff), fg, None, 0, name_w);
+            let fg = if harmful_buff(buff) { CORAL } else { MINT };
+            let remaining = buff.time / buff.max_time.max(1.0);
+            let name_w = (w - time.len() as i32 - 1).max(0);
+            let bar = (name_w - display_width(buff_name(buff)) as i32 - 2).clamp(0, 8);
+            let used = screen.draw_text(x, row, buff_name(buff), fg, None, ATTR_BOLD, name_w as usize);
+            if bar >= 3 { meter(screen, x + used as i32 + 1, row, bar, remaining, fg); }
             screen.draw_right(x, row, w, &time, THEME.text, None, 0);
         }
         hit.tooltip = Some(TooltipSource::Static(details));
@@ -409,62 +413,96 @@ fn render_minimal_buffs(screen: &mut ScreenBuffer, state: &UiState, g: &GameStat
     }
 }
 
-// Keep the magnitude visible even when the user's number format exceeds the column.
-fn compact_amount(g: &GameState, value: f64, decimals: usize, width: i32) -> String {
-    let text = fmt(g, value, decimals);
-    if text.len() > width.max(1) as usize { format!("{value:.4e}") } else { text }
+// A stamped biscuit in terminal cells. Each row has two ink samples; no atlas,
+// image protocol or glyph rasterizer is needed, even when the panel resizes.
+fn biscuit_ink(u: i32, v: i32, hot: bool, base: i32) -> i32 {
+    let d = u * u + v * v;
+    if d > 1024 { return base; }
+    if d > 925 { return if u + v > 0 { 0x91512e } else { 0xffdc91 }; }
+    if d > 770 { return if u + v > 0 { 0xb96b35 } else { 0xf4aa51 }; }
+    const CHIPS: [(i32, i32, i32); 10] = [
+        (-9, -19, 18), (10, -17, 12), (21, -5, 15), (-21, -5, 13),
+        (-5, -5, 23), (8, 4, 17), (-16, 11, 20), (-3, 20, 12),
+        (15, 15, 15), (1, -24, 5),
+    ];
+    for (cx, cy, size) in CHIPS {
+        let (dx, dy) = (u - cx, v - cy);
+        if dx * dx + dy * dy <= size {
+            return if dx + dy < -2 { 0x884828 } else { 0x542b24 };
+        }
+    }
+    match u + v {
+        -64..=-18 => if hot { 0xffe5a4 } else { 0xffce7b },
+        -17..=15 => if hot { 0xffc369 } else { 0xefa54e },
+        _ => if hot { 0xf5a545 } else { 0xd88740 },
+    }
+}
+
+fn draw_biscuit(screen: &mut ScreenBuffer, g: &GameState, area: PanelRect, hot: bool, pressed: bool) {
+    let PanelRect { x, y, w, h } = area;
+    let diameter = ((h as f64 / screen.cell_aspect()).round() as i32).min(w);
+    let inset = i32::from(pressed && h >= 6);
+    let cols = diameter - inset * 2;
+    let rows = h - inset;
+    let left = x + (w - cols) / 2;
+    let top = y + inset;
+    for row in 0..rows {
+        let v = (4 * row + 1 - 2 * rows) * 16 / rows;
+        let v2 = (4 * row + 3 - 2 * rows) * 16 / rows;
+        for col in 0..cols {
+            let u = (2 * col + 1 - cols) * 32 / cols;
+            let upper = biscuit_ink(u, v, hot, THEME.bg_deep);
+            let lower = biscuit_ink(u, v2, hot, THEME.bg_deep);
+            if upper != THEME.bg_deep || lower != THEME.bg_deep {
+                screen.set_cell(left + col, top + row, '▀', upper, Some(lower), 0);
+            }
+        }
+    }
+    if w - cols < 4 { return; }
+    let cursors = if g.prefs.cursors { g.buildings[0].amount as usize } else { 0 };
+    let phase = if g.prefs.fancy { (g.t / 18) as usize } else { 0 };
+    // Dots of flour turn into inward-facing cursor marks as the bakery grows.
+    for i in 0..(h / 2).min(5) {
+        for side in 0..2 {
+            let k = (i * 2 + side) as usize;
+            let dx = if i == 0 || i * 2 + 3 >= h { 1 } else { 0 };
+            let sx = if side == 0 { left - 2 + dx } else { left + cols + 1 - dx };
+            let sy = y + i * 2 + side;
+            let (ch, ink) = if k < cursors {
+                (if side == 0 { '›' } else { '‹' }, if (k + phase) % 5 == 0 { THEME.text } else { SKY })
+            } else if (k + phase) % 5 == 0 || pressed {
+                ('+', BRASS)
+            } else {
+                ('·', THEME.border_bright)
+            };
+            screen.set_cell(sx, sy, ch, ink, None, ATTR_BOLD);
+        }
+    }
 }
 
 fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameState, rect: PanelRect, now: f64) {
-    let x = rect.x + i32::from(rect.w > 2);
-    let w = (rect.w - if rect.w > 2 { 2 } else { 0 }).max(1);
-    let y = rect.y;
-    let bottom = y + rect.h;
-    let full_title = bakery_title(g);
-    let title_disp = truncate_text(&full_title, w.max(1) as usize);
-    let hover = over(state, x, y, w, 1);
-    let bg = if hover { THEME.bg_hover } else { THEME.bg_panel };
-    screen.fill_rect(x, y, w, 1, ' ', THEME.text, Some(bg), 0);
-    screen.draw_centered(x, y, w, &title_disp, THEME.gold, None, ATTR_BOLD);
-    add_bakery_hit(screen, g, x, y, w);
+    let pad = i32::from(rect.w >= 12);
+    let (x, y, w, h) = (rect.x + pad, rect.y, (rect.w - pad * 2).max(1), rect.h);
+    let bottom = y + h;
+    let hover = over(state, rect.x, y, rect.w, 1);
+    let bg = if hover { THEME.bg_hover } else { BAND };
+    screen.fill_rect(rect.x, y, rect.w, 1, ' ', BRASS, Some(bg), 0);
+    screen.draw_centered(x, y, w, &bakery_title(g), BRASS, None, ATTR_BOLD);
+    add_bakery_hit(screen, g, rect.x, y, rect.w);
 
-    let counter_y = y + if rect.h >= 22 { 2 } else { 1 };
+    let counter_y = y + if h >= 22 { 2 } else { 1 };
     let unit = if g.cookies == 1.0 { "cookie" } else { "cookies" };
-    let value = compact_amount(g, g.cookies, 0, (w - unit.len() as i32 - 1).max(4));
-    let cps = compact_amount(g, g.cookies_ps * (1.0 - g.cps_sucked), 1, (w - 5).max(4));
-    let rate_color = if g.cps_sucked > 0.0 { THEME.red } else { THEME.cyan };
-    screen.draw_centered(x, counter_y, w, &format!("{value} {unit}"), THEME.text, None, ATTR_BOLD);
-    screen.draw_centered(x, counter_y + 1, w, &format!("CpS: {cps}"), rate_color, None, 0);
+    let value = amount(g, g.cookies, 0, (w - unit.len() as i32 - 1).max(7));
+    let count = if value.len() + unit.len() < w as usize { format!("{value} {unit}") } else { value };
+    let cps = amount(g, g.cookies_ps * (1.0 - g.cps_sucked), 1, (w - 4).max(5));
+    let rate_color = if g.cps_sucked > 0.0 { CORAL } else { SKY };
+    screen.draw_centered(x, counter_y, w, &count, THEME.text_bright, None, ATTR_BOLD);
+    screen.draw_centered(x, counter_y + 1, w, &format!("{cps} CpS"), rate_color, None, 0);
 
-    let bake_y = (y + rect.h / 4).max(counter_y + 2);
-    let hover = over(state, x, bake_y, w, 3);
-    let pressed = hover && state.mouse.down || now - state.last_cookie_click_ms < 180.0;
-    let bg = if hover { THEME.bg_hover } else { THEME.bg_panel_alt };
-    let fg = if pressed { THEME.green } else if hover { THEME.cyan } else { THEME.gold };
-    screen.fill_rect(x, bake_y, w, 3, ' ', THEME.text, Some(bg), 0);
-    screen.draw_centered(x, bake_y, w, "[ Bake cookie ]", fg, None, ATTR_BOLD);
-    screen.draw_centered(x, bake_y + 1, w, "Click or press Space", THEME.text, None, 0);
-    if let Some(click) = state.click_particles.last() {
-        screen.draw_centered(x, bake_y + 2, w, &click.text, THEME.green, None, ATTR_BOLD);
-    } else {
-        let gain = compact_amount(g, g.computed_mouse_cps, 1, (w - 11).max(4));
-        screen.draw_centered(x, bake_y + 2, w, &format!("+{gain} per click"), THEME.text_muted, None, 0);
-    }
-    add_cookie_hit(screen, x, bake_y, w, 3);
-
-    let milk = get_milk_visual(g);
-    let percent = format!("{:.0}%", g.milk_progress * 100.0);
-    if bottom - 3 > bake_y + 2 {
-        screen.draw_text(x, bottom - 3, milk.name, THEME.text, None, 0, (w as usize).saturating_sub(percent.len()).max(1));
-        screen.draw_right(x, bottom - 3, w, &percent, THEME.cyan, None, 0);
-    }
-    if bottom - 2 > bake_y + 2 {
-        screen.draw_text(x, bottom - 2, "Cursors", THEME.text, None, 0, w as usize);
-        screen.draw_right(x, bottom - 2, w, &g.buildings[0].amount.to_string(), THEME.text, None, 0);
-    }
-
-    let mut end = (bottom - 3).max(bake_y + 3);
-    if !g.special_tabs.is_empty() && end > bake_y + 3 {
+    // Pack persistent controls from the bottom up before sizing the click target.
+    let start = (counter_y + 2).min((bottom - 2).max(y));
+    let mut end = (bottom - 3).max(start + 1);
+    if !g.special_tabs.is_empty() && end > start + 1 {
         end -= 1;
         let n = g.special_tabs.len() as i32;
         for (i, tab) in g.special_tabs.iter().enumerate() {
@@ -476,8 +514,8 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
                 format!("Santa L{}", g.santa_level)
             };
             let hover = over(state, left, end, width, 1);
-            let bg = if hover { THEME.bg_hover } else { THEME.bg_panel_alt };
-            let fg = if g.special_tab == *tab { THEME.gold } else { THEME.cyan };
+            let bg = if hover { THEME.bg_hover } else { BAND };
+            let fg = if g.special_tab == *tab { BRASS } else { SKY };
             screen.fill_rect(left, end, width, 1, ' ', fg, Some(bg), 0);
             screen.draw_centered(left, end, width, &label, fg, None, ATTR_BOLD);
             add_tab_hit(screen, g, tab, PanelRect { x: left, y: end, w: width, h: 1 });
@@ -489,7 +527,7 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
         // Fixed slots keep the next wrinkler from moving under a repeated click.
         let cols = (w / 3).max(1);
         let needed = 1 + (g.wrinklers.len() as i32 + cols - 1) / cols;
-        if end - needed >= bake_y + 3 {
+        if end - needed > start {
             end -= needed;
             screen.draw_text(x, end, &format!("Wrinklers: {count}"), THEME.text_muted, None, 0, w as usize);
             for wr in g.wrinklers.iter().filter(|wr| wr.phase != 0) {
@@ -504,8 +542,57 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
             }
         }
     }
-    let start = bake_y + if rect.h >= 22 { 4 } else { 3 };
-    render_minimal_buffs(screen, state, g, PanelRect { x, y: start, w, h: end - start });
+    let effects = (g.buffs.values().filter(|b| b.visible).count() as i32).min((end - start - 3).max(0));
+    let room = end - start - effects;
+    let captions = if room >= 2 { 2 } else { 1 };
+    let margin = i32::from(room >= 9) * 2;
+    let art_h = (room - captions - margin).min(((w - 4) as f64 * screen.cell_aspect()).round() as i32).min(15);
+    let art_h = if art_h >= 3 { art_h } else { 0 };
+    let bake_y = start + (room - captions - art_h) / 2;
+    let hover = over(state, x, bake_y, w, art_h + captions);
+    let pressed = (hover && state.mouse.down) || now - state.last_cookie_click_ms < 150.0;
+    if art_h > 0 {
+        draw_biscuit(screen, g, PanelRect { x, y: bake_y, w, h: art_h }, hover, pressed);
+    }
+    let label = if w >= 16 { "Bake  [Space]" } else if w >= 10 { "Bake Space" } else { "Bake" };
+    let bw = w.min(label.len() as i32 + 4);
+    let bx = x + (w - bw) / 2;
+    let by = bake_y + art_h;
+    let bg = if pressed { MINT } else if hover { 0xffdf9b } else { BRASS };
+    screen.fill_rect(bx, by, bw, 1, ' ', THEME.bg_deep, Some(bg), 0);
+    screen.draw_centered(bx, by, bw, label, THEME.bg_deep, None, ATTR_BOLD);
+    if captions == 2 {
+        if let Some(click) = state.click_particles.last() {
+            screen.draw_centered(x, by + 1, w, &click.text, MINT, None, ATTR_BOLD);
+        } else {
+            let suffix = if w >= 16 { " per click" } else { "/tap" };
+            let gain = amount(g, g.computed_mouse_cps, 1, w - suffix.len() as i32 - 1);
+            screen.draw_centered(x, by + 1, w, &format!("+{gain}{suffix}"), THEME.text_muted, None, 0);
+        }
+    }
+    add_cookie_hit(screen, x, bake_y, w, art_h + captions);
+    render_minimal_buffs(screen, state, g, PanelRect { x, y: end - effects, w, h: effects });
+
+    let milk = get_milk_visual(g);
+    let ink = lerp_color(milk.color, THEME.text_bright, 0.38);
+    if bottom - 3 >= end {
+        let fy = bottom - 3;
+        if g.prefs.milk && g.milk_progress > 0.0 {
+            let tint = lerp_color(THEME.bg_deep, milk.color, 0.16);
+            screen.fill_rect(rect.x, fy, rect.w, 2, ' ', ink, Some(tint), 0);
+            if effects == 0 && count == 0 && g.special_tabs.is_empty() && fy > by + captions {
+                let phase = if g.prefs.fancy { (g.t / 12) as i32 } else { 0 };
+                for i in 0..rect.w {
+                    let ch = if (i + phase) % 8 < 4 { '▄' } else { ' ' };
+                    screen.set_cell(rect.x + i, fy - 1, ch, tint, None, 0);
+                }
+            }
+        }
+        pair(screen, x, fy, w, milk.name, &format!("{:.0}%", g.milk_progress * 100.0), ink);
+    }
+    if bottom - 2 >= end {
+        pair(screen, x, bottom - 2, w, "Cursors", &g.buildings[0].amount.to_string(), SKY);
+    }
 }
 
 fn pad_million_cookies(mut s: String, cookies: f64, raw_format: bool) -> String {
@@ -628,10 +715,6 @@ fn render_full_bakery(
     let milk_vis = get_milk_visual(g);
     let good_buff = g.buffs.values().any(|b| b.aura == 1);
     let bad_buff = !good_buff && g.buffs.values().any(|b| b.aura == 2);
-    let has_cps_buff = g.buffs.values().any(|b| b.mult_cps.is_some_and(|m| m > 1.0));
-    let has_cps_debuff = g.buffs.values().any(|b| b.mult_cps.is_some_and(|m| m < 1.0));
-    let has_click_frenzy =
-        g.has_buff("Click frenzy").is_some() || g.has_buff("Dragonflight").is_some();
     let intro = if g.reincarnate_timer > 0 && g.reincarnate_duration > 0 {
         g.reincarnate_timer as f64 / g.reincarnate_duration as f64
     } else {
@@ -769,8 +852,16 @@ fn render_full_bakery(
                 );
             }
 
-            // Ambient falling z=0 cookies / Business Day falling dollars (`main.js:5976, 15371, 16307`)
+            // Ambient falling z=0 cookies / Business Day falling dollars (`main.js:5921-5990, 16307`).
+            // Use full `splitmix64` avalanche mixing so consecutive `spawn_t` ticks disperse uniformly
+            // across the full panel width instead of stepping in a diagonal line!
             if g.cookies_ps > 0.0 && w > 4 && h > 4 {
+                let splitmix64 = |mut z: u64| -> u64 {
+                    z = z.wrapping_add(0x9e3779b97f4a7c15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    z ^ (z >> 31)
+                };
                 let interval = (g.fps / g.cookies_ps.min(10.0)).ceil().max(3.0) as u64;
                 let life_ticks = 60u64;
                 let first_spawn = g.t.saturating_sub(life_ticks);
@@ -780,23 +871,35 @@ fn render_full_bakery(
                 }
                 let is_fools = g.season == "fools";
                 let is_orteil = g.bakery_name.eq_ignore_ascii_case("ortiel");
-                let icon_pos = if is_orteil { [17usize, 5] } else { [10, 0] };
+                // Collect `[10, 0]` + owned `Pool::Cookie` upgrade icons (`main.js:5979-5985`)
+                let mut cookie_icons: Vec<[u16; 2]> = Vec::new();
+                if !is_fools && !is_orteil {
+                    cookie_icons.push([10, 0]);
+                    for (uid, upg) in g.upgrades.iter().enumerate() {
+                        if upg.bought && cookie_engine::data::UPGRADES[uid].pool == cookie_engine::data::Pool::Cookie {
+                            cookie_icons.push(cookie_engine::data::UPGRADES[uid].icon);
+                        }
+                    }
+                }
                 while spawn_t <= g.t {
                     let age = (g.t - spawn_t) as f64;
                     let opacity = (1.0 - age / life_ticks as f64).clamp(0.0, 1.0);
                     if opacity > 0.04 {
-                        let hash = spawn_t.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                        let frac_x = ((hash >> 32) as f64) / (u32::MAX as f64);
-                        let px = x as f64 + 1.0 + frac_x * ((w - 2).max(1) as f64);
-                        let py = y as f64 - 1.5 + (0.125 * age * age) / ch * 2.5;
+                        let h1 = splitmix64(spawn_t);
+                        let h2 = splitmix64(spawn_t ^ 0x517cc1b727220a95);
+                        let frac_x = ((h1 >> 11) as f64) / ((1u64 << 53) as f64);
+                        let accel = 0.20 + 0.10 * (((h2 >> 11) as f64) / ((1u64 << 53) as f64));
+                        let px = x as f64 + frac_x * (w as f64);
+                        // `main.js:5928, 5962`: starts at `y = -64px`, `yd += 0.2..0.3` per tick.
+                        let py = y as f64 + (-32.0 + 0.5 * accel * age * age) / ch;
                         if py < (y + h) as f64 {
                             let sz_h = (48.0 / ch).clamp(1.2, 2.6);
                             let sz_w = sz_h * (ch / cw);
-                            let rot = (((hash >> 16) & 0xff) as f64 / 255.0) * std::f64::consts::TAU;
+                            let rot = (((h2 & 0xffff) as f64) / 65535.0) * std::f64::consts::TAU;
                             let sp = if is_fools {
                                 sprites.get_rotated_sprite(
                                     "smallDollars.png",
-                                    ((hash >> 8) as usize % 8) * 64,
+                                    ((h1 & 7) as usize) * 64,
                                     0,
                                     64,
                                     64,
@@ -805,10 +908,15 @@ fn render_full_bakery(
                                     rot,
                                 )
                             } else {
+                                let icon_pos = if is_orteil || (h1 % 10_000 == 0) {
+                                    [17u16, 5]
+                                } else {
+                                    cookie_icons[(h2 as usize) % cookie_icons.len()]
+                                };
                                 sprites.get_rotated_sprite(
                                     "icons.png",
-                                    icon_pos[0] * 48,
-                                    icon_pos[1] * 48,
+                                    icon_pos[0] as usize * 48,
+                                    icon_pos[1] as usize * 48,
                                     48,
                                     48,
                                     sz_w,
@@ -1142,21 +1250,18 @@ fn render_full_bakery(
         };
         let r_pos = (id_f / max_w) * std::f64::consts::TAU + r_bob1;
         let r_rot = r_pos + r_bob2 + hurt_wobble;
-        let wr_h_f = (resting / ch * 0.56).clamp(2.2, 5.6);
-        let wr_w_f = (wr_h_f * (ch / cw) * 0.50).max(2.0);
-        // `main.js:14407`: `d = 128 * (2 - close)` is mouth position on rim; center is 0.42*H outward.
+        // REAL Wrinkler dimensions (`main.js:14563-14580`): `100x200` relative to `256px` Big Cookie!
+        let wr_scale = resting / 256.0;
+        let sw_px = 100.0 + if g.prefs.fancy { 2.0 * (t_f * 0.2 + id_f * 3.0).sin() } else { 0.0 };
+        let sh_px = 200.0 + if g.prefs.fancy { 5.0 * (t_f * 0.2 - 2.0 + id_f * 3.0).sin() } else { 0.0 };
+        let wr_h_f = ((sh_px * wr_scale / ch).max(2.2) * 10.0).round() / 10.0;
+        let wr_w_f = ((sw_px * wr_scale / cw).max(2.0) * 10.0).round() / 10.0;
+        // `main.js:14407, 14580`: `d = 128 * (2 - close)` is mouth position on rim, drawn at `y = -10` -> center is `90/200 = 0.45 * H` outward.
         let d_px = (resting * 0.5) * (2.0 - wr.close) + d_bob;
         let mouth_x = cookie_cx + r_pos.sin() * d_px / cw;
         let mouth_y = cookie_cy + r_pos.cos() * d_px / ch;
-        let wcx = mouth_x + r_rot.sin() * (0.42 * wr_h_f * (ch / cw));
-        let wcy = mouth_y + r_rot.cos() * (0.42 * wr_h_f);
-        let wx_f = wcx - wr_w_f * 0.5;
-        let wy_f = wcy - wr_h_f * 0.5;
-        let wx = wx_f.round() as i32;
-        let wy = wy_f.round() as i32;
-        let wr_w = wr_w_f.ceil().max(2.0) as i32;
-        let wr_h = wr_h_f.ceil().max(2.0) as i32;
-
+        let wcx = mouth_x + r_rot.sin() * (0.45 * wr_h_f * (ch / cw));
+        let wcy = mouth_y + r_rot.cos() * (0.45 * wr_h_f);
         let is_shiny = wr.kind == 1;
         let w_file = if is_shiny {
             "shinyWrinkler.png"
@@ -1165,14 +1270,25 @@ fn render_full_bakery(
         } else {
             "wrinkler.png"
         };
+        let rot_rad = -r_rot;
+        let wr_alpha = wr.close.clamp(0.0, 1.0);
+        let aspect = screen.cell_aspect();
+        let ac = rot_rad.cos().abs();
+        let as_ = rot_rad.sin().abs();
+        let box_w = wr_w_f * ac + (wr_h_f / aspect) * as_;
+        let box_h = (wr_w_f * aspect) * as_ + wr_h_f * ac;
+        let bx_f = wcx - box_w * 0.5;
+        let by_f = wcy - box_h * 0.5;
+        let wx = bx_f.round() as i32;
+        let wy = by_f.round() as i32;
+        let wr_w = box_w.ceil().max(2.0) as i32;
+        let wr_h = box_h.ceil().max(2.0) as i32;
         let w_hover = mouse.x >= wx && mouse.x < wx + wr_w && mouse.y >= wy && mouse.y < wy + wr_h;
         if w_hover {
             hovered_wrinkler = Some((wr.sucked, wcx, wcy));
         }
-        let rot_rad = -r_rot;
-        let wr_alpha = wr.close.clamp(0.0, 1.0);
         if pixel_mode && g.prefs.fancy {
-            if let Some(sh_sp) = sprites.get_rotated_sprite(
+            if let Some((sh_sp, sw_b, sh_b)) = sprites.get_rotated_sprite_fit(
                 "wrinklerShadow.png",
                 0,
                 0,
@@ -1180,12 +1296,13 @@ fn render_full_bakery(
                 0,
                 wr_w_f,
                 wr_h_f,
+                aspect,
                 rot_rad,
             ) {
                 screen.blit_sprite(
                     &sh_sp,
-                    wx_f,
-                    wy_f + (0.12 * wr_h_f).max(0.25),
+                    wcx - sw_b * 0.5,
+                    wcy - sh_b * 0.5 + (0.15 * wr_h_f).max(0.25),
                     &BlitOpts {
                         alpha_scale: 0.55 * wr_alpha,
                         ..Default::default()
@@ -1193,7 +1310,11 @@ fn render_full_bakery(
                 );
             }
         }
-        if let Some(wr_sp) = sprites.get_rotated_sprite(w_file, 0, 0, 100, 200, wr_w_f, wr_h_f, rot_rad) {
+        if let Some((wr_sp, sw_b, sh_b)) = sprites.get_rotated_sprite_fit(
+            w_file, 0, 0, 100, 200, wr_w_f, wr_h_f, aspect, rot_rad,
+        ) {
+            let draw_x = wcx - sw_b * 0.5;
+            let draw_y = wcy - sh_b * 0.5;
             let opts = BlitOpts {
                 brightness: if w_hover { 1.25 } else { 1.0 },
                 alpha_scale: wr_alpha,
@@ -1204,15 +1325,17 @@ fn render_full_bakery(
                 },
                 ..Default::default()
             };
-            screen.blit_sprite(&wr_sp, wx_f, wy_f, &opts);
+            screen.blit_sprite(&wr_sp, draw_x, draw_y, &opts);
             if pixel_mode && g.prefs.not_scary {
                 let blink = (t_f * 0.003 + id_f * 11.0 + 137.0 + (t_f * 0.017 + id_f * 13.0).sin()).sin() > 0.9997;
                 let eye_file = if blink { "wrinklerBlink.png" } else { "wrinklerGooglies.png" };
-                if let Some(eye_sp) = sprites.get_rotated_sprite(eye_file, 0, 0, 100, 200, wr_w_f, wr_h_f, rot_rad) {
+                if let Some((eye_sp, ew_b, eh_b)) = sprites.get_rotated_sprite_fit(
+                    eye_file, 0, 0, 100, 200, wr_w_f, wr_h_f, aspect, rot_rad,
+                ) {
                     screen.blit_sprite(
                         &eye_sp,
-                        wx_f,
-                        wy_f,
+                        wcx - ew_b * 0.5,
+                        wcy - eh_b * 0.5,
                         &BlitOpts {
                             alpha_scale: wr_alpha,
                             ..Default::default()
@@ -1415,18 +1538,9 @@ fn render_full_bakery(
     } else {
         format!("{cps}/s")
     };
-    let mut cps_color = 0xffffff;
-    if g.cps_sucked > 0.0 {
-        cps_color = 0xff3333;
-    }
-    if has_cps_buff {
-        cps_color = 0xffe484;
-    } else if has_cps_debuff {
-        cps_color = 0xff5555;
-    }
-    if has_click_frenzy {
-        cps_color = 0x66ddff;
-    }
+    // REAL `#cookiesPerSecond` (`main.js:16679`, `style.css:1327-1334`):
+    // always white `#fff`, turning `#f00` ONLY when `cpsSucked > 0` (`class="wrinkled"`).
+    let cps_color = if g.cps_sucked > 0.0 { 0xff0000 } else { 0xffffff };
 
     if pixel_mode {
         let band_h = (counter_end - counter_y).max(1);
@@ -2007,7 +2121,7 @@ fn render_special_popup(
             let can_afford = g.cookies >= cost;
             let price = if minimal {
                 screen.draw_text(body_x, body_y - 1, "Sacrifice:", THEME.text_muted, None, 0, body_w as usize);
-                format!("{} cookies", compact_amount(g, cost, 0, body_w - 8))
+                format!("{} cookies", amount(g, cost, 0, body_w - 8))
             } else {
                 format!("Sacrifice: {} cookies", fmt(g, cost, 0))
             };

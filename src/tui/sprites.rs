@@ -46,6 +46,17 @@ pub enum SpriteSource {
         cells_h: f64,
         angle_rad: f64,
     },
+    /// Quantized rotated region expanded to its full rotated bounding box (unclipped wrinklers, reindeer)
+    RotatedFit {
+        img: Arc<DecodedImage>,
+        sx: usize,
+        sy: usize,
+        sw: usize,
+        sh: usize,
+        cells_w: f64,
+        cells_h: f64,
+        angle_rad: f64,
+    },
 }
 
 #[derive(Clone)]
@@ -97,6 +108,24 @@ impl Sprite {
                 let dw = (cells_w * cw as f64).round().max(1.0) as usize;
                 let dh = (cells_h * ch as f64).round().max(1.0) as usize;
                 Arc::new(rotate_region(img, *sx, *sy, *sw, *sh, dw, dh, *angle_rad))
+            }
+            SpriteSource::RotatedFit {
+                img,
+                sx,
+                sy,
+                sw,
+                sh,
+                cells_w,
+                cells_h,
+                angle_rad,
+            } => {
+                let uw = (cells_w * cw as f64).max(1.0);
+                let uh = (cells_h * ch as f64).max(1.0);
+                let ac = angle_rad.cos().abs();
+                let as_ = angle_rad.sin().abs();
+                let dw = (uw * ac + uh * as_).ceil().max(1.0) as usize;
+                let dh = (uw * as_ + uh * ac).ceil().max(1.0) as usize;
+                Arc::new(rotate_region_fit(img, *sx, *sy, *sw, *sh, uw, uh, dw, dh, *angle_rad))
             }
         }
     }
@@ -159,6 +188,80 @@ pub fn resample_region(
                 out[out_idx + 1] = (sg / sa).round().clamp(0.0, 255.0) as u8;
                 out[out_idx + 2] = (sb / sa).round().clamp(0.0, 255.0) as u8;
                 out[out_idx + 3] = ((sa / count) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbaBitmap {
+        width: dst_w,
+        height: dst_h,
+        data: out,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rotate_region_fit(
+    img: &DecodedImage,
+    sx: usize,
+    sy: usize,
+    sw: usize,
+    sh: usize,
+    unrot_w: f64,
+    unrot_h: f64,
+    dst_w: usize,
+    dst_h: usize,
+    angle_rad: f64,
+) -> RgbaBitmap {
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 || unrot_w <= 0.0 || unrot_h <= 0.0 {
+        return RgbaBitmap {
+            width: dst_w,
+            height: dst_h,
+            data: out,
+        };
+    }
+    let cos = (-angle_rad).cos();
+    let sin = (-angle_rad).sin();
+    let cx = (dst_w as f64 - 1.0) * 0.5;
+    let cy = (dst_h as f64 - 1.0) * 0.5;
+    let scx = sx as f64 + sw as f64 * 0.5;
+    let scy = sy as f64 + sh as f64 * 0.5;
+    let scale_x = sw as f64 / unrot_w;
+    let scale_y = sh as f64 / unrot_h;
+    let sx_end = (sx + sw) as isize;
+    let sy_end = (sy + sh) as isize;
+
+    for dy in 0..dst_h {
+        for dx in 0..dst_w {
+            let (mut sr, mut sg, mut sb, mut sa) = (0.0, 0.0, 0.0, 0.0);
+            for oy in [-0.25, 0.25] {
+                for ox in [-0.25, 0.25] {
+                    let rx = dx as f64 + ox - cx;
+                    let ry = dy as f64 + oy - cy;
+                    // Rotate in square physical pixel space first, then map to source texels.
+                    let ux = (scx + (rx * cos - ry * sin) * scale_x).floor() as isize;
+                    let uy = (scy + (rx * sin + ry * cos) * scale_y).floor() as isize;
+                    if ux >= sx as isize
+                        && ux < sx_end
+                        && uy >= sy as isize
+                        && uy < sy_end
+                        && (ux as usize) < img.width
+                        && (uy as usize) < img.height
+                    {
+                        let idx = (uy as usize * img.width + ux as usize) * 4;
+                        let al = img.data[idx + 3] as f64 / 255.0;
+                        sr += img.data[idx] as f64 * al;
+                        sg += img.data[idx + 1] as f64 * al;
+                        sb += img.data[idx + 2] as f64 * al;
+                        sa += al;
+                    }
+                }
+            }
+            let out_idx = (dy * dst_w + dx) * 4;
+            if sa > 0.01 {
+                out[out_idx] = (sr / sa).round().clamp(0.0, 255.0) as u8;
+                out[out_idx + 1] = (sg / sa).round().clamp(0.0, 255.0) as u8;
+                out[out_idx + 2] = (sb / sa).round().clamp(0.0, 255.0) as u8;
+                out[out_idx + 3] = ((sa * 0.25) * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -531,6 +634,69 @@ impl SpriteAtlas {
         }
         self.sprites.insert(key, Arc::clone(&sp));
         Some(sp)
+    }
+
+    /// Unclipped rotated sprite expanded to its exact rotated bounding box `(sprite, box_w_cells, box_h_cells)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_rotated_sprite_fit(
+        &mut self,
+        filename: &str,
+        sx: usize,
+        sy: usize,
+        sw: usize,
+        sh: usize,
+        cells_w: f64,
+        cells_h: f64,
+        cell_aspect: f64,
+        angle_rad: f64,
+    ) -> Option<(Arc<Sprite>, f64, f64)> {
+        let steps = 72.0;
+        let tau = std::f64::consts::TAU;
+        let norm = ((angle_rad % tau) + tau) % tau;
+        let step = ((norm / tau) * steps).round() as usize % 72;
+        let snapped = (step as f64 / steps) * tau;
+        let ac = snapped.cos().abs();
+        let as_ = snapped.sin().abs();
+        let ratio = cell_aspect.max(0.25);
+        // Compute rotated bounding box in cell units using physical square pixel proportions.
+        let box_w_cells = cells_w * ac + (cells_h / ratio) * as_;
+        let box_h_cells = (cells_w * ratio) * as_ + cells_h * ac;
+        let key = format!(
+            "rotfit:{filename}:{sx},{sy},{sw},{sh}->{:.2}x{:.2}@{step}",
+            cells_w, cells_h
+        );
+        if let Some(sp) = self.sprites.get(&key) {
+            return Some((Arc::clone(sp), box_w_cells, box_h_cells));
+        }
+        let img = self.load_image(filename)?;
+        let rw = if sw == 0 { img.width } else { sw };
+        let rh = if sh == 0 { img.height } else { sh };
+        let hb_uw = cells_w.max(1.0);
+        let hb_uh = (cells_h * 2.0).max(1.0);
+        let hb_dw = (hb_uw * ac + hb_uh * as_).ceil().max(1.0) as usize;
+        let hb_dh = (hb_uw * as_ + hb_uh * ac).ceil().max(1.0) as usize;
+        let hb = Arc::new(rotate_region_fit(
+            &img, sx, sy, rw, rh, hb_uw, hb_uh, hb_dw, hb_dh, snapped,
+        ));
+        let sp = Arc::new(Sprite {
+            cache_key: key.clone(),
+            half_block: hb,
+            source: SpriteSource::RotatedFit {
+                img,
+                sx,
+                sy,
+                sw: rw,
+                sh: rh,
+                cells_w,
+                cells_h,
+                angle_rad: snapped,
+            },
+        });
+        if self.sprites.len() > 1600 {
+            self.sprites.clear();
+        }
+        self.sprites.insert(key, Arc::clone(&sp));
+        Some((sp, box_w_cells, box_h_cells))
     }
 
     /// Recompose only when the selected features change.

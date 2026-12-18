@@ -20,6 +20,7 @@ use crate::ui::menu_style::{
     button, caption, dialog_framed, hairline, input_well, label_left, over, section, ButtonOpts,
     MENU,
 };
+use crate::ui::minimal::{BRASS, SKY};
 use crate::ui::right_panel::draw_price;
 use crate::ui::state::{PanelRect, UiState};
 
@@ -857,7 +858,7 @@ pub fn render_notifications(
         if parsed.len() > 2 && body.len() == 2 {
             body[1] = truncate_text(&format!("{} ...", body[1].trim_end()), text_w);
         }
-        let box_h = 4;
+        let box_h = if screen.minimal { 1 + body.len() as i32 } else { 4 };
         ty -= box_h;
         if ty < 3 {
             break;
@@ -877,6 +878,9 @@ pub fn render_notifications(
             if hover {
                 screen.paint_rgba_surface(tx, ty, toast_w, box_h, "noteHov", &BlitOpts::default(), |_, _, _, _| [255, 232, 185, 28]);
             }
+        } else if screen.minimal {
+            screen.fill_rect(tx, ty, toast_w, box_h, ' ', THEME.text, Some(toast_bg), 0);
+            screen.draw_v_line(tx, ty, box_h, BRASS, None, '▌');
         } else {
             screen.draw_box(tx, ty, toast_w, box_h, border_col, toast_bg, false, None, MENU.gold);
         }
@@ -942,9 +946,11 @@ pub fn render_notifications(
                 }
             }
         } else {
-            let t = format!(" {} ", truncate_text(&title, (toast_w - 8).max(4) as usize));
-            let fg = if screen.minimal { THEME.gold } else { MENU.gold };
-            screen.draw_text(tx + 2, ty, &t, fg, Some(toast_bg), ATTR_BOLD, (toast_w - 6) as usize);
+            let inset = if screen.minimal { 2 } else { 3 };
+            let fg = if screen.minimal { BRASS } else { MENU.gold };
+            if !screen.minimal { screen.set_cell(tx + 2, ty, ' ', fg, Some(toast_bg), 0); }
+            let used = screen.draw_text(tx + inset, ty, &title, fg, Some(toast_bg), ATTR_BOLD, (toast_w - inset - 5).max(0) as usize);
+            if !screen.minimal { screen.set_cell(tx + inset + used as i32, ty, ' ', fg, Some(toast_bg), 0); }
             for (k, line) in body.iter().enumerate() {
                 screen.draw_overlay_text(
                     text_x as f64,
@@ -994,6 +1000,7 @@ pub fn render_notifications(
         bhit.on_click = Some(HitAction::CloseNote(n.id));
         bhit.tooltip = Some(tip_src);
         screen.add_hit(bhit);
+        if screen.minimal { ty -= 1; }
     }
 }
 
@@ -1669,6 +1676,7 @@ pub fn render_game_prompt(
             ("* Ascend!".into(), 13, THEME.heavenly, HitAction::AscendConfirm),
             ("Cancel".into(), 10, THEME.text_muted, HitAction::ClosePrompt),
         ],
+        "UpdateProgress" => Vec::new(),
         _ => {
             let mut v = Vec::new();
             for (i, opt) in prompt.options.iter().enumerate() {
@@ -2480,10 +2488,10 @@ pub fn render_help_overlay(
         ("B / C / M", "Toggle Buy/Sell · Toggle Store Cards/List · Mute/Unmute SFX"),
         ("1 / 2 / 3 / 4", "Toggle Garden / Stock Market / Pantheon / Grimoire (when Lv.1+)"),
         ("Up/Dn/PgUp/Dn", "Scroll active panel/menu/store (or pan Ascension map)"),
+        ("Left / Right", "Switch panes in a narrow window (under 36 columns)"),
         ("Tab / Esc", "Cycle menu sections or prompt buttons · Close a menu"),
-        ("F6", "Cycle the resolution for Full mode"),
-        ("F7", "Toggle Full / Minimal display"),
-        ("Ctrl+L", "Redraw screen. [ and ] scroll tooltips"),
+        ("F7", "Cycle available display modes (Minimal / Classic / Full)"),
+        ("Ctrl+L", "Force full redraw · [ and ] scroll tooltips"),
         ("Hover X/V/Z", "Shift / Ctrl / both + click without holding keys"),
         ("? / F1 / Q", "Show help · Q saves and quits during play"),
     ];
@@ -2532,7 +2540,7 @@ pub fn render_help_overlay(
         match &rows[idx] {
             HelpRow::Sec(t) => section(screen, bx + 1, ry, (box_w - 2).max(2), t, None),
             HelpRow::Item(k, ln) => {
-                screen.draw_text(bx + 2, ry, k, if screen.minimal { THEME.gold } else { MENU.gold }, None, ATTR_BOLD, 14.min((box_w - 6).max(4) as usize));
+                screen.draw_text(bx + 2, ry, k, if screen.minimal { SKY } else { MENU.gold }, None, ATTR_BOLD, 14.min((box_w - 6).max(4) as usize));
                 let draw_ln = if has_px {
                     if let RichLine::Spans(sps) = ln {
                         RichLine::Spans(
@@ -2983,11 +2991,14 @@ pub fn render_tooltip(
     }
     state.tip_scroll = state.tip_scroll.min(lines.len().saturating_sub(visible));
     let start = state.tip_scroll;
-    let bg = if screen.minimal { THEME.bg_deep } else { 0x130f0b };
+    let bg = if screen.minimal { THEME.bg_tooltip } else { 0x130f0b };
     let has_px = screen.pixels.is_some();
 
     if screen.minimal {
-        screen.draw_box(tx, ty, box_w, box_h, THEME.border_bright, bg, false, None, THEME.gold);
+        screen.draw_box(tx, ty, box_w, box_h, THEME.border_bright, bg, false, None, BRASS);
+        if box_h > 2 && box_w > 2 && start == 0 {
+            screen.fill_rect(tx + 1, ty + 1, box_w - 2, 1, ' ', BRASS, Some(THEME.bg_panel_alt), 0);
+        }
     } else if has_px {
         // REAL `#tooltip.framed` (`style.css:647-751`): `darkNoise.jpg` + `shadedBordersSoft.png` + 9-slice `frameBorder.png`
         screen.draw_framed_box(sprites, tx, ty, box_w, box_h);
@@ -3051,7 +3062,7 @@ pub fn render_tooltip(
 
         if screen.minimal {
             if index == 0 && has_name_class {
-                screen.draw_text(lx, ly, &line_text(&lines[index]), THEME.gold, None, ATTR_BOLD, lw as usize);
+                screen.draw_text(lx, ly, &line_text(&lines[index]), BRASS, None, ATTR_BOLD, lw as usize);
             } else {
                 draw_rich_lines(screen, &lines[index..=index], lx, ly, lw, 1, None, 0);
             }

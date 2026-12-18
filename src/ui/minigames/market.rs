@@ -11,6 +11,8 @@ use crate::ui::helpers::{fmt, fmt_seconds};
 use crate::ui::menu_style::{button, ButtonOpts};
 use crate::ui::state::{PanelRect, UiState};
 
+use super::{BLUE, BRASS, CORAL, MINT};
+
 const COLS: [i32; 18] = [
     0xf4cd67, 0x56dce7, 0x95e270, 0xee868e, 0xb3a3ff, 0xf8a65c, 0x61b8ff, 0xeb85cc, 0xbbcf69,
     0x4bdbad, 0xce8fe6, 0xeed49a, 0x87bbae, 0xed6955, 0x939aff, 0xe6ef8b, 0x8bc3fb, 0xf7b9df,
@@ -43,7 +45,7 @@ fn render_stock_chart(
     // Exact `M.colBases` (`minigameMarket.js:941-944`): 0 = Light (#fff), 1 = Dark (#1f2836)
     let light_chart = m.graph_cols == 0;
     let (bg, line1_col, line2_col, low_col, high_col, highlight_col) = if minimal {
-        (THEME.bg_deep, 0x24435a, 0x355c7d, THEME.red, THEME.green, THEME.text_bright)
+        (THEME.bg_deep, THEME.bg_panel_alt, THEME.border, CORAL, MINT, BRASS)
     } else if light_chart {
         (0xffffff, 0xeeeeee, 0xcccccc, 0xce2549, 0x79c600, 0x000000)
     } else {
@@ -59,8 +61,11 @@ fn render_stock_chart(
         if stocks.is_empty() {
             screen.draw_centered(x, y, w, "All hidden", THEME.text_muted, Some(bg), 0);
         } else if plot_y > y {
-            let title = format!("{sel_sym} ${sel_val:.2}  {} stocks", stocks.len());
-            screen.draw_text(x, y, &title, THEME.cyan, Some(bg), ATTR_BOLD, w as usize);
+            let title = format!("{sel_sym}  ${sel_val:.2}");
+            let count = if w >= 22 { format!("{} stocks", stocks.len()) } else { format!("{} shown", stocks.len()) };
+            screen.draw_text(x, y, &title, BRASS, Some(bg), ATTR_BOLD, w.max(0) as usize);
+            let offset = title.len() as i32 + 1;
+            screen.draw_right(x + offset, y, w - offset, &count, THEME.text_muted, Some(bg), 0);
         }
     } else if has_px {
         // REAL `#bankGraphBox` (`minigameMarket.js:941-989`): solid light `#ffffff` or dark `#1f2836`
@@ -102,8 +107,17 @@ fn render_stock_chart(
         }
     }
     let axis_bg = if has_px { None } else { Some(bg) };
-    screen.draw_text(x + 1, plot_y, &format!("${}", max_v.ceil() as i64), THEME.text_muted, axis_bg, 0, 5);
-    screen.draw_text(x + 1, plot_y + plot_h - 1, "$0", THEME.text_muted, axis_bg, 0, 4);
+    if minimal {
+        screen.draw_v_line(x + 5, plot_y, plot_h, line2_col, axis_bg, '│');
+        for j in 0..cols {
+            if (m.ticks as i64 - j as i64).rem_euclid(10) == 0 {
+                screen.draw_v_line(x + 5 + (cols - j) as i32, plot_y, plot_h, line1_col, axis_bg, '·');
+            }
+        }
+    }
+    let axis_x = x + i32::from(!minimal);
+    screen.draw_text(axis_x, plot_y, &format!("${}", max_v.ceil() as i64), THEME.text_muted, axis_bg, 0, 5);
+    screen.draw_text(axis_x, plot_y + plot_h - 1, "$0", THEME.text_muted, axis_bg, 0, 4);
 
     if let Some(ref p) = screen.pixels {
         let (cw, ch) = (p.cw, p.ch);
@@ -261,18 +275,23 @@ fn render_stock_chart(
         let fallback = [gd.val];
         let vals: &[f64] = if gd.vals.is_empty() { &fallback } else { &gd.vals };
         let count = cols.min(vals.len());
+        let selected = gid == selected_id;
+        let ticker = COLS[gid % COLS.len()];
+        // Recede the other series without losing their ticker or direction colors.
+        let (up, down) = if minimal {
+            let colors = if line_mode { (ticker, ticker) } else { (high_col, low_col) };
+            if selected { colors } else { (lerp_color(colors.0, bg, 0.48), lerp_color(colors.1, bg, 0.48)) }
+        } else if line_mode {
+            (ticker, ticker)
+        } else {
+            (THEME.green, THEME.red)
+        };
         for j in 0..count {
             let old = vals.get(j + 1).copied().unwrap_or(vals[j]);
             let from = level(vals[j]);
             let to = level(old);
             let rising = if minimal { vals[j] >= old } else { from <= to };
-            let color = if line_mode {
-                COLS[gid % COLS.len()]
-            } else if rising {
-                THEME.green
-            } else {
-                THEME.red
-            };
+            let color = if rising { up } else { down };
             let col = cols - 1 - j;
             for py in from.min(to)..=from.max(to) {
                 if minimal {
@@ -287,8 +306,13 @@ fn render_stock_chart(
                     } else {
                         '\\'
                     };
-                    let attr = if gid == selected_id { ATTR_BOLD } else { 0 };
-                    screen.set_cell(x + 6 + col as i32, plot_y + py as i32, glyph, color, Some(bg), attr);
+                    let attr = if selected { ATTR_BOLD } else { 0 };
+                    let px = x + 6 + col as i32;
+                    let py = plot_y + py as i32;
+                    screen.set_cell(px, py, glyph, color, Some(bg), attr);
+                    if selected && j == 0 && py == plot_y + from as i32 {
+                        screen.set_cell(px + 1, py, '●', highlight_col, Some(bg), ATTR_BOLD);
+                    }
                 } else {
                     points[py * cols + col] = color;
                 }
@@ -342,7 +366,8 @@ pub fn render_market(
     state.market_chart_mode = if line_mode { "line".into() } else { "bars".into() };
 
     let tick_sec = (m.seconds_per_tick - m.tick_t / g.fps).ceil().max(0.0);
-    let profit_color = if m.profit >= 0.0 { THEME.green } else { THEME.red };
+    let (positive, negative) = if minimal { (MINT, CORAL) } else { (THEME.green, THEME.red) };
+    let profit_color = if m.profit >= 0.0 { positive } else { negative };
     let profit_str = format!(
         "{}${}",
         if m.profit >= 0.0 { "+" } else { "-" },
@@ -366,7 +391,7 @@ pub fn render_market(
         ButtonOpts {
             id: "marketChartModeBtn".into(),
             z: 20,
-            fg: Some(THEME.cyan),
+            fg: Some(if minimal { BLUE } else { THEME.cyan }),
             on_click: Some(HitAction::MarketChartMode),
             tooltip: Some(TooltipSource::Static(
                 "<div class=\"name\">Chart Display Mode</div><div class=\"line\"></div>Switch between Bars and Line price history chart.".to_string(),
@@ -401,7 +426,7 @@ pub fn render_market(
             ButtonOpts {
                 id: "marketShowAllBtn".into(),
                 z: 20,
-                fg: Some(THEME.amber),
+                fg: Some(if minimal { BRASS } else { THEME.amber }),
                 on_click: Some(HitAction::MarketShowAll),
                 tooltip: Some(TooltipSource::Static(format!(
                     "<div class=\"name\">Show All Stocks</div><div class=\"line\"></div>Unhide all {hidden_count} hidden stock rows."
@@ -410,13 +435,16 @@ pub fn render_market(
             },
         );
     }
-    let title_str = if w < 51 {
-        profit_str
-    } else {
-        format!("Market  {profit_str}  {}", fmt_seconds(tick_sec))
-    };
     let title_w = (if stacked { edge - x - 1 } else { r_edge - x - 2 }).max(1);
-    screen.draw_text(x + 1, cur_y, &title_str, profit_color, if has_px { None } else { Some(header) }, ATTR_BOLD, title_w as usize);
+    if minimal {
+        let detail = if !stacked && (w >= 51 || title_w >= profit_str.len() as i32 + 13) {
+            format!("{profit_str}  {}", fmt_seconds(tick_sec))
+        } else { profit_str };
+        super::minimal_title(screen, rect, x + 1 + title_w, "Market", &detail, profit_color);
+    } else {
+        let title_str = if w < 51 { profit_str } else { format!("Market  {profit_str}  {}", fmt_seconds(tick_sec)) };
+        screen.draw_text(x + 1, cur_y, &title_str, profit_color, if has_px { None } else { Some(header) }, ATTR_BOLD, title_w as usize);
+    }
     if stacked {
         screen.draw_text(x + 1, controls_y, &fmt_seconds(tick_sec), THEME.text_muted, None, 0, (r_edge - x - 2).max(1) as usize);
     }
@@ -433,12 +461,16 @@ pub fn render_market(
     }
     let office_label = if w < 52 {
         format!("Office {}", m.office_level + 1)
+    } else if minimal {
+        format!("{} ({})", cur_office.name, if has_next_office { "Up" } else { "Max" })
     } else if has_next_office {
         format!("Office: {} (Up)", cur_office.name)
     } else {
         format!("Office: {} (Max)", cur_office.name)
     };
-    let office_w = (office_label.len() as i32 + 2).min(26);
+    let office_w = if minimal {
+        office_label.len() as i32 + if w < 26 { 0 } else { 2 }
+    } else { (office_label.len() as i32 + 2).min(26) };
     button(
         screen,
         state,
@@ -449,7 +481,7 @@ pub fn render_market(
         ButtonOpts {
             id: "bankOfficeBtn".into(),
             z: 20,
-            fg: Some(if has_next_office { THEME.amber } else { THEME.gold }),
+            fg: Some(if minimal { BRASS } else if has_next_office { THEME.amber } else { THEME.gold }),
             on_click: Some(HitAction::MarketUpgradeOffice),
             tooltip: Some(TooltipSource::MarketOffice),
             ..Default::default()
@@ -475,14 +507,14 @@ pub fn render_market(
     } else {
         format!("Brk {}/{max_brokers} ({:.1}%)", m.brokers, overhead_pct)
     };
-    let brk_w = (brk_label.len() as i32 + 2).min(x + w - 1 - bx);
+    let brk_w = if minimal { x + w - 1 - bx } else { (brk_label.len() as i32 + 2).min(x + w - 1 - bx) };
     button(
         screen, state, bx, cur_y, brk_w, &brk_label,
         ButtonOpts {
             id: "bankBrokerBtn".into(),
             z: 20,
             disabled: m.brokers >= max_brokers,
-            fg: Some(if can_broker { THEME.green } else { THEME.text_muted }),
+            fg: Some(if can_broker { positive } else { THEME.text_muted }),
             on_click: Some(HitAction::MarketBuyBroker),
             tooltip: Some(TooltipSource::MarketBrokers),
             ..Default::default()
@@ -535,12 +567,10 @@ pub fn render_market(
                     z: 20,
                     disabled: active_buff.is_some(),
                     fg: Some(if debt.is_some() {
-                        THEME.red
+                        negative
                     } else if active_buff.is_some() {
-                        THEME.green
-                    } else {
-                        THEME.cyan
-                    }),
+                        positive
+                    } else if minimal { BLUE } else { THEME.cyan }),
                     on_click: Some(HitAction::MarketTakeLoan(loan_id)),
                     tooltip: Some(tip),
                     ..Default::default()
@@ -574,6 +604,13 @@ pub fn render_market(
     );
 
     if active_goods.is_empty() {
+        if minimal && w < 56 {
+            let row = cur_y + (y + h - cur_y - 2).max(0) / 2;
+            screen.draw_centered(x, row, w, "Buy farms or mines", BRASS, Some(bg), ATTR_BOLD);
+            screen.draw_centered(x, row + 1, w, "to unlock stocks", THEME.text_muted, Some(bg), 0);
+            screen.pop_clip();
+            return;
+        }
         screen.draw_centered(
             x,
             cur_y + table_h as i32 * stride / 2,
@@ -598,7 +635,16 @@ pub fn render_market(
     let label_w = actions[..per_line].iter().map(|(l, _)| l.len() as i32).sum::<i32>();
     let gaps = per_line as i32 - 1;
     let gap = i32::from(list_w >= label_w + gaps);
-    let actions_w = label_w + gap * gaps;
+    // Both trade groups share the same geometry. Fit the quantities first,
+    // then a gutter, buy/sell labels and larger mouse targets as space permits.
+    let groups = per_line as i32 / 4;
+    let room = if stride == 1 { list_w - 35 } else { list_w };
+    let spare = if minimal { (room - label_w - gap * gaps).max(0) } else { 0 };
+    let end_gap = i32::from(gap == 0 && spare >= groups);
+    let gutter = if groups == 2 { (spare - end_gap * groups).min(2) } else { 0 };
+    let prefix = if spare - gutter >= 5 * groups { 5 } else { 0 };
+    let pad = ((spare - gutter - (prefix + end_gap) * groups) / per_line as i32).min(2);
+    let actions_w = label_w + gap * gaps + gutter + (prefix + end_gap) * groups + pad * per_line as i32;
     let actions_x = if stride == 1 { x + list_w - actions_w - 1 } else { x + (list_w - actions_w) / 2 };
 
     for i in 0..table_h {
@@ -612,7 +658,8 @@ pub fn render_market(
         let ry = cur_y + i as i32 * stride;
         let is_sel = state.selected_stock_id == gid;
         let row_bg = if minimal {
-            if is_sel { THEME.bg_hover } else if i % 2 == 0 { THEME.bg_panel } else { THEME.bg_panel_alt }
+            let hover = state.mouse.y == ry && state.mouse.x >= x && state.mouse.x < x + list_w;
+            if is_sel { THEME.bg_active } else if hover { THEME.bg_hover } else if idx % 2 == 0 { THEME.bg_panel } else { THEME.bg_panel_alt }
         } else if is_sel {
             0x192d3d
         } else if i % 2 == 0 {
@@ -638,9 +685,9 @@ pub fn render_market(
         let delta = g.market_good_delta(gid, 0);
         let max_stock = g.market_get_good_max_stock(gid);
         let d_color = if delta > 0.0 {
-            THEME.green
+            positive
         } else if delta < 0.0 {
-            THEME.red
+            negative
         } else {
             THEME.text_muted
         };
@@ -680,11 +727,13 @@ pub fn render_market(
                 hide_x,
                 ry,
                 2,
-                if gd.hidden { "+" } else { "-" },
+                if minimal { if gd.hidden { "○" } else { "●" } } else if gd.hidden { "+" } else { "-" },
                 ButtonOpts {
                     id: format!("mktHide-{gid}"),
                     z: 22,
-                    fg: Some(if gd.hidden { THEME.amber } else { THEME.text_dim }),
+                    fg: Some(if minimal {
+                        if gd.hidden { THEME.text_muted } else { COLS[gid % COLS.len()] }
+                    } else if gd.hidden { THEME.amber } else { THEME.text_dim }),
                     bg: Some(row_bg),
                     on_click: Some(HitAction::MarketToggleHide(gid)),
                     tooltip: Some(TooltipSource::Static(format!(
@@ -716,7 +765,10 @@ pub fn render_market(
         let sym_w = if compact { 3 } else { 4 };
         let price_w = if compact { 7 } else { 8 };
         let delta_w = if !compact && list_w >= 72 { 8 } else if compact { 6 } else { 7 };
-        let price_x = info_x + sym_w;
+        let info_right = if stride == 1 { actions_x - 1 } else { x + list_w - 1 };
+        let price_x = if minimal && !compact {
+            (info_right - 9 - price_w - delta_w).max(info_x + sym_w)
+        } else { info_x + sym_w };
         let delta_x = price_x + price_w;
         let stock_x = delta_x + delta_w;
         let stock_w = (x + list_w - stock_x).min(9);
@@ -725,7 +777,17 @@ pub fn render_market(
             info_x, ry, def.symbol, color(COLS[gid % COLS.len()]), row_tbg,
             if gd.hidden { 0 } else { ATTR_BOLD }, sym_w as usize,
         );
-        screen.draw_right(price_x, ry, price_w, &format!("${price:.2}"), color(THEME.text_bright), row_tbg, 0);
+        if minimal {
+            if is_sel && !compact {
+                screen.set_cell(x, ry, '▌', BRASS, row_tbg, ATTR_BOLD);
+            }
+            let name_w = price_x - info_x - sym_w;
+            if def.name.len() as i32 <= name_w && def.name != "%1" {
+                screen.draw_text(info_x + sym_w, ry, def.name, color(THEME.text_muted), row_tbg, 0, name_w as usize);
+            }
+        }
+        let price_color = if minimal && is_sel { BRASS } else { THEME.text_bright };
+        screen.draw_right(price_x, ry, price_w, &format!("${price:.2}"), color(price_color), row_tbg, 0);
         let delta_txt = if delta_w >= 8 {
             format!("{arrow}{:.2}%", delta.abs())
         } else {
@@ -735,7 +797,7 @@ pub fn render_market(
         let stock = if compact { gd.stock.to_string() } else { format!("{}/{max_stock}", gd.stock) };
         screen.draw_right(
             stock_x, ry, stock_w, &stock,
-            color(if gd.stock > 0 { THEME.cyan } else { THEME.text_muted }),
+            color(if gd.stock == 0 { THEME.text_muted } else if minimal { BLUE } else { THEME.cyan }),
             row_tbg, if !gd.hidden && gd.stock > 0 { ATTR_BOLD } else { 0 },
         );
         let info_end = stock_x + stock_w;
@@ -761,8 +823,17 @@ pub fn render_market(
                 ax = actions_x;
                 action_y += 1;
             }
-            let bw = lbl.len() as i32;
+            let bw = lbl.len() as i32 + pad;
             let is_buy = n > 0;
+            if i % 4 == 3 { ax += end_gap; }
+            if i % 4 == 0 {
+                if i == 4 { ax += gutter; }
+                if prefix > 0 {
+                    let (text, fg) = if is_buy { ("Buy", MINT) } else { ("Sell", CORAL) };
+                    screen.draw_text(ax, action_y, text, fg, row_tbg, 0, 4);
+                    ax += prefix;
+                }
+            }
             let same_tick_lock = (is_buy && gd.last == 2) || (!is_buy && gd.last == 1);
             let disabled = same_tick_lock || if is_buy { gd.stock >= max_stock } else { gd.stock == 0 };
             button(
@@ -779,9 +850,9 @@ pub fn render_market(
                     fg: Some(if disabled {
                         THEME.text_dim
                     } else if is_buy {
-                        if minimal { THEME.green } else { 0xa358ff }
+                        if minimal { MINT } else { 0xa358ff }
                     } else if minimal {
-                        THEME.red
+                        CORAL
                     } else {
                         0x94cd50
                     }),

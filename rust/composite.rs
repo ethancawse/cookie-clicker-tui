@@ -1,5 +1,6 @@
 //! Ordered ARGB sprites over a cell-major RGB surface. When text replaces an
 //! image mid-frame, `first` excludes the earlier commands for that cell.
+use rayon::prelude::*;
 use std::ops::Range;
 
 pub struct Blit<'a> {
@@ -82,31 +83,52 @@ impl Surface<'_> {
             }
         }
 
-        // Most sprites share the same scale. Keep at most one extra table for
-        // consecutive glyphs with a common fade, not 1 KiB per command.
         static OPAQUE: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| alpha(1.0));
-        let mut scaled = [0; 256];
-        let mut scale = 0.0;
+        let rows = n / self.columns;
+        let columns = self.columns;
+        let row_stride = columns * cw * ch;
+
+        // Pre-bucket active draws per row so row workers touch only intersecting sprites
+        // and stay completely L1-cache local on `row_colors`.
+        let mut row_draws: Vec<Vec<usize>> = vec![Vec::new(); rows];
         for (order, d) in draws.iter().enumerate() {
-            if d.opacity <= 0.0 {
+            if d.opacity <= 0.0 || d.columns.is_empty() {
                 continue;
             }
-            let table = if d.opacity == 1.0 {
-                &*OPAQUE
-            } else {
-                if d.opacity != scale {
-                    scale = d.opacity;
-                    scaled = alpha(scale);
-                }
-                &scaled
-            };
             for y in d.rows.clone() {
+                row_draws[y].push(order);
+            }
+        }
+
+        let mask = self.mask;
+        let first = self.first;
+        let compose_row = |y: usize, row_colors: &mut [u32]| {
+            let indices = &row_draws[y];
+            if indices.is_empty() {
+                return;
+            }
+            let mut scaled = [0u32; 256];
+            let mut scale = 0.0f64;
+            for &order in indices {
+                let d = &draws[order];
+                let table = if d.opacity == 1.0 {
+                    &*OPAQUE
+                } else {
+                    if d.opacity != scale {
+                        scale = d.opacity;
+                        scaled = alpha(scale);
+                    }
+                    &scaled
+                };
                 let top = (y * ch) as i32 - d.y;
                 let v0 = (-top).max(0);
                 let v1 = (ch as i32).min(d.height as i32 - top);
+                if v0 >= v1 {
+                    continue;
+                }
                 for x in d.columns.clone() {
-                    let cell = y * self.columns + x;
-                    if self.mask[cell] == 0 || self.first[cell] as usize > order {
+                    let cell = y * columns + x;
+                    if mask[cell] == 0 || first[cell] as usize > order {
                         continue;
                     }
                     let left = (x * cw) as i32 - d.x;
@@ -117,33 +139,61 @@ impl Surface<'_> {
                     }
                     let count = (u1 - u0) as usize;
                     let sx = (left + u0) as usize;
+                    let cell_local = x * ch * cw;
                     for v in v0..v1 {
                         let row = (v + top) as usize * d.width;
-                        let pos = (cell * ch + v as usize) * cw + u0 as usize;
-                        let line = &mut self.colors[pos..pos + count];
+                        let pos = cell_local + v as usize * cw + u0 as usize;
+                        let line = &mut row_colors[pos..pos + count];
                         if d.additive {
                             if d.flip {
                                 for (j, p) in line.iter_mut().enumerate() {
                                     let fg = d.pixels[row + d.width - 1 - sx - j];
-                                    *p = add_lighter(fg, *p, table[(fg >> 24) as usize]);
+                                    let a = table[(fg >> 24) as usize];
+                                    if a != 0 {
+                                        *p = add_lighter(fg, *p, a);
+                                    }
                                 }
                             } else {
                                 for (&fg, p) in d.pixels[row + sx..row + sx + count].iter().zip(line) {
-                                    *p = add_lighter(fg, *p, table[(fg >> 24) as usize]);
+                                    let a = table[(fg >> 24) as usize];
+                                    if a != 0 {
+                                        *p = add_lighter(fg, *p, a);
+                                    }
                                 }
                             }
                         } else if d.flip {
                             for (j, p) in line.iter_mut().enumerate() {
                                 let fg = d.pixels[row + d.width - 1 - sx - j];
-                                *p = over(fg, *p, table[(fg >> 24) as usize]);
+                                let a = table[(fg >> 24) as usize];
+                                if a == 256 {
+                                    *p = fg & 0xffffff;
+                                } else if a != 0 {
+                                    *p = over(fg, *p, a);
+                                }
                             }
                         } else {
                             for (&fg, p) in d.pixels[row + sx..row + sx + count].iter().zip(line) {
-                                *p = over(fg, *p, table[(fg >> 24) as usize]);
+                                let a = table[(fg >> 24) as usize];
+                                if a == 256 {
+                                    *p = fg & 0xffffff;
+                                } else if a != 0 {
+                                    *p = over(fg, *p, a);
+                                }
                             }
                         }
                     }
                 }
+            }
+        };
+
+        if rows >= 4 && draws.len() >= 16 {
+            self.colors
+                .par_chunks_mut(row_stride)
+                .enumerate()
+                .for_each(|(y, row_colors)| compose_row(y, row_colors));
+        } else {
+            for (y, row_colors) in self.colors.chunks_mut(row_stride).enumerate() {
+                compose_row(y, row_colors);
             }
         }
         Ok(())
