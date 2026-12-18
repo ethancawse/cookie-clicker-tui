@@ -2,7 +2,7 @@
 
 A standalone, pure-Rust **Cookie Clicker v2.053** remake that runs directly inside your terminal — with real game textures, Sixel/Kitty graphics, C418 music & SFX, all 4 minigames, three display modes, and real save compatibility.
 
-![Cookie Clicker TUI running in the terminal](docs/preview.png)
+![Cookie Clicker TUI launching inside Windows Terminal](docs/demo.gif)
 
 ## Install & Play
 
@@ -52,13 +52,16 @@ Switch modes live anytime with **`F7`** or **Options → Display** (without clos
 - **Freely Resizable:** Adapts cleanly to any terminal size, from ultrawide down to tiny single-pane windows.
 
 <details>
-<summary>More screenshots (Minimal TUI, Classic Half-Blocks, Ascension &amp; Grimoire)</summary>
+<summary>More screenshots (Full, Minimal, Classic, Ascension &amp; Grimoire)</summary>
+
+**Full (`--full`)**
+![Full Sixel Pixel Mode in Windows Terminal](docs/preview.png)
 
 **Minimal (`--minimal`)**
-![Minimal TUI Mode](docs/minimal.png)
+![Minimal TUI Mode in Windows Terminal](docs/minimal.png)
 
 **Classic (`--classic`)**
-![Classic Half-Block Mode](docs/classic.png)
+![Classic Half-Block Mode in Windows Terminal](docs/classic.png)
 
 **Ascension Constellation**
 ![Ascension Constellation](docs/ascension.png)
