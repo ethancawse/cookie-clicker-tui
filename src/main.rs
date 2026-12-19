@@ -280,8 +280,11 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path, (cols, rows): (usize, usiz
 
     // 10. Ascension Constellation
     app.state.open_minigame = None;
-    app.game.on_ascend = true;
-    app.game.build_ascend_tree();
+    // Like the game after its intro: forfeit the cookies for prestige and chips.
+    app.game.ascend(true);
+    app.game.ascend_timer = app.game.ascend_duration;
+    app.game.update_ascend_intro();
+    app.game.notes.clear();
     save_preview_png(&mut app, dir, "ascension.png")?;
 
     println!("Rendered previews to {}", dir.display());

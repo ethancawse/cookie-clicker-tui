@@ -50,14 +50,15 @@ fn draw_line_bresenham(screen: &mut ScreenBuffer, x0: i32, y0: i32, x1: i32, y1:
 
 // The map, its links and the list all use the same unlock snapshot. In particular,
 // don't reformat prestige for the visibility rule on every visit to a parent.
-struct HeavenlyTree {
+pub(crate) struct HeavenlyTree {
     ids: [usize; UPGRADES.len()],
     len: usize,
-    open: [bool; UPGRADES.len()],
+    /// `canBePurchased` from `Game.BuildAscendTree` (or Neuromancy).
+    pub(crate) open: [bool; UPGRADES.len()],
 }
 
 impl HeavenlyTree {
-    fn new(g: &GameState) -> Self {
+    pub(crate) fn new(g: &GameState) -> Self {
         let mut tree = Self { ids: [0; UPGRADES.len()], len: 0, open: [false; UPGRADES.len()] };
         let debug = g.has("Neuromancy");
         for (uid, u) in UPGRADES.iter().enumerate() {
@@ -77,6 +78,11 @@ impl HeavenlyTree {
         tree
     }
 
+    /// Prestige upgrades whose `showIf` passes, in id order.
+    pub(crate) fn shown(&self) -> &[usize] {
+        &self.ids[..self.len]
+    }
+
     fn on_map(&self, uid: usize) -> bool {
         self.open[uid] || UPGRADES[uid].parents.iter().any(|&pid| {
             (pid as usize) < UPGRADES.len() && self.open[pid as usize]
@@ -84,7 +90,7 @@ impl HeavenlyTree {
     }
 }
 
-fn assigned_upgrade(g: &GameState, uid: usize) -> Option<usize> {
+pub(crate) fn assigned_upgrade(g: &GameState, uid: usize) -> Option<usize> {
     let slot = UPGRADES[uid].name.strip_prefix("Permanent upgrade slot ")?;
     let index = ["I", "II", "III", "IV", "V"].iter().position(|&s| s == slot)?;
     let assigned = g.permanent_upgrades[index] as usize;

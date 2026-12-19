@@ -434,7 +434,7 @@ fn fill_coverage(edges: &[Edge], w: usize, h: usize) -> Vec<f32> {
     cov
 }
 
-fn gaussian_blur(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
+pub(crate) fn gaussian_blur(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
     if sigma < 0.3 {
         return src.to_vec();
     }
