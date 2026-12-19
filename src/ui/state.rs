@@ -235,6 +235,10 @@ pub struct UiState {
     pub active_prompt_serial: u32,
     pub narrow_tab: u8,
     pub cookie_dunked: bool,
+    /// Full mode's `Game.BigCookieSize` spring: size, velocity, last step.
+    pub big_cookie_size: f64,
+    pub big_cookie_size_d: f64,
+    pub big_cookie_step_ms: f64,
 }
 
 impl Default for UiState {
@@ -333,6 +337,9 @@ impl Default for UiState {
             active_prompt_serial: 0,
             narrow_tab: 0,
             cookie_dunked: false,
+            big_cookie_size: 1.0,
+            big_cookie_size_d: 0.0,
+            big_cookie_step_ms: 0.0,
         }
     }
 }
@@ -374,8 +381,29 @@ impl UiState {
         self.cookie_rest_scale - impulse
     }
 
+    /// Advance Full mode's big cookie spring toward `target` in 30 fps logic
+    /// steps, as `Game.Logic` does with `BigCookieSizeT`. Returns the size.
+    pub fn step_big_cookie(&mut self, target: f64, wobbly: bool, now_ms: f64) -> f64 {
+        let step = 1000.0 / 30.0;
+        if self.big_cookie_step_ms <= 0.0 || now_ms - self.big_cookie_step_ms > 1000.0 {
+            self.big_cookie_step_ms = now_ms - step;
+        }
+        while now_ms - self.big_cookie_step_ms >= step {
+            self.big_cookie_step_ms += step;
+            if wobbly {
+                self.big_cookie_size_d += (target - self.big_cookie_size) * 0.75;
+                self.big_cookie_size_d *= 0.75;
+                self.big_cookie_size = (self.big_cookie_size + self.big_cookie_size_d).max(0.1);
+            } else {
+                self.big_cookie_size += (target - self.big_cookie_size) * 0.5;
+            }
+        }
+        self.big_cookie_size
+    }
+
     pub fn prune_particles(&mut self, now_ms: f64) {
-        self.click_particles.retain(|p| now_ms - p.created_at_ms < 3200.0);
+        // Full mode fades "+N" numbers over the original's four seconds.
+        self.click_particles.retain(|p| now_ms - p.created_at_ms < 4000.0);
         self.crumb_particles.retain(|c| now_ms - c.created_at_ms < 1000.0);
         self.popups.retain(|p| now_ms - p.created_at_ms < p.ttl_ms);
     }
