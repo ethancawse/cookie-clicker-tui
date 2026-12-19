@@ -184,6 +184,12 @@ pub struct UiState {
     pub market_chart_mode: String,
     pub selected_god_id: Option<usize>,
     pub dragging_god_id: Option<usize>,
+    /// Full-mode minigames: the hovered control and when its hover began (ms),
+    /// for one-shot CSS hover animations.
+    pub mg_hover: (String, f64),
+    /// Full-mode garden `.on` wobble: selected seed, soil and freeze state,
+    /// each with the time (ms) it last changed.
+    pub mg_on: [(i32, f64); 3],
     pub drag_candidate: Option<DragCandidate>,
     pub active_slider: Option<SliderTarget>,
     pub ascend_view: String,
@@ -283,6 +289,8 @@ impl Default for UiState {
             market_chart_mode: "bars".to_string(),
             selected_god_id: None,
             dragging_god_id: None,
+            mg_hover: (String::new(), 0.0),
+            mg_on: [(i32::MIN, 0.0); 3],
             drag_candidate: None,
             active_slider: None,
             ascend_view: "map".to_string(),

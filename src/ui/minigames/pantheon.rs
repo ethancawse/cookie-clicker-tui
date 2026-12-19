@@ -26,10 +26,15 @@ pub fn swap_remaining_sec(g: &GameState, now: f64) -> f64 {
     ((m.swap_t + hours * 3_600_000.0 - now) / 1000.0).ceil().max(0.0)
 }
 
+/// The dragged spirit in Classic and Minimal modes; Full mode draws it inside
+/// the Pantheon panel (`#templeDrag`).
 pub fn render_drag_ghost(screen: &mut ScreenBuffer, state: &UiState, sprites: &mut SpriteAtlas) {
     let Some(gid) = state.dragging_god_id else {
         return;
     };
+    if crate::ui::css::Css::of(screen).is_some() {
+        return;
+    }
     let Some(spirit) = PANTHEON_GODS.get(gid) else {
         return;
     };
