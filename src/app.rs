@@ -4766,8 +4766,9 @@ mod tests {
             // Below the game's 300x200 minimum window Full falls back to Classic.
             let view = full::View::of(&sx.screen);
             assert_eq!(view.is_some(), cols * 9 >= 300 && rows * 19 >= 200, "at {cols}x{rows}");
-            if view.is_some_and(|v| v.lay.center.w <= crate::ui::css::SCROLLBAR_W) {
-                // Like the original, a window this narrow leaves no room for #centerArea.
+            if view.is_some_and(|v| v.lay.right.x < v.lay.center.right()) {
+                // Like the game, a window this narrow has #sectionRight over #centerArea.
+                assert!(sx.screen.hits.find_by_id("displayMode-full").is_none(), "covered menu stays unreachable at {cols}x{rows}");
                 continue;
             }
             // Full mode scrolls menus in CSS px.

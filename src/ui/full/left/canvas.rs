@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use cookie_engine::data::{Pool, ALL_BGS, DRAGON_LEVELS, UPGRADES};
+use cookie_engine::data::{Pool, DRAGON_LEVELS, UPGRADES};
 use cookie_engine::state::Wrinkler;
 use cookie_engine::GameState;
 
@@ -88,22 +88,7 @@ fn pick_icon(g: &GameState, icons: &[[u16; 2]], seed: u64) -> [u16; 2] {
 /// `.blackFiller`, at device resolution. Opaque; cached until it changes.
 fn wallpaper(screen: &mut ScreenBuffer, sprites: &mut SpriteAtlas, v: &View, f: &Frame, g: &GameState) -> Option<(String, Arc<RgbaBitmap>)> {
     let css = &v.css;
-    let default = if g.season == "fools" { "bgMoney" } else { "bgBlue" };
-    let ewd = g.elder_wrath_d;
-    let (mut bg, mut fade, mut fade_a) = if ewd < 1.0 || g.prefs.not_scary {
-        (default, default, 0.0)
-    } else if ewd < 2.0 {
-        (default, "grandmas1", ewd - 1.0)
-    } else if ewd < 3.0 {
-        ("grandmas1", "grandmas2", ewd - 2.0)
-    } else {
-        ("grandmas2", "grandmas3", ewd - 3.0)
-    };
-    if g.bg_type != 0 && g.ascension_mode != 1 {
-        if let Some(b) = ALL_BGS.get(g.bg_type) {
-            (bg, fade, fade_a) = (b.pic, b.pic, 0.0);
-        }
-    }
+    let (bg, fade, fade_a) = crate::ui::full::background_pics(g);
     // elderWrathD creeps by 0.1% a frame; 1/64 steps keep the layer cached.
     let fade_a = (fade_a.clamp(0.0, 1.0) * 64.0).round() / 64.0;
     let base = sprites.load_image(&format!("{bg}.jpg"))?;

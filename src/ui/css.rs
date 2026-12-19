@@ -184,15 +184,16 @@ pub struct FullLayout {
     pub left: PxRect,
     /// `.separatorLeft`: 16px at `left:30%`.
     pub left_beam: PxRect,
-    /// `#sectionMiddle` content box: after the 16px left padding, up to
-    /// `right:318px` plus `margin-right:15px`.
+    /// `#sectionMiddle` content box: `left:30%` plus 16px padding, up to
+    /// `right:318px` plus `margin-right:15px`, at least `min-width:100px`.
     pub mid: PxRect,
     /// `#centerArea`: `top:112px` inside the middle section, scrollable with a
     /// 17px scrollbar.
     pub center: PxRect,
     /// `.separatorRight`: 16px at `right:317px`.
     pub right_beam: PxRect,
-    /// `#sectionRight`: 300px store plus its 17px scrollbar.
+    /// `#sectionRight`: 300px store plus its 17px scrollbar at `right:0`; in a
+    /// narrow window it covers the sections to its left, as in the game.
     pub right: PxRect,
 }
 
@@ -202,19 +203,18 @@ pub const STORE_W: f64 = 300.0;
 impl FullLayout {
     pub fn new(css: &Css) -> Self {
         let (vw, vh) = (css.vw, css.vh);
-        let left_w = (vw * 0.3).max(100.0);
-        let mid_x = left_w + 16.0;
-        let mid_r = (vw - 333.0).max(mid_x);
-        let right_x = (vw - 317.0).max(mid_r);
+        let split = vw * 0.3;
+        let mid_x = split + 16.0;
+        let mid_w = (vw - 333.0 - mid_x).max(100.0);
         FullLayout {
             vw,
             vh,
-            left: PxRect::new(0.0, 0.0, left_w, vh),
-            left_beam: PxRect::new(left_w, 0.0, 16.0, vh),
-            mid: PxRect::new(mid_x, 0.0, mid_r - mid_x, vh),
-            center: PxRect::new(mid_x, 112.0, mid_r - mid_x, (vh - 112.0).max(0.0)),
-            right_beam: PxRect::new(mid_r, 0.0, 16.0, vh),
-            right: PxRect::new(right_x, 0.0, (vw - right_x).max(0.0), vh),
+            left: PxRect::new(0.0, 0.0, split.max(100.0), vh),
+            left_beam: PxRect::new(split, 0.0, 16.0, vh),
+            mid: PxRect::new(mid_x, 0.0, mid_w, vh),
+            center: PxRect::new(mid_x, 112.0, mid_w, (vh - 112.0).max(0.0)),
+            right_beam: PxRect::new(vw - 333.0, 0.0, 16.0, vh),
+            right: PxRect::new(vw - 317.0, 0.0, 317.0, vh),
         }
     }
 }
