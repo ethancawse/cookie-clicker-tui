@@ -17,7 +17,7 @@ use crate::ui::menu_style::{
 };
 use crate::ui::state::{PanelRect, UiState};
 
-fn compute_bulk_price(g: &GameState, bid: usize) -> f64 {
+pub(crate) fn compute_bulk_price(g: &GameState, bid: usize) -> f64 {
     let obj = &g.buildings[bid];
     if g.buy_mode == 1 {
         match g.buy_bulk {

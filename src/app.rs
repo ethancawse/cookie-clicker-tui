@@ -2691,6 +2691,10 @@ impl App {
                     let lay = self.compute_layout();
                     if self.single_pane() || lay.mid.contains(self.state.mouse.x, self.state.mouse.y) {
                         self.state.scroll_by("centerBuildings", delta, 100);
+                    } else if full::View::of(&self.screen).is_some() {
+                        // Full mode scrolls the store in CSS px, 40px per line like
+                        // Chrome; the store clamps it to its content.
+                        self.state.scroll_by("buildings", delta.saturating_mul(40), 1_000_000);
                     } else {
                         self.state.scroll_by("buildings", delta, 100);
                     }
