@@ -62,4 +62,10 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
     css::vertical_beam(screen, sprites, &v.css, &v.lay.left_beam);
     css::vertical_beam(screen, sprites, &v.css, &v.lay.right_beam);
     store::render(screen, state, g, sprites, v);
+    // `.reincarnating`: both separators and the middle and right sections stay
+    // at `opacity: 0` on `#game`'s black until the intro ends.
+    if g.reincarnate_timer > 0 {
+        let l = &v.lay;
+        css::fill(screen, &v.css, &css::PxRect::new(l.left_beam.x, 0.0, l.vw - l.left_beam.x, l.vh), 0xff000000);
+    }
 }

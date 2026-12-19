@@ -1335,8 +1335,11 @@ impl App {
                     let dx = (ev.x - self.state.mouse.drag_x) as f64;
                     let dy = (ev.y - self.state.mouse.drag_y) as f64;
                     let z = self.state.ascend_cam.zoom.max(0.1);
-                    self.state.ascend_cam.x -= dx / (0.085 * z);
-                    self.state.ascend_cam.y -= dy / (0.044 * z);
+                    // World units per cell: CSS px in Full mode, so the tree tracks the cursor.
+                    let (ux, uy) = full::View::of(&self.screen)
+                        .map_or((0.085, 0.044), |v| (v.css.zoom / v.css.cw, v.css.zoom / v.css.ch));
+                    self.state.ascend_cam.x -= dx / (ux * z);
+                    self.state.ascend_cam.y -= dy / (uy * z);
                     self.state.mouse.drag_x = ev.x;
                     self.state.mouse.drag_y = ev.y;
                     self.dirty = true;
@@ -1432,10 +1435,19 @@ impl App {
                 let old = self.state.ascend_cam.zoom;
                 let factor = if dir < 0 { 1.18 } else { 1.0 / 1.18 };
                 self.state.ascend_cam.zoom = (old * factor).clamp(0.35, 2.5);
-                let w = self.screen.width as f64;
-                let h = (self.screen.height as f64 - 4.0).max(4.0);
-                self.state.ascend_cam.x += (x as f64 - w / 2.0) * (1.0 / old - 1.0 / self.state.ascend_cam.zoom) / 0.085;
-                self.state.ascend_cam.y += (y as f64 - 3.0 - h / 2.0) * (1.0 / old - 1.0 / self.state.ascend_cam.zoom) / 0.044;
+                let k = 1.0 / old - 1.0 / self.state.ascend_cam.zoom;
+                if let Some(v) = full::View::of(&self.screen) {
+                    // Keep the CSS px under the pointer fixed around the screen center.
+                    let mx = (x as f64 + 0.5) * v.css.cw / v.css.zoom - v.css.vw / 2.0;
+                    let my = (y as f64 + 0.5) * v.css.ch / v.css.zoom - v.css.vh / 2.0;
+                    self.state.ascend_cam.x += mx * k;
+                    self.state.ascend_cam.y += my * k;
+                } else {
+                    let w = self.screen.width as f64;
+                    let h = (self.screen.height as f64 - 4.0).max(4.0);
+                    self.state.ascend_cam.x += (x as f64 - w / 2.0) * k / 0.085;
+                    self.state.ascend_cam.y += (y as f64 - 3.0 - h / 2.0) * k / 0.044;
+                }
             }
         }
     }
