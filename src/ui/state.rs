@@ -168,6 +168,9 @@ pub struct UiState {
     pub scroll: HashMap<String, usize>,
     pub open_minigame: Option<String>,
     pub last_opened_mg: Option<String>,
+    /// The minigame whose `.rowSpecial` Full mode last scrolled into view,
+    /// with the `#centerArea` size (CSS px) it did so at.
+    pub full_opened_mg: Option<(usize, u32, u32)>,
     pub minigame_expanded: bool,
     pub upgrades_expanded: bool,
     pub switches_expanded: bool,
@@ -276,6 +279,7 @@ impl Default for UiState {
             scroll,
             open_minigame: None,
             last_opened_mg: None,
+            full_opened_mg: None,
             minigame_expanded: false,
             upgrades_expanded: false,
             switches_expanded: false,

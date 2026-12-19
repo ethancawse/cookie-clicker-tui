@@ -58,7 +58,7 @@ pub fn lump_frames(g: &GameState, now: f64) -> LumpFrames {
     }
 }
 
-fn romanize(mut n: usize) -> String {
+pub(crate) fn romanize(mut n: usize) -> String {
     if n == 0 {
         return "0".to_string();
     }
@@ -717,7 +717,7 @@ pub fn render_middle_panel<F>(
 
     if g.on_menu.is_empty() {
         render_buildings_and_minigames(screen, state, g, sprites, body, render_minigame);
-    } else if screen.pixels.is_none() {
+    } else {
         render_menu_body(screen, state, g, sprites, body);
     }
 
@@ -740,20 +740,20 @@ pub(crate) fn render_menu_body(
     }
 }
 
-struct BuildingArtSpec {
-    bg: &'static str,
-    pic: &'static str,
-    w: f64,
-    rows: usize,
-    xv: f64,
-    yv: f64,
-    ox: f64,
-    oy: f64,
-    frames: usize,
-    grandma: bool,
+pub(crate) struct BuildingArtSpec {
+    pub(crate) bg: &'static str,
+    pub(crate) pic: &'static str,
+    pub(crate) w: f64,
+    pub(crate) rows: usize,
+    pub(crate) xv: f64,
+    pub(crate) yv: f64,
+    pub(crate) ox: f64,
+    pub(crate) oy: f64,
+    pub(crate) frames: usize,
+    pub(crate) grandma: bool,
 }
 
-const BUILDING_ART: [BuildingArtSpec; 20] = [
+pub(crate) const BUILDING_ART: [BuildingArtSpec; 20] = [
     BuildingArtSpec { bg: "", pic: "", w: 64.0, rows: 1, xv: 0.0, yv: 0.0, ox: 0.0, oy: 0.0, frames: 1, grandma: false },
     BuildingArtSpec { bg: "grandmaBackground.png", pic: "grandma.png", w: 32.0, rows: 3, xv: 8.0, yv: 8.0, ox: 0.0, oy: 16.0, frames: 1, grandma: true },
     BuildingArtSpec { bg: "farmBackground.png", pic: "farm.png", w: 64.0, rows: 2, xv: 8.0, yv: 8.0, ox: 0.0, oy: 16.0, frames: 1, grandma: false },
@@ -776,7 +776,7 @@ const BUILDING_ART: [BuildingArtSpec; 20] = [
     BuildingArtSpec { bg: "youBackground.png", pic: "you.png", w: 64.0, rows: 2, xv: 0.0, yv: 0.0, ox: 0.0, oy: 0.0, frames: 1, grandma: false },
 ];
 
-const GRANDMA_TYPES: &[(&str, &str)] = &[
+pub(crate) const GRANDMA_TYPES: &[(&str, &str)] = &[
     ("Farmer grandmas", "farmerGrandma"),
     ("Worker grandmas", "workerGrandma"),
     ("Miner grandmas", "minerGrandma"),
@@ -797,12 +797,12 @@ const GRANDMA_TYPES: &[(&str, &str)] = &[
     ("Clone grandmas", "cloneGrandma"),
 ];
 
-fn seeded_next(h: &mut u32) -> f64 {
+pub(crate) fn seeded_next(h: &mut u32) -> f64 {
     *h = (*h ^ (*h >> 15)).wrapping_mul(2246822507).wrapping_add(3266489909);
     ((*h ^ (*h >> 13)) as f64) / 4294967296.0
 }
 
-fn seeded_hash(s: &str) -> u32 {
+pub(crate) fn seeded_hash(s: &str) -> u32 {
     let mut h: u32 = 2166136261;
     for b in s.bytes() {
         h ^= b as u32;
@@ -901,7 +901,7 @@ fn ensure_diorama_pics(state: &mut UiState, g: &GameState, bid: usize, canvas_w:
     state.diorama_key[bid] = (g.seed.clone(), max_i, variant_mask);
 }
 
-const GRANDMA_NAMES: &[&str] = &[
+pub(crate) const GRANDMA_NAMES: &[&str] = &[
     "Granny", "Gusher", "Ethel", "Edna", "Doris", "Maud", "Hilda", "Gladys", "Michelle", "Michele",
     "Phyllis", "Millicent", "Muriel", "Myrtle", "Mildred", "Mavis", "Helen", "Gloria", "Sheila",
     "Betty", "Gertrude", "Agatha", "Beryl", "Agnes", "Pearl", "Precious", "Ruby", "Vera", "Bonnie",
