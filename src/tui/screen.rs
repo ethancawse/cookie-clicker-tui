@@ -991,6 +991,8 @@ pub enum FullStatus {
     SixelBandMismatch { rows: usize, ch: usize },
     /// Terminal supports Sixel/Kitty, but the viewport exceeds the 12M-pixel buffer cap.
     ViewportTooLarge { width_px: usize, height_px: usize },
+    /// The viewport is smaller than the game's minimum window, in CSS px.
+    ViewportTooSmall { width_css: usize, height_css: usize },
 }
 
 impl FullStatus {

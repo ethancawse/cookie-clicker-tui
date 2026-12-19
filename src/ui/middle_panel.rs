@@ -1833,6 +1833,12 @@ pub(crate) fn display_mode_tip(state: &UiState, mode: DisplayMode) -> (String, S
                     ),
                     format!("Full temporarily unavailable: viewport {width_px}×{height_px} px exceeds 12 MP limit."),
                 ),
+                FullStatus::ViewportTooSmall { width_css, height_css } => (
+                    format!(
+                        "<div class=\"name\">Full (Temporarily unavailable)</div><div class=\"line\"></div>Current viewport ({width_css}×{height_css} px) is smaller than the game's minimum window (300×200 px). Enlarge the window or reduce font size to resume Full mode."
+                    ),
+                    format!("Full temporarily unavailable: viewport {width_css}×{height_css} px is below 300×200."),
+                ),
             },
         }
 }

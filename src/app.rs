@@ -342,6 +342,11 @@ impl App {
         if (width_px as u64).saturating_mul(height_px as u64) > 12_000_000 {
             return FullStatus::ViewportTooLarge { width_px, height_px };
         }
+        let (vw, vh) = crate::ui::css::Css::viewport(cols, rows, cw, ch);
+        let (min_w, min_h) = crate::ui::css::MIN_VIEWPORT;
+        if vw < min_w || vh < min_h {
+            return FullStatus::ViewportTooSmall { width_css: vw as usize, height_css: vh as usize };
+        }
         FullStatus::Available(proto)
     }
 
@@ -386,8 +391,12 @@ impl App {
             self.screen.force_full_redraw = true;
         }
 
-        let w = (cols as f64 * cw as f64).max(320.0);
-        let h = (rows as f64 * ch as f64).max(240.0);
+        // Shimmers live in the game's window coordinates: CSS px of the
+        // viewport in Full mode (`Game.bounds`), device px otherwise.
+        let (w, h) = match full::View::of(&self.screen) {
+            Some(v) => (v.css.vw, v.css.vh),
+            None => ((cols as f64 * cw as f64).max(320.0), (rows as f64 * ch as f64).max(240.0)),
+        };
         let sx = w / self.game.window_w.max(1.0);
         let sy = h / self.game.window_h.max(1.0);
         for shimmer in &mut self.game.shimmers {
@@ -4197,7 +4206,12 @@ mod tests {
             app.state.open_minigame = Some("Wizard tower".into());
             app.game.notes.clear();
             app.render_to_buffer();
-            target(&app, "grimoireSpellBtn-0");
+            if full {
+                // `.row.muted{display:none}` hides the row with its minigame.
+                assert!(app.screen.hits.find_by_id("grimoireSpellBtn-0").is_none());
+            } else {
+                target(&app, "grimoireSpellBtn-0");
+            }
             let (x, y) = target(&app, "mutedScroll");
             for _ in 0..8 {
                 app.handle_mouse(mouse(MouseKind::WheelDown, x, y));
@@ -4356,21 +4370,46 @@ mod tests {
             app.handle_graphics_report(GraphicsReport { width: Some(cw), height: Some(ch), ..Default::default() });
             app.state.upgrades_expanded = true;
             app.game.on_menu = "stats".into();
+            let css = full::View::of(&app.screen).expect("Full mode at every size").css;
             for tab in ["upgrades", "achievs"] {
                 app.state.stats_tab = tab.into();
                 app.render_to_buffer();
+                // A short #centerArea may need scrolling to reach the first crates.
+                for _ in 0..40 {
+                    if app.screen.hits.regions.iter().any(|r| r.id.starts_with("crate-")) {
+                        break;
+                    }
+                    let y = app.state.scroll_get("stats");
+                    app.state.scroll_set("stats", y + 40);
+                    app.render_to_buffer();
+                }
                 let hits = &app.screen.hits;
-                let shelf = hits.regions.iter().find(|r| r.id.starts_with("upgrade-store-")).unwrap();
-                let tile = hits.regions.iter().find(|r| r.id.starts_with("crate-")).unwrap();
-                assert_eq!((tile.w, tile.h), (shelf.w, shelf.h));
-                assert!((shelf.w * cw as i32 - shelf.h * ch as i32).abs() <= cw as i32 / 2);
-                let controls = hits.find_by_id("storeBulk-All").unwrap();
-                let product = hits.find_by_id("product-0").unwrap();
-                assert!(product.y > controls.y && product.y + product.h <= rows as i32);
-                for r in hits.regions.iter().filter(|r| r.id.starts_with("upgrade-store-") || r.id.starts_with("crate-")) {
-                    assert_eq!((r.w, r.h), (tile.w, tile.h), "partially visible {}", r.id);
+                let crates: Vec<_> = hits
+                    .regions
+                    .iter()
+                    .filter(|r| r.id.starts_with("upgrade-store-") || r.id.starts_with("crate-"))
+                    .collect();
+                assert!(crates.iter().any(|r| r.id.starts_with("upgrade-store-")), "store crates at {cols}x{rows}");
+                assert!(crates.iter().any(|r| r.id.starts_with("crate-")), "{tab} crates at {cols}x{rows}");
+                for r in crates {
+                    // `.crate` hovers through its 60px `:before` frame; `.noFrame`
+                    // crates (Statistics) are the bare 48px box.
+                    let px = r.px.expect("Full-mode hit keeps its CSS box");
+                    let sizes: &[f64] = if r.id.starts_with("upgrade-store-") { &[60.0] } else { &[48.0, 60.0] };
+                    let whole = sizes.iter().any(|&s| px[2] == s && px[3] == s);
+                    // A crate cut by its scroll box keeps its width, or its height.
+                    let cut = sizes.iter().any(|&s| (px[2] == s && px[3] < s) || (px[3] == s && px[2] < s));
+                    assert!(whole || cut, "{} is {}x{} at {cols}x{rows}", r.id, px[2], px[3]);
+                    let cells = css.cells(&crate::ui::css::PxRect::new(px[0], px[1], px[2], px[3]));
+                    if !whole || (cells.x, cells.y, cells.w, cells.h) != (r.x, r.y, r.w, r.h) {
+                        continue;
+                    }
                     let target = hits.hit_test(r.x + r.w / 2, r.y + r.h / 2, |hit| hit.on_click.is_some()).unwrap();
-                    assert_eq!(target.id, r.id);
+                    assert_eq!(target.id, r.id, "at {cols}x{rows}");
+                }
+                // Expanded upgrade sections can push the store below the fold.
+                if let (Some(controls), Some(product)) = (hits.find_by_id("storeBulk-All"), hits.find_by_id("product-0")) {
+                    assert!(product.y >= controls.y + controls.h - 1 && product.y < rows as i32);
                 }
             }
         }
@@ -4533,7 +4572,13 @@ mod tests {
         r_app.game.shimmers[0].life = 2.0; // almost done -> exiting right edge!
         r_app.render_to_buffer();
         let hit = r_app.screen.hits.find_by_id(&format!("shimmer-{rid}")).expect("reindeer still visible while exiting right edge");
-        assert!(hit.x + hit.w >= 80, "reindeer should reach right edge before disappearing (x={}, w={})", hit.x, hit.w);
+        // The original translates the 167px sprite to x + boundsW*(1-life/(fps*dur)), x = -128.
+        let s = &r_app.game.shimmers[0];
+        let vw = 80.0 * 10.0;
+        let left = -128.0 + vw * (1.0 - s.life / (r_app.game.fps * s.dur));
+        let px = hit.px.expect("Full-mode hit keeps its CSS box");
+        assert!(((px[0] + px[2] / 2.0) - (left + 167.0 / 2.0)).abs() < 0.01, "reindeer center {:?} vs original left {left}", px);
+        assert!(hit.x + hit.w >= 80, "reindeer should reach the right edge before disappearing (x={}, w={})", hit.x, hit.w);
 
         // 4. Confirm quit Enter option + ask_lumps confirmation on minigames & Santa exact-cost
         let mut q_app = make_fresh_app(80, 24, true);
@@ -4718,11 +4763,20 @@ mod tests {
             sx.game.on_menu = "prefs".into();
             sx.state.scroll_set("options", 0);
             sx.render_to_buffer();
-            for step in 0..16 {
+            // Below the game's 300x200 minimum window Full falls back to Classic.
+            let view = full::View::of(&sx.screen);
+            assert_eq!(view.is_some(), cols * 9 >= 300 && rows * 19 >= 200, "at {cols}x{rows}");
+            if view.is_some_and(|v| v.lay.center.w <= crate::ui::css::SCROLLBAR_W) {
+                // Like the original, a window this narrow leaves no room for #centerArea.
+                continue;
+            }
+            // Full mode scrolls menus in CSS px.
+            let step = if view.is_some() { 40 } else { 1 };
+            for i in 1..=64 {
                 if sx.screen.hits.find_by_id("displayMode-full").is_some() {
                     break;
                 }
-                sx.state.scroll_set("options", step + 1);
+                sx.state.scroll_set("options", i * step);
                 sx.render_to_buffer();
             }
             let mid = sx.compute_layout().mid;

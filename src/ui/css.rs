@@ -77,10 +77,7 @@ impl Css {
         }
         let p = screen.pixels.as_ref()?;
         let (cw, ch) = (p.cw as f64, p.ch as f64);
-        // A 20px-tall cell is a 100% scale terminal; larger cells mean a
-        // high-DPI display, like Electron's devicePixelRatio. Below 100% the
-        // UI keeps 1:1 pixels, as a browser at 100% would.
-        let zoom = ((ch / 20.0 * 4.0).round() / 4.0).max(1.0);
+        let zoom = zoom_for_cell(ch);
         Some(Css {
             zoom,
             cw,
@@ -88,6 +85,12 @@ impl Css {
             vw: screen.width as f64 * cw / zoom,
             vh: screen.height as f64 * ch / zoom,
         })
+    }
+
+    /// The viewport in CSS px for `cols`×`rows` cells of `cw`×`ch` device px.
+    pub fn viewport(cols: usize, rows: usize, cw: usize, ch: usize) -> (f64, f64) {
+        let zoom = zoom_for_cell(ch as f64);
+        (cols as f64 * cw as f64 / zoom, rows as f64 * ch as f64 / zoom)
     }
 
     /// CSS px → cell coordinates (fractional), for existing cell-space APIs.
@@ -160,6 +163,16 @@ impl Css {
         hit
     }
 }
+
+/// Device px per CSS px for a cell `ch` device px tall. A 20px-tall cell is a
+/// 100% scale terminal; larger cells mean a high-DPI display, like Electron's
+/// devicePixelRatio. Below 100% the UI keeps 1:1 pixels, as a browser would.
+fn zoom_for_cell(ch: f64) -> f64 {
+    ((ch / 20.0 * 4.0).round() / 4.0).max(1.0)
+}
+
+/// The Steam build's minimum window (`minWidth`/`minHeight` in `start.js`).
+pub const MIN_VIEWPORT: (f64, f64) = (300.0, 200.0);
 
 /// The game's three columns, from `style.css` (`#sectionLeft`, `.separatorLeft`,
 /// `#sectionMiddle`, `.separatorRight`, `#sectionRight`), in CSS px.
