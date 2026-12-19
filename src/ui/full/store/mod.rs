@@ -6,6 +6,8 @@
 mod paint;
 mod products;
 
+use std::cell::RefCell;
+
 use cookie_engine::data::{Pool, UPGRADES};
 use cookie_engine::GameState;
 
@@ -99,7 +101,7 @@ impl ShelfBox<'_> {
 }
 
 struct StoreLayout<'a> {
-    shelves: Vec<ShelfBox<'a>>,
+    shelves: [Option<ShelfBox<'a>>; Shelf::ALL.len()],
     /// Top of `#products`.
     products: f64,
     /// Scrollable height, `#store:after` included.
@@ -108,24 +110,25 @@ struct StoreLayout<'a> {
 
 /// Stack the sections; `open` says which show every row (`:hover`, or kept
 /// expanded by the shelf toggles of the other display modes).
-fn layout(groups: &[(Shelf, Vec<usize>)], menu: bool, open: impl Fn(Shelf) -> bool) -> StoreLayout<'_> {
+fn layout(groups: &[Vec<usize>; Shelf::ALL.len()], menu: bool, open: impl Fn(Shelf) -> bool) -> StoreLayout<'_> {
     let mut y = TITLE_H;
-    let mut shelves = Vec::with_capacity(groups.len());
-    for (shelf, items) in groups {
+    let shelves = Shelf::ALL.map(|shelf| {
+        let items = &groups[shelf as usize];
         // `RebuildUpgrades` hides empty sections except `#upgrades`.
-        if items.is_empty() && *shelf != Shelf::Upgrades {
-            continue;
+        if items.is_empty() && shelf != Shelf::Upgrades {
+            return None;
         }
-        let menu = if menu && *shelf == Shelf::Upgrades { MENU_H } else { 0.0 };
+        let menu = if menu && shelf == Shelf::Upgrades { MENU_H } else { 0.0 };
         let min_h = menu + shelf.pitch();
-        let h = if open(*shelf) {
+        let h = if open(shelf) {
             (menu + items.len().div_ceil(shelf.cols()) as f64 * shelf.pitch()).max(min_h)
         } else {
             min_h
         };
-        shelves.push(ShelfBox { shelf: *shelf, items, top: y, menu, h });
+        let section = ShelfBox { shelf, items, top: y, menu, h };
         y += BEAM + h;
-    }
+        Some(section)
+    });
     StoreLayout { shelves, products: y, height: y + products::height() + TAIL_H }
 }
 
@@ -160,7 +163,7 @@ fn over(state: &UiState, live: bool, h: &HitRegion) -> bool {
 /// selected or hovered.
 fn pre_style(lit: bool) -> TextStyle<'static> {
     let style = TextStyle::new(Font::new(Family::Tahoma, 14.0).bold().small_caps(), 0xffffffff);
-    if lit { style.shadows(&PRE_GLOW) } else { style.shadows(&PRE_SHADOW).opacity(0.5) }
+    if lit { style.shadows(&PRE_GLOW) } else { style.shadows(&PRE_SHADOW).opacity(0.75) }
 }
 
 /// `.storePre`: `darkNoise.jpg` with a 4px inset shadow.
@@ -175,7 +178,22 @@ fn section_label(screen: &mut ScreenBuffer, css: &Css, g: &GameState, x: f64, y:
     css::text_in(screen, css, &PxRect::new(x + 2.0, y, STORE_W, 13.0), Align::Left, &g.loc.t(label), &style);
 }
 
+// Reuse capacity only. The lists are rebuilt from live state and are bounded
+// by the upgrade catalog, irrespective of how many saves or frames we render.
+#[derive(Default)]
+struct StoreScratch {
+    groups: [Vec<usize>; Shelf::ALL.len()],
+    crates: Vec<Crate>,
+}
+
 pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, sprites: &mut SpriteAtlas, v: &View) {
+    thread_local! {
+        static SCRATCH: RefCell<StoreScratch> = RefCell::new(StoreScratch::default());
+    }
+    SCRATCH.with_borrow_mut(|scratch| render_store(screen, state, g, sprites, v, scratch));
+}
+
+fn render_store(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, sprites: &mut SpriteAtlas, v: &View, scratch: &mut StoreScratch) {
     let css = &v.css;
     let sec = v.lay.right;
     if sec.is_empty() {
@@ -185,7 +203,10 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
     paint::backdrop(screen, sprites, css, g, &sec, 1.0);
 
     let checklist = g.has("Inspired checklist");
-    let mut groups = Shelf::ALL.map(|s| (s, Vec::new()));
+    let StoreScratch { groups, crates } = scratch;
+    for group in groups.iter_mut() {
+        group.clear();
+    }
     for &uid in &g.upgrades_in_store {
         let shelf = match UPGRADES[uid].pool {
             Pool::Toggle => Shelf::Toggle,
@@ -193,7 +214,7 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
             _ if checklist && g.is_vaulted(uid) => Shelf::Vault,
             _ => Shelf::Upgrades,
         };
-        groups[shelf as usize].1.push(uid);
+        groups[shelf as usize].push(uid);
     }
 
     // `:hover` opens a section, which moves everything below it; the section
@@ -202,17 +223,17 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
     let hovered = |lay: &StoreLayout, scroll: f64| {
         let (_, py) = point?;
         let y = py - vp.y + scroll;
-        lay.shelves.iter().find(|s| y >= s.top && y < s.bottom()).map(|s| s.shelf)
+        lay.shelves.iter().flatten().find(|s| y >= s.top && y < s.bottom()).map(|s| s.shelf)
     };
     let max_scroll = |lay: &StoreLayout| (lay.height - vp.h).max(0.0).floor();
     let expanded = [state.switches_expanded, false, state.vault_expanded, state.upgrades_expanded];
     let opener = |hover: Option<Shelf>| move |s: Shelf| hover == Some(s) || expanded[s as usize];
     let prev = state.store_hover.and_then(|i| Shelf::ALL.get(i as usize).copied());
-    let mut lay = layout(&groups, checklist, opener(prev));
+    let mut lay = layout(groups, checklist, opener(prev));
     let mut scroll = (state.scroll_get("buildings") as f64).min(max_scroll(&lay));
     let open = hovered(&lay, scroll);
     if open != prev {
-        lay = layout(&groups, checklist, opener(open));
+        lay = layout(groups, checklist, opener(open));
         scroll = scroll.min(max_scroll(&lay));
     }
     state.store_hover = open.map(|s| s as u8);
@@ -234,8 +255,8 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
         css::text_in(screen, css, &title.inset(8.0, 8.0, 8.0, 8.0), Align::Center, &g.loc.t("Store"), &style);
     }
 
-    for s in &lay.shelves {
-        draw_shelf(screen, state, g, sprites, css, &vp, top, s, open == Some(s.shelf), live);
+    for s in lay.shelves.iter().flatten() {
+        draw_shelf(screen, state, g, sprites, css, &vp, top, s, open == Some(s.shelf), live, crates);
     }
 
     let products_top = top + lay.products;
@@ -275,6 +296,7 @@ fn draw_shelf(
     s: &ShelfBox,
     open: bool,
     live: bool,
+    crates: &mut Vec<Crate>,
 ) {
     let y = top + s.top;
     let section = PxRect::new(vp.x, y, STORE_W, BEAM + s.h);
@@ -287,7 +309,7 @@ fn draw_shelf(
     let shown = s.items.len().min(((body.h / pitch).round() as usize) * cols);
     let vault = s.shelf == Shelf::Vault;
 
-    let mut crates = Vec::with_capacity(shown);
+    crates.clear();
     for (i, &uid) in s.items[..shown].iter().enumerate() {
         let frame = PxRect::new(vp.x + pitch * (i % cols) as f64, body.y + pitch * (i / cols) as f64, pitch, pitch);
         if !visible(vp, &frame) {
@@ -310,26 +332,28 @@ fn draw_shelf(
     let opacity = if vault { 0.5 } else { 1.0 };
 
     // `.upgradeBox { filter: drop-shadow(0 3px 2px #000) }` under the section.
-    paint::drop_shadow(screen, css, "beam300", &beam, 3.0, 2.0, |_, _| 1.0);
-    let frames = sprites.load_image("upgradeFrame.png");
-    let icons = sprites.load_image("icons.png");
-    if let (Some(frames), Some(icons)) = (&frames, &icons) {
-        for c in &crates {
-            let icon = UPGRADES[c.uid].icon;
-            let sx = frame_sx(c);
-            let k = 60.0 / pitch;
-            let key = format!("crate:{},{}:{sx}:{pitch}:{opacity}", icon[0], icon[1]);
-            paint::drop_shadow(screen, css, &key, &c.frame, 3.0, 2.0, |u, v| {
-                let (fu, fv) = (u * k, v * k);
-                let af = paint::alpha_at(frames, sx + fu, fv);
-                let inner = (6.0..54.0).contains(&fu) && (6.0..54.0).contains(&fv);
-                let (ab, ai) = if inner {
-                    (0.25, paint::alpha_at(icons, icon[0] as f64 * 48.0 + fu - 6.0, icon[1] as f64 * 48.0 + fv - 6.0))
-                } else {
-                    (0.0, 0.0)
-                };
-                (1.0 - (1.0 - af) * (1.0 - ab) * (1.0 - ai)) * opacity
-            });
+    if screen.css_filters {
+        paint::drop_shadow(screen, css, "beam300", &beam, 3.0, 2.0, |_, _| 1.0);
+        let frames = sprites.load_image("upgradeFrame.png");
+        let icons = sprites.load_image("icons.png");
+        if let (Some(frames), Some(icons)) = (&frames, &icons) {
+            for c in crates.iter() {
+                let icon = UPGRADES[c.uid].icon;
+                let sx = frame_sx(c);
+                let k = 60.0 / pitch;
+                let key = format!("crate:{},{}:{sx}:{pitch}:{opacity}", icon[0], icon[1]);
+                paint::drop_shadow(screen, css, &key, &c.frame, 3.0, 2.0, |u, v| {
+                    let (fu, fv) = (u * k, v * k);
+                    let af = paint::alpha_at(frames, sx + fu, fv);
+                    let inner = (6.0..54.0).contains(&fu) && (6.0..54.0).contains(&fv);
+                    let (ab, ai) = if inner {
+                        (0.25, paint::alpha_at(icons, icon[0] as f64 * 48.0 + fu - 6.0, icon[1] as f64 * 48.0 + fv - 6.0))
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    (1.0 - (1.0 - af) * (1.0 - ab) * (1.0 - ai)) * opacity
+                });
+            }
         }
     }
 

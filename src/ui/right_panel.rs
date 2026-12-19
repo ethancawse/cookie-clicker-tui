@@ -5,15 +5,15 @@ use cookie_engine::state::GAME_FPS;
 use cookie_engine::GameState;
 
 use crate::tui::screen::{
-    BlitOpts, HitAction, HitRegion, ScreenBuffer, TooltipSource, WheelAction, ATTR_BOLD, ATTR_SANS,
-    ATTR_SERIF, THEME,
+    display_width, BlitOpts, HitAction, HitRegion, ScreenBuffer, TooltipSource, WheelAction,
+    ATTR_BOLD, ATTR_SANS, THEME,
 };
 use crate::tui::sprites::SpriteAtlas;
 use crate::ui::helpers::{building_name, fmt, fmt_seconds, fmt_time, get_building_badge};
 use crate::ui::minimal::{amount, heading, meter, pair, BAND, BRASS, CORAL, MINT, SKY};
 use crate::ui::menu_style::{
     button, caption, crate_box_real, crate_icon_size, crate_size, divider_real, label_left,
-    section, ButtonOpts, MENU,
+    section, ButtonOpts, CLASSIC, MENU,
 };
 use crate::ui::state::{PanelRect, UiState};
 
@@ -380,51 +380,100 @@ pub fn draw_price(
     screen.draw_overlay_text(x + 2.0, y, amount, fg, room, 1.0);
 }
 
-fn draw_count(
+fn draw_classic_product(
     screen: &mut ScreenBuffer,
-    x: i32,
-    y: f64,
-    w: i32,
-    digits: &str,
-    bright: bool,
-    serif: bool,
+    sprites: &mut SpriteAtlas,
+    g: &GameState,
+    rect: PanelRect,
+    bid: usize,
+    mystery: bool,
+    hover: bool,
+    price: f64,
 ) {
-    let fg = if bright { 0xffedca } else { 0xd2c2a8 };
-    if let Some(p) = &mut screen.pixels {
-        let attr = if serif { ATTR_SERIF } else { ATTR_BOLD };
-        let (cw, ch) = (p.cw, p.ch);
-        for scale in [2.05, 1.75, 1.5, 1.25, 1.0] {
-            let width = p.measure_label(digits, scale, attr);
-            if width == 0 || width > (w - 1) as usize * cw {
-                continue;
-            }
-            let track_px = if digits.len() > 1 { -1 } else { 0 };
-            let eff_w = width.saturating_sub((digits.len().saturating_sub(1)) * (-track_px) as usize);
-            let top = y + (3.0 - (ch as f64 * scale).round() / ch as f64) / 2.0;
-            let left = (x + w) as f64 - 0.5 - eff_w as f64 / cw as f64;
-            // REAL `.product .content .owned` (`style.css:2519-2529`, `main.js:8568`):
-            // `<div class="title owned">` — Merriweather-Black `40px`, `opacity: 0.2; color: #000;
-            // text-shadow: 0px 0px 8px #fff; letter-spacing: -2.5px;` flattened as a CSS opacity group.
-            // On dimmed/unaffordable tiles (`.product { opacity: 0.6 }`), scale opacity accordingly.
-            let (ink_col, sh_col, op) = if bright {
-                (0x000000, Some(0xffffff), 0.22)
-            } else {
-                (0x000000, Some(0xffffff), 0.20)
+    let PanelRect { x, y, w, h } = rect;
+    let obj = &g.buildings[bid];
+    let buying = g.buy_mode == 1;
+    let ready = if buying { g.cookies >= price } else { obj.amount > 0 };
+    let ink = if mystery { CLASSIC.muted } else { CLASSIC.ink };
+    let accent = if !ready { CORAL } else if buying { MINT } else { BRASS };
+    let bg = if hover { CLASSIC.hover } else if bid % 2 == 0 { CLASSIC.row } else { CLASSIC.base };
+    let pad = i32::from(w >= 16);
+    screen.fill_rect(x, y, w, h, ' ', ink, Some(bg), 0);
+    if pad > 0 {
+        let stripe = if hover { BRASS } else if ready { accent } else { CLASSIC.rule };
+        screen.draw_v_line(x, y, h, stripe, None, '▌');
+    }
+
+    // Keep a usable text column before allocating space for the icon.
+    let mut left = x + pad;
+    let right = x + w - pad;
+    if h > 1 && w >= 20 {
+        let icon_w = (h as f64 / screen.cell_aspect()).round().clamp(3.0, 7.0);
+        let business = g.season == "fools";
+        let icon = if !business && !mystery && bid == 1 && g.elder_wrath > 0 {
+            let gx = if g.prefs.not_scary { 3 } else { (g.elder_wrath as usize - 1).min(2) };
+            sprites.get_sprite("buildings.png", gx * 64, 128, 64, 64, icon_w, h as f64)
+        } else {
+            sprites.get_building_icon(BUILDINGS[bid].icon, mystery, icon_w, h as f64, business)
+        };
+        if let Some(icon) = icon {
+            let opts = BlitOpts {
+                brightness: if hover { 1.18 } else if ready { 1.0 } else { 0.78 },
+                ..Default::default()
             };
-            if screen.draw_pixel_label_styled(digits, left, top, ink_col, sh_col, op, scale, attr, track_px) {
-                return;
-            }
-            break;
+            screen.blit_sprite(&icon, left as f64, y as f64, &opts);
+        }
+        left += icon_w as i32 + 1;
+    }
+
+    let room = right - left;
+    let name = if mystery { "???".into() } else { building_name(g, bid) };
+    let mut end = right;
+    if obj.amount > 0 {
+        let qty = format!("×{}", obj.amount);
+        let len = display_width(&qty) as i32;
+        if room >= len + if h == 1 { 9 } else { 4 } {
+            screen.draw_right(left, y, room, &qty, BRASS, None, ATTR_BOLD);
+            end -= len + 1;
         }
     }
-    screen.draw_overlay_text(
-        (x + w - digits.len() as i32 - 1) as f64,
-        y,
-        digits,
-        fg,
-        digits.len().max(1),
-        1.0,
-    );
+    let budget = if h == 1 { ((end - left) / 2).max(5).min((end - left - 2).max(1)) } else { room };
+    let mut cost = amount(g, price, 0, budget - i32::from(!buying));
+    if !buying { cost.insert(0, '+'); }
+    let price_w = (display_width(&cost) as i32).min(end - left);
+    if h == 1 {
+        screen.draw_right(left, y, end - left, &cost, accent, None, 0);
+        end -= price_w + 1;
+    } else {
+        let marker = i32::from(price_w + 2 <= room) * 2;
+        if marker > 0 {
+            screen.set_cell(left, y + 1, '●', BRASS, None, 0);
+        }
+        screen.draw_text(left + marker, y + 1, &cost, accent, None, ATTR_BOLD, (room - marker) as usize);
+    }
+    screen.draw_text(left, y, &name, ink, None, ATTR_BOLD, (end - left).max(0) as usize);
+
+    if h == 3 {
+        let rate = g.cookies_ps * (1.0 - g.cps_sucked);
+        if buying && !ready && price > 0.0 {
+            let mut bar = room;
+            if rate > 0.0 {
+                let seconds = (price - g.cookies) / rate;
+                if seconds < 3_600_000.0 {
+                    let eta = fmt_seconds(seconds);
+                    if room >= eta.len() as i32 + 5 {
+                        screen.draw_right(left, y + 2, room, &eta, CLASSIC.muted, None, 0);
+                        bar -= eta.len() as i32 + 1;
+                    }
+                }
+            }
+            meter(screen, left, y + 2, bar, g.cookies / price, SKY);
+        } else if obj.amount > 0 {
+            let output = amount(g, obj.stored_total_cps * g.global_cps_mult, 1, room - 2);
+            let indent = if price_w + 2 <= room && display_width(&output) as i32 + 4 <= room { 2 } else { 0 };
+            screen.draw_text(left + indent, y + 2, &format!("{output}/s"), CLASSIC.muted, None, 0, (room - indent) as usize);
+        }
+    }
 }
 
 pub fn render_right_panel(
@@ -438,7 +487,7 @@ pub fn render_right_panel(
     let mouse = state.mouse;
 
     let minimal = screen.minimal;
-    let store_bg = if minimal { THEME.bg_deep } else { 0x0c0c0c };
+    let store_bg = if minimal { THEME.bg_deep } else { CLASSIC.well };
     screen.fill_rect(x, y, w, h, ' ', THEME.text, Some(store_bg), 0);
     screen.push_clip(x, y, w, h);
     if !minimal && screen.pixels.is_some() {
@@ -450,8 +499,8 @@ pub fn render_right_panel(
 
     let (crate_w, crate_h) = shelf_item_size(screen, w);
     let cols_per_row = ((w - 1) / crate_w).max(1) as usize;
-    if minimal {
-        screen.fill_rect(x, y, w, 1, ' ', BRASS, Some(BAND), 0);
+    if minimal || screen.pixels.is_none() {
+        screen.fill_rect(x, y, w, 1, ' ', BRASS, Some(if minimal { BAND } else { CLASSIC.row }), 0);
         let (toggle, tw) = if w >= 20 {
             (if state.compact_store { "[C] Details" } else { "[C] Compact" }, 13)
         } else { ("[C]", 4) };
@@ -673,7 +722,7 @@ pub fn render_right_panel(
         .max(1);
     let collapsed = if minimal { (h as usize / 6).clamp(1, 6).min(available) } else { 1 };
     // REAL `.storeSection` header on top of `panelHorizontal.png` (`style.css:2090-2134`)
-    let upg_hdr_bg = if minimal { THEME.bg_deep } else { 0x161210 };
+    let upg_hdr_bg = if minimal { THEME.bg_deep } else { CLASSIC.base };
     if minimal || screen.pixels.is_none() {
         screen.fill_rect(x, cur_y, w, 1, ' ', THEME.gold, Some(upg_hdr_bg), 0);
     } else {
@@ -771,13 +820,15 @@ pub fn render_right_panel(
         );
     }
 
-    if minimal {
-        let keys = if w >= 20 { "Ctrl ×10  Shift ×100" } else { "Bulk" };
+    let hint = if minimal { THEME.text_muted } else { CLASSIC.muted };
+    if minimal || screen.pixels.is_none() {
+        let keys = if !minimal && w >= 26 && w < 34 { "Ctrl ×10    Shift ×100" }
+            else if w >= 20 { "Ctrl ×10  Shift ×100" } else { "Bulk" };
         if w >= 34 {
             screen.draw_text(x + 1, cur_y, "Buildings", BRASS, None, ATTR_BOLD, 9);
-            screen.draw_right(x, cur_y, w - 1, keys, THEME.text_muted, None, 0);
+            screen.draw_right(x, cur_y, w - 1, keys, hint, None, 0);
         } else {
-            screen.draw_centered(x, cur_y, w, keys, THEME.text_muted, Some(store_bg), 0);
+            screen.draw_centered(x, cur_y, w, keys, hint, Some(store_bg), 0);
         }
     } else {
         // REAL `panelHorizontal.png` + `panelGradientLeft/Right.png` separator above Buildings
@@ -785,61 +836,32 @@ pub fn render_right_panel(
     }
     cur_y += 1;
 
-    // REAL `#storeBulk` (`style.css:2633-2681`): `darkNoise.jpg` bar with Buy/Sell stacked left
-    // (`opacity: 0.5` unselected, glowing bright when selected) and 1 / 10 / 100 across right!
-    let stacked = !minimal && h >= 30 && cur_y + 5 <= y + h;
-    let bar_h = if stacked { 2 } else { 1 };
-    let ctrl_bg = if minimal { THEME.bg_panel_alt } else { 0x161616 };
-    if minimal || screen.pixels.is_none() {
-        screen.fill_rect(x, cur_y, w, bar_h, ' ', THEME.text, Some(ctrl_bg), 0);
-    } else {
-        screen.draw_tiled_bg(sprites, "darkNoise.jpg", x, cur_y, w, bar_h, 0, 0, 0.0, None);
-    }
-    if !minimal && screen.pixels.is_some() {
-        let mut bulk_tip = HitRegion::new("storeBulkTip", x, cur_y, w, bar_h, 16);
-        bulk_tip.tooltip = Some(TooltipSource::Static(
-            "You can also press <b>Ctrl</b> to bulk-buy or sell <b>10</b> of a building at a time, or <b>Shift</b> for <b>100</b>.".to_string(),
-        ));
-        screen.add_hit(bulk_tip);
-    }
-    let mode_w = if minimal { (w / 5).clamp(1, 6) } else if stacked { 6 } else { 5 };
-    for (i, (label, id, fg, bg)) in [
-        ("Buy", "storeBuyMode", 0x66ff66, 0x243822),
-        ("Sell", "storeSellMode", 0xff6666, 0x3b1b1b),
-    ].into_iter().enumerate() {
+    // At small widths, give quantities their own row rather than clipping "100" to "1…".
+    let stacked = !minimal && w < 22 && cur_y + 3 <= y + h;
+    let ctrl_bg = if minimal { THEME.bg_panel_alt } else { CLASSIC.row };
+    screen.fill_rect(x, cur_y, w, 1, ' ', THEME.text, Some(ctrl_bg), 0);
+    let mode_w = if minimal { (w / 5).clamp(1, 6) } else if stacked { w / 2 } else { (w / 4).clamp(1, 6) };
+    for (i, (label, id, fg)) in [("Buy", "storeBuyMode", MINT), ("Sell", "storeSellMode", CORAL)].into_iter().enumerate() {
         let active = (i == 0) == (g.buy_mode == 1);
-        let bx = if stacked { x + 1 } else { x + i as i32 * mode_w };
-        let by = if stacked { cur_y + i as i32 } else { cur_y };
-        let hot = mouse.y == by && mouse.x >= bx && mouse.x < bx + mode_w;
-        if !minimal && screen.pixels.is_some() {
-            // REAL `.storePre` / `.storePreButton` (`style.css:2633-2657`):
-            // white `#fff` at `opacity: 1.0` when selected/hovered, `0.50` unselected (NOT green/red).
-            caption(screen, bx as f64, by as f64, mode_w as f64, label, 0xffffff, 0.90, if active || hot { 1.0 } else { 0.50 }, false);
-            let mut hit = HitRegion::new(id, bx, by, mode_w, 1, 17);
-            hit.on_click = Some(HitAction::StoreBulk(i as i32));
-            screen.add_hit(hit);
-        } else {
-            let mode_label = if mode_w < 4 { &label[..1] } else { label };
-            let fg = if minimal { if i == 0 { MINT } else { CORAL } } else { fg };
-            button(screen, state, bx, by, mode_w, mode_label, ButtonOpts {
-                id: id.into(), z: 17, active,
-                fg: Some(if active { fg } else { THEME.text_muted }),
-                bg: Some(if active && !minimal { bg } else { ctrl_bg }),
-                on_click: Some(HitAction::StoreBulk(i as i32)),
-                ..Default::default()
-            });
-        }
+        let bx = x + i as i32 * mode_w;
+        let width = if stacked && i == 1 { w - mode_w } else { mode_w };
+        button(screen, state, bx, cur_y, width, if width < 4 { &label[..1] } else { label }, ButtonOpts {
+            id: id.into(), z: 17, active,
+            fg: Some(if active { fg } else { hint }),
+            on_click: Some(HitAction::StoreBulk(i as i32)),
+            ..Default::default()
+        });
     }
+    cur_y += i32::from(stacked);
     let bulks = [("1", 1), ("10", 10), ("100", 100), ("All", -1)];
     let count = if g.buy_mode == -1 { 4 } else { 3 };
-    let start = x + if stacked { 8 } else { mode_w * 2 };
+    let start = x + if stacked { 0 } else { mode_w * 2 };
     let room = w - (start - x);
     for (i, &(label, val)) in bulks[..count].iter().enumerate() {
-        // Keep 1 / 10 / 100 fixed in slots 0..3; `All` is `visibility: hidden` when buying (`main.js:8537`).
-        let slots = if minimal { count as i32 } else { 4 };
+        let slots = count as i32;
         let bx = start + room * i as i32 / slots;
         let bw = start + room * (i + 1) as i32 / slots - bx;
-        let hot = mouse.y >= cur_y && mouse.y < cur_y + bar_h && mouse.x >= bx && mouse.x < bx + bw;
+        let hot = mouse.y == cur_y && mouse.x >= bx && mouse.x < bx + bw;
         let active = g.buy_bulk == val;
         if minimal {
             button(screen, state, bx, cur_y, bw, label, ButtonOpts {
@@ -850,26 +872,16 @@ pub fn render_right_panel(
             });
             continue;
         }
-        let fg = 0xffffff;
-        if (hot || active) && screen.pixels.is_none() {
-            screen.fill_rect(bx, cur_y, bw, bar_h, ' ', fg, Some(0x262626), 0);
-        }
-        caption(
-            screen,
-            bx as f64,
-            cur_y as f64 + (bar_h - 1) as f64 / 2.0,
-            bw as f64,
-            label,
-            fg,
-            0.96,
-            if active || hot { 1.0 } else { 0.50 },
-            false,
-        );
-        let mut hit = HitRegion::new(format!("storeBulk-{label}"), bx, cur_y, bw, bar_h, 17);
+        let (fg, bg) = if active { (CLASSIC.well, if hot { CLASSIC.ink } else { BRASS }) }
+            else if hot { (CLASSIC.ink, CLASSIC.hover) }
+            else { (CLASSIC.muted, ctrl_bg) };
+        screen.fill_rect(bx, cur_y, bw, 1, ' ', fg, Some(bg), 0);
+        screen.draw_centered(bx, cur_y, bw, label, fg, None, ATTR_BOLD);
+        let mut hit = HitRegion::new(format!("storeBulk-{label}"), bx, cur_y, bw, 1, 17);
         hit.on_click = Some(HitAction::StoreBulk(i as i32 + 2));
         screen.add_hit(hit);
     }
-    cur_y += bar_h;
+    cur_y += 1;
 
     let visible_buildings = get_visible_store_buildings(g);
     let bld_area_h = (y + h - cur_y).max(0);
@@ -895,16 +907,12 @@ pub fn render_right_panel(
 
     let needs_bar = visible_buildings.len() > visible_rows;
     let list_w = if needs_bar { w - 1 } else { w };
-    let pixel_mode = screen.pixels.is_some();
-    let business = g.season == "fools";
     for i in 0..visible_rows {
         let idx = cur_bld_scroll + i;
         if idx >= visible_buildings.len() {
             break;
         }
         let (bid, mystery) = visible_buildings[idx];
-        let obj = &g.buildings[bid];
-        let def = &BUILDINGS[bid];
         let ry = cur_y + (i as i32) * card_h;
         let hover = mouse.y >= ry && mouse.y < ry + card_h && mouse.x >= x && mouse.x < x + list_w;
 
@@ -921,233 +929,15 @@ pub fn render_right_panel(
             TooltipSource::Building(bid)
         });
         screen.add_hit(phit);
+        let card = PanelRect { x, y: ry, w: list_w, h: card_h };
         if minimal {
-            draw_product(screen, g, PanelRect { x, y: ry, w: list_w, h: card_h }, bid, mystery, hover, price);
-            continue;
-        }
-        let can_afford = if g.buy_mode == 1 {
-            g.cookies >= price
+            draw_product(screen, g, card, bid, mystery, hover, price);
         } else {
-            obj.amount > 0
-        };
-        let disp_name = if mystery {
-            "???".to_string()
-        } else {
-            building_name(g, bid)
-        };
-        let mut price_str = fmt(g, price, 0);
-        if g.buy_mode != 1 {
-            price_str.insert(0, '+');
-        }
-        let price_color = if can_afford {
-            0x66ff66
-        } else {
-            0xff5959
-        };
-        let amt_str = if obj.amount > 0 {
-            obj.amount.to_string()
-        } else {
-            String::new()
-        };
-
-        if card_h == 3 {
-            let selling = g.buy_mode == -1;
-            let top_bg = if hover {
-                if can_afford { 0x96856e } else { 0x4f4439 }
-            } else if can_afford {
-                if idx % 2 == 0 { 0x7a6c59 } else { 0x706351 }
-            } else if idx % 2 == 0 {
-                0x332c25
-            } else {
-                0x2b251f
-            };
-            if !pixel_mode {
-                screen.fill_rect(x, ry, list_w, 3, ' ', THEME.text_bright, Some(top_bg), 0);
-            }
-
-            if let Some(tile) = sprites.get_sprite(
-                "storeTile.jpg",
-                0,
-                (3 - idx % 4) * 64,
-                300,
-                64,
-                list_w as f64,
-                3.0,
-            ) {
-                // REAL `.product` (`style.css:2421, 2448, 2457`): enabled=1.0, disabled=0.6, hover=1.15
-                let b_val = (if hover { 1.15 } else { 1.0 }) * (if can_afford { 1.0 } else { 0.60 });
-                let opts = BlitOpts {
-                    brightness: if pixel_mode { b_val } else { b_val * 0.72 },
-                    tint: if selling {
-                        Some([210.0, 28.0, 28.0, if hover { 0.28 } else { 0.20 }])
-                    } else {
-                        None
-                    },
-                    keep_text: false,
-                    ..Default::default()
-                };
-                screen.blit_sprite(&tile, x as f64, ry as f64, &opts);
-            }
-
-            let icon_w = (3.0 / screen.cell_aspect()).round().clamp(4.0, 8.0) as i32;
-            // `main.js:8140-8160, 8795-8800`: Business Day uses `[2, me.icon]` / `[3, me.icon]`,
-            // while Grandmapocalypse swaps Grandma's unlocked icon across row 2 of `buildings.png`.
-            let bld_sp = if !business && !mystery && bid == 1 && g.elder_wrath > 0 {
-                let gx = if g.prefs.not_scary { 3 } else { (g.elder_wrath as usize).saturating_sub(1).min(2) };
-                sprites.get_sprite("buildings.png", gx * 64, 2 * 64, 64, 64, icon_w as f64, 3.0)
-            } else {
-                sprites.get_building_icon(def.icon, mystery, icon_w as f64, 3.0, business)
-            };
-            if let Some(bld_sp) = bld_sp {
-                let opts = BlitOpts {
-                    brightness: if mystery {
-                        0.85
-                    } else if can_afford {
-                        if hover { 1.15 } else { 1.0 }
-                    } else {
-                        0.62
-                    },
-                    ..Default::default()
-                };
-                screen.blit_sprite(&bld_sp, x as f64, ry as f64, &opts);
-            }
-
-            let info_x = x + icon_w + 1;
-            let room = list_w - (info_x - x);
-            let count_w = if amt_str.is_empty() {
-                0
-            } else if pixel_mode {
-                (amt_str.len() as i32 * 2 + 2).min((room - 13).max(amt_str.len() as i32 + 1))
-            } else {
-                amt_str.len() as i32 + 2
-            };
-            let name_w = (room - count_w).max(1);
-            let title_y = ry as f64 + if pixel_mode { 0.22 } else { 0.0 };
-            let name_fg = if mystery { 0xcebfab } else { THEME.text_bright };
-
-            let mut drew_serif = false;
-            if pixel_mode && !g.prefs.monospace {
-                let p = screen.pixels.as_mut().unwrap();
-                for scale in [1.43, 1.3, 1.15, 1.0, 0.88, 0.76] {
-                    let width = p.measure_label(&disp_name, scale, ATTR_SERIF);
-                    if width > 0 && width <= name_w as usize * p.cw {
-                        drew_serif = screen.draw_pixel_label(
-                            &disp_name, info_x as f64, title_y + (1.43 - scale) * 0.5,
-                            name_fg, 1.0, scale, ATTR_SERIF,
-                        );
-                        break;
-                    }
-                }
-            }
-            if !drew_serif {
-                screen.draw_overlay_text(info_x as f64, title_y, &disp_name, name_fg, name_w as usize, 1.0);
-            }
-            if !amt_str.is_empty() {
-                draw_count(
-                    screen,
-                    x + list_w - count_w,
-                    ry as f64,
-                    count_w,
-                    &amt_str,
-                    can_afford,
-                    !g.prefs.monospace,
-                );
-            }
-
-            let bulk_tag = if g.buy_bulk == -1 {
-                " (All)".to_string()
-            } else if g.buy_bulk > 1 {
-                format!(" ×{}", g.buy_bulk)
-            } else {
-                String::new()
-            };
-            draw_price(
-                screen,
-                sprites,
-                info_x as f64,
-                ry as f64 + if pixel_mode { 1.61 } else { 1.0 },
-                &format!("{price_str}{bulk_tag}"),
-                price_color,
-                if pixel_mode { name_w } else { room - 1 },
-            );
-        } else if card_h == 2 {
-            let card_bg = if hover {
-                if can_afford { 0x8c7c66 } else { 0x473e34 }
-            } else if can_afford {
-                if idx % 2 == 0 { 0x6e6150 } else { 0x635747 }
-            } else if idx % 2 == 0 {
-                0x2e2822
-            } else {
-                0x26211c
-            };
-            screen.fill_rect(x, ry, list_w, 2, ' ', THEME.text_bright, Some(card_bg), 0);
-            let bld_sp = if !business && !mystery && bid == 1 && g.elder_wrath > 0 {
-                let gx = if g.prefs.not_scary { 3 } else { (g.elder_wrath as usize).saturating_sub(1).min(2) };
-                sprites.get_sprite("buildings.png", gx * 64, 2 * 64, 64, 64, 4.0, 2.0)
-            } else {
-                sprites.get_building_icon(def.icon, mystery, 4.0, 2.0, business)
-            };
-            if let Some(bld_sp) = bld_sp {
-                let opts = BlitOpts {
-                    fallback_bg: Some(card_bg),
-                    brightness: if can_afford { 1.0 } else { 0.6 },
-                    ..Default::default()
-                };
-                screen.blit_sprite(&bld_sp, (x + 1) as f64, ry as f64, &opts);
-            }
-            let info_x = x + 6;
-            let count_w = if amt_str.is_empty() { 0 } else { amt_str.len() as i32 + 1 };
-            screen.draw_text(
-                info_x,
-                ry,
-                &disp_name,
-                THEME.text_bright,
-                Some(card_bg),
-                ATTR_BOLD,
-                (list_w - 7 - count_w).max(4) as usize,
-            );
-            if !amt_str.is_empty() {
-                screen.draw_right(info_x, ry, (list_w - 7).max(3), &amt_str, 0xf0dfb8, Some(card_bg), ATTR_BOLD);
-            }
-            draw_price(screen, sprites, info_x as f64, (ry + 1) as f64, &price_str, price_color, (list_w - 7).max(4));
-        } else {
-            let row_bg = if hover {
-                0x4a3e30
-            } else if can_afford {
-                0x362e25
-            } else {
-                0x1c1814
-            };
-            screen.fill_rect(x, ry, list_w, 1, ' ', THEME.text, Some(row_bg), 0);
-            let right_part = if amt_str.is_empty() {
-                price_str.clone()
-            } else {
-                format!("{price_str} [{amt_str}]")
-            };
-            let rw = (right_part.len() as i32).min((list_w as f64 * 0.62) as i32);
-            let name_w = (list_w - rw - 3).max(4);
-            screen.draw_text(
-                x + 1,
-                ry,
-                &disp_name,
-                if can_afford { THEME.text_bright } else { THEME.text_muted },
-                Some(row_bg),
-                if can_afford { ATTR_BOLD } else { 0 },
-                name_w as usize,
-            );
-            screen.draw_right(
-                x + 1 + name_w + 1,
-                ry,
-                (list_w - 3 - name_w).max(4),
-                &right_part,
-                price_color,
-                Some(row_bg),
-                0,
-            );
+            draw_classic_product(screen, sprites, g, card, bid, mystery, hover, price);
         }
     }
 
-    if minimal && !needs_bar && w >= 22 && bld_area_h - visible_buildings.len() as i32 * card_h >= 6 {
+    if !needs_bar && w >= 22 && bld_area_h - visible_buildings.len() as i32 * card_h >= 6 {
         let fy = y + h - 5;
         heading(screen, x + 1, fy, w - 2, "Shortcuts");
         for (i, (action, key)) in [("Buy / sell", "B"), ("Sell one", "Right click"), ("Save", "Ctrl+S"), ("Help", "?")].iter().enumerate() {

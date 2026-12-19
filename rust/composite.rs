@@ -92,13 +92,23 @@ impl Surface<'_> {
 
         // Pre-bucket active draws per row so row workers touch only intersecting sprites
         // and stay completely L1-cache local on `row_colors`.
-        let mut row_draws: Vec<Vec<usize>> = vec![Vec::new(); rows];
+        thread_local! {
+            static BINS: std::cell::RefCell<Vec<Vec<usize>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut row_draws = BINS.take();
+        row_draws.resize_with(rows, Vec::new);
+        for bin in &mut row_draws {
+            bin.clear();
+        }
         for (order, d) in draws.iter().enumerate() {
             if d.opacity <= 0.0 || d.columns.is_empty() {
                 continue;
             }
             for y in d.rows.clone() {
-                row_draws[y].push(order);
+                let start = y * columns;
+                if self.first[start + d.columns.start..start + d.columns.end].iter().any(|&first| first as usize <= order) {
+                    row_draws[y].push(order);
+                }
             }
         }
 
@@ -206,6 +216,7 @@ impl Surface<'_> {
                 compose_row(y, row_colors);
             }
         }
+        BINS.set(row_draws);
         Ok(())
     }
 }

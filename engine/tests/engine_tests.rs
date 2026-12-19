@@ -76,6 +76,31 @@ fn wrinklers_spawn_suck_and_pop_with_bonus() {
 }
 
 #[test]
+fn idle_ticks_follow_milk_thresholds_and_replaced_special_tabs() {
+    let mut g = GameState::new();
+    let hat = upgrade_id_by_name("A festive hat").unwrap();
+    let egg = upgrade_id_by_name("A crumbly egg").unwrap();
+    g.upgrades[egg].bought = true;
+    g.achievements_owned = 12;
+    g.logic();
+    assert!(!g.has_unlocked("Kitten helpers"));
+    assert_eq!(g.special_tabs, ["dragon"]);
+    g.special_tab = "dragon".into();
+    g.upgrades[hat].bought = true;
+    g.achievements_owned = 13;
+    g.logic();
+    assert!(g.has_unlocked("Kitten helpers") && !g.has_unlocked("Kitten workers"));
+    assert_eq!(g.special_tabs, ["santa", "dragon"]);
+    assert_eq!(g.special_tab, "dragon");
+    g.upgrades[egg].bought = false;
+    g.achievements_owned = 350;
+    g.logic();
+    assert!(g.has_unlocked("Kitten strategists"));
+    assert_eq!(g.special_tabs, ["santa"]);
+    assert!(g.special_tab.is_empty());
+}
+
+#[test]
 fn specials_santa_dragon_gifts_and_sesame() {
     let mut g = GameState::new();
     g.now_override = Some(1_700_000_000_000.0);

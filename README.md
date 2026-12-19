@@ -48,7 +48,9 @@ Switch modes live anytime with **`F7`** or **Options → Display** (without clos
 - **1:1 v2.053 Engine (`cookie-engine`):** Zero-dependency Rust port of all 20 buildings, 875 upgrades, 643 achievements, 25 milks, 5 seasons, wrinklers, sugar lumps, Krumblor & Santa, Ascension constellation, 15 languages, and wire-compatible save import/export.
 - **All 4 Minigames:** Garden, Stock Market, Pantheon, and Grimoire — fully interactive with mouse and keyboard.
 - **Built-In Updater:** Quietly checks GitHub Releases on startup and offers a one-click in-game update prompt (verifies SHA-256, replaces the binary, and restarts straight back into your saved bakery). Also runnable anytime via `cookie-clicker-tui --update` or disabled with `--no-update-check`.
-- **Independent Eco Mode:** Pass `--eco` (or toggle in Options) for an 8 FPS render cap with normal 30 FPS game speed in any display mode.
+- **Frame rate:** All modes target 30 FPS. The first Space press redraws immediately; held repeats share animation frames. Pass `--eco` or toggle **Eco mode** in Options to cap rendering at 8 FPS without slowing the game.
+- **Switching windows:** Visible windows keep animating without keyboard focus. **Music in background** controls playback separately. Terminals with visibility reports can pause drawing for hidden tabs. On Windows, the game also checks for a minimized or fully covered terminal and estimates tab switches when Windows Terminal stays active. An inactive split pane can look like a hidden tab until you move the pointer over it. Production and autosaves continue either way.
+- **Options:** Dimmed or N/A settings are unavailable in the current mode. Use your terminal's fullscreen shortcut (Alt+Enter in Windows Terminal).
 - **Freely Resizable:** Adapts cleanly to any terminal size, from ultrawide down to tiny single-pane windows.
 
 <details>

@@ -10,7 +10,7 @@ use crate::tui::font::RgbaBitmap;
 use crate::tui::screen::{BlitOpts, ScreenBuffer};
 use crate::tui::sprites::{resample_region, DecodedImage, SpriteAtlas};
 use crate::tui::text::gaussian_blur;
-use crate::ui::css::{Css, PxRect};
+use crate::ui::css::{self, Css, PxRect};
 
 /// Premultiplied texel; transparent outside `b` (`[x0, y0, x1, y1]`).
 #[inline]
@@ -387,6 +387,10 @@ pub(super) fn drop_shadowed(
     shadow: (f64, f64, f64, u32),
     opts: &BlitOpts,
 ) {
+    if !screen.css_filters {
+        css::image(screen, sprites, css, file, src, dst, opts);
+        return;
+    }
     let Some(img) = sprites.load_image(file) else {
         return;
     };
@@ -399,7 +403,7 @@ pub(super) fn drop_shadowed(
     }
     let (dx, dy, blur, color) = shadow;
     let pad = ((blur * 1.5 + dx.abs().max(dy.abs())) * z).ceil() as usize + 1;
-    let key = format!("asc-drop:{file}:{sx},{sy},{sw},{sh}:{w}x{h}:{dx},{dy},{blur},{color:08x}");
+    let key = format!("asc-drop:{file}:{sx},{sy},{sw},{sh}:{w}x{h}:{z}:{dx},{dy},{blur},{color:08x}");
     let Some(bmp) = screen.cached_surface(&key, || {
         let base = resample_region(&img, sx, sy, sw, sh, w, h);
         let (bw, bh) = (w + 2 * pad, h + 2 * pad);

@@ -1,6 +1,9 @@
 //! `#products`: the `#storeBulk` bar and one 64px `.product` per building.
 
+use std::cell::RefCell;
+
 use cookie_engine::data::BUILDINGS;
+use cookie_engine::loc::LocEntry;
 use cookie_engine::GameState;
 
 use super::{hit, over, paint, pre_bar, pre_style, section_label, visible, BEAM};
@@ -52,7 +55,12 @@ pub(super) fn render(
         bulk_bar(screen, state, g, sprites, css, vp, &bar, live);
     }
 
-    let selling = g.buy_mode == -1;
+    // Only the last CSS-space layout per product; screen owns the device
+    // bitmaps. Prices, affordability, hover, and hits still update every frame.
+    thread_local! {
+        static TEXT: RefCell<[ProductText; BUILDINGS.len()]> = RefCell::new(std::array::from_fn(ProductText::new));
+    }
+    let multiplier = (g.buy_bulk > 1).then(|| format!("x{} ", g.buy_bulk));
     let mut last_locked = 0;
     for (bid, b) in g.buildings.iter().enumerate() {
         let def = &BUILDINGS[bid];
@@ -80,7 +88,9 @@ pub(super) fn render(
             });
             screen.add_hit(h);
         }
-        draw_product(screen, sprites, css, g, sec, &r, bid, price, locked, selling, hover, state.mouse.down);
+        TEXT.with_borrow_mut(|text| {
+            draw_product(screen, sprites, css, g, sec, &r, bid, price, locked, hover, state.mouse.down, multiplier.as_deref(), &mut text[bid]);
+        });
     }
 }
 
@@ -138,9 +148,9 @@ fn bulk_bar(
             h.on_click = Some(HitAction::StoreBulk(i as i32 + 2));
             screen.add_hit(h);
         }
-        let text = if val == -1 { g.loc.t(label) } else { label.to_string() };
+        let translated = (val == -1).then(|| g.loc.t(label));
         // `padding: 9px 0` around a 14px line.
-        css::text_in(screen, css, &r.inset(9.0, 0.0, 9.0, 0.0), Align::Center, &text, &pre_style(lit));
+        css::text_in(screen, css, &r.inset(9.0, 0.0, 9.0, 0.0), Align::Center, translated.as_deref().unwrap_or(label), &pre_style(lit));
     }
 }
 
@@ -192,6 +202,78 @@ fn display_name(g: &GameState, bid: usize) -> DisplayName {
     DisplayName { text, scale, lift, long: false }
 }
 
+struct Title {
+    source: Option<String>,
+    english: bool,
+    font: Font,
+    line_h: f64,
+    baseline: f64,
+    lines: Vec<String>,
+}
+
+struct ProductText {
+    name_key: String,
+    title: Option<Title>,
+    price: Option<(u64, bool, String)>,
+    owned: Option<(u32, String, f64)>,
+}
+
+impl ProductText {
+    fn new(bid: usize) -> Self {
+        let name_key = format!("[Building name {}]{}", bid + 1, BUILDINGS[bid].name);
+        Self { name_key, title: None, price: None, owned: None }
+    }
+
+    fn title(&mut self, g: &GameState, bid: usize) -> &Title {
+        // Compare the actual translation behind `building_name`, not the
+        // language id: switching saves can replace even the fallback table.
+        // None distinguishes Business Day's fixed name from all translations.
+        let source = (g.season != "fools").then(|| {
+            match g.loc.strings.get(&self.name_key).or_else(|| g.loc.fallback.get(&self.name_key)) {
+                Some(LocEntry::Single(s)) => s.as_str(),
+                Some(LocEntry::Plural(v)) => v.first().map_or("", String::as_str),
+                None => "",
+            }
+        });
+        if !self.title.as_ref().is_some_and(|t| t.english == g.loc.is_en && t.source.as_deref() == source) {
+            let name = display_name(g, bid);
+            // `.longProductName`: 17px, 90% line height and 50px right padding.
+            let width = STORE_W - 72.0;
+            let (size, line_h, width) = if name.long { (17.0, 17.0 * 0.9, width - 50.0) } else { (28.0, 28.0, width) };
+            let block_font = Font::new(Family::Merriweather, size).bold();
+            let font = block_font.sized(size * name.scale);
+            self.title = Some(Title {
+                source: source.map(str::to_owned),
+                english: g.loc.is_en,
+                font,
+                line_h,
+                baseline: line_metrics(&block_font).baseline_in(line_h) - name.lift,
+                lines: wrap(&font, &name.text, width),
+            });
+        }
+        self.title.as_ref().unwrap()
+    }
+
+    fn price(&mut self, g: &GameState, price: f64) -> &str {
+        let rounded = price.round();
+        let key = (rounded.to_bits(), g.prefs.format);
+        if !self.price.as_ref().is_some_and(|&(p, f, _)| (p, f) == key) {
+            self.price = Some((key.0, key.1, fmt(g, rounded, 0)));
+        }
+        &self.price.as_ref().unwrap().2
+    }
+
+    fn owned(&mut self, amount: u32, style: &TextStyle) -> (&str, f64) {
+        if !self.owned.as_ref().is_some_and(|&(n, _, _)| n == amount) {
+            let text = amount.to_string();
+            let width = css::text_width(style, &text);
+            self.owned = Some((amount, text, width));
+        }
+        let (_, text, width) = self.owned.as_ref().unwrap();
+        (text, *width)
+    }
+}
+
 /// `filter: brightness(115%)` on a color.
 fn brighten(argb: u32, k: f64) -> u32 {
     let [a, r, g, b] = argb.to_be_bytes();
@@ -210,14 +292,16 @@ fn draw_product(
     bid: usize,
     price: f64,
     locked: bool,
-    selling: bool,
     hover: bool,
     pressed: bool,
+    multiplier: Option<&str>,
+    text: &mut ProductText,
 ) {
+    let selling = g.buy_mode == -1;
     let b = &g.buildings[bid];
     let enabled = if g.buy_mode == 1 { g.cookies >= price } else { b.amount > 0 };
     // `.product:hover { filter: brightness(115%) }`
-    let k = if hover { 1.15 } else { 1.0 };
+    let k = if hover && screen.css_filters { 1.15 } else { 1.0 };
     let opts = BlitOpts { brightness: k, ..Default::default() };
 
     // `storeTile.jpg`, shifted by `:nth-child` (`#storeBulk` is child 1).
@@ -239,8 +323,10 @@ fn draw_product(
     let (col, row) = product_icon(g, bid, locked);
     let (sx, sy) = (col as f64 * 64.0, row as f64 * 64.0);
     let icon = PxRect::new(r.x, r.y, 64.0, 64.0);
-    if let Some(img) = sprites.load_image("buildings.png") {
-        paint::drop_shadow(screen, css, &format!("bld:{col},{row}"), &icon, 3.0, 2.0, |u, v| paint::alpha_at(&img, sx + u, sy + v));
+    if screen.css_filters {
+        if let Some(img) = sprites.load_image("buildings.png") {
+            paint::drop_shadow(screen, css, &format!("bld:{col},{row}"), &icon, 3.0, 2.0, |u, v| paint::alpha_at(&img, sx + u, sy + v));
+        }
     }
     css::image(screen, sprites, css, "buildings.png", Some([sx, sy, 64.0, 64.0]), &icon, &opts);
 
@@ -249,37 +335,32 @@ fn draw_product(
     let white = brighten(0xffffffff, k);
     let title_h = if locked {
         let style = TextStyle::new(Font::new(Family::Merriweather, 28.0), white).shadows(SHADOW_SOFT);
-        css::text_in(screen, css, &PxRect::new(content.x, content.y, content.w, 28.0), Align::Left, "???", &style);
+        css::text(screen, css, content.x, content.y + line_metrics(&style.font).baseline_in(28.0), "???", &style);
         28.0
     } else {
-        let name = display_name(g, bid);
-        // `.productName` / `.longProductName { font-size: 17px; line-height: 90%; padding-right: 50px }`
-        let (size, line_h, width) = if name.long { (17.0, 17.0 * 0.9, content.w - 50.0) } else { (28.0, 28.0, content.w) };
-        let block_font = Font::new(Family::Merriweather, size).bold();
-        let font = block_font.sized(size * name.scale);
-        let style = TextStyle::new(font, white).shadows(SHADOW_SOFT).spacing(-1.0);
-        let baseline = line_metrics(&block_font).baseline_in(line_h) - name.lift;
-        let lines = wrap(&font, &name.text, width);
-        for (i, line) in lines.iter().enumerate() {
-            css::text(screen, css, content.x, content.y + i as f64 * line_h + baseline, line, &style);
+        let title = text.title(g, bid);
+        let style = TextStyle::new(title.font, white).shadows(SHADOW_SOFT);
+        for (i, line) in title.lines.iter().enumerate() {
+            css::text(screen, css, content.x, content.y + i as f64 * title.line_h + title.baseline, line, &style);
         }
-        lines.len() as f64 * line_h
+        title.lines.len() as f64 * title.line_h
     };
 
     // The price line: `.priceMult` then `.price` (padding-left 18px for the
     // `money.png` `:before`), 13px Tahoma on a 13px line.
     let body = Font::new(Family::Tahoma, 13.0).bold();
-    let baseline = content.y + title_h + line_metrics(&body).baseline_in(13.0);
+    let metrics = line_metrics(&body);
+    let baseline = content.y + title_h + metrics.baseline_in(13.0);
     let mut x = content.x;
-    if g.buy_bulk > 1 {
+    if let Some(multiplier) = multiplier {
         let style = TextStyle::new(body, brighten(0xffffffcc, k)).shadows(&CONTENT_SHADOWS);
-        x += css::text(screen, css, x, baseline, &format!("x{} ", g.buy_bulk), &style);
+        x += css::text(screen, css, x, baseline, multiplier, &style);
     }
-    let ascent = line_metrics(&body).ascent;
+    let ascent = metrics.ascent;
     css::image(screen, sprites, css, "money.png", None, &PxRect::new(x, baseline - ascent + 2.0, 16.0, 16.0), &opts);
     let price_color = if enabled { 0xff66ff66 } else { 0xffff6666 };
     let style = TextStyle::new(body, brighten(price_color, k)).shadows(&CONTENT_SHADOWS);
-    css::text(screen, css, x + 18.0, baseline, &fmt(g, price.round(), 0), &style);
+    css::text(screen, css, x + 18.0, baseline, text.price(g, price), &style);
 
     // `.owned`: `right: 8px; bottom: 5px`, 40px at 20% opacity.
     if !locked && b.amount > 0 {
@@ -288,7 +369,9 @@ fn draw_product(
             .spacing(-2.5)
             .opacity(0.2);
         let owned = PxRect::new(r.x + 64.0, r.y + 13.0, STORE_W - 72.0, 40.0);
-        css::text_in(screen, css, &owned, Align::Right, &b.amount.to_string(), &style);
+        let (label, width) = text.owned(b.amount, &style);
+        let baseline = owned.y + line_metrics(&style.font).baseline_in(owned.h);
+        css::text(screen, css, owned.right() - width, baseline, label, &style);
     }
 
     // `.product { opacity: 0.6 }` unless unlocked and affordable: let 40%
@@ -297,5 +380,33 @@ fn draw_product(
         css::clip(screen, css, r);
         paint::backdrop(screen, sprites, css, g, sec, 0.4);
         css::unclip(screen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_text_tracks_replaced_translations_season_and_number_style() {
+        let mut g = GameState::new();
+        g.season.clear();
+        let mut text = ProductText::new(0);
+        let key = text.name_key.clone();
+        g.loc.fallback.insert(key.clone(), LocEntry::Single("Fallback".into()));
+        assert_eq!(text.title(&g, 0).lines, ["Fallback"]);
+        g.loc.strings.insert(key.clone(), LocEntry::Single("Replacement".into()));
+        assert_eq!(text.title(&g, 0).lines, ["Replacement"]);
+        g.season = "fools".into();
+        assert_eq!(text.title(&g, 0).lines.join(" "), BUILDINGS[0].fool_name);
+        g.season.clear();
+        g.loc.strings.remove(&key);
+        assert_eq!(text.title(&g, 0).lines, ["Fallback"]);
+
+        g.prefs.format = false;
+        let short = text.price(&g, 1_000_000.0).to_owned();
+        g.prefs.format = true;
+        assert_ne!(text.price(&g, 1_000_000.0), short);
+        assert_eq!(text.price(&g, 123.6), "124");
     }
 }

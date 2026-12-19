@@ -17,6 +17,8 @@ pub const ENTER_SEQ: &str = concat!(
     "\x1b[?1000h", // Basic mouse click reporting
     "\x1b[?1002h", // Button-event drag reporting
     "\x1b[?1003h", // Any-event hover reporting (live tooltips)
+    "\x1b[?1004h", // Report focus changes for background music.
+    "\x1b[?2033h", // Report view visibility independently of keyboard focus.
     "\x1b[?1006h", // SGR extended mouse coordinates (>223 cols)
     "\x1b[?2004h", // Bracketed paste mode
 );
@@ -24,6 +26,8 @@ pub const ENTER_SEQ: &str = concat!(
 pub const EXIT_SEQ: &str = concat!(
     "\x1b[?2004l",
     "\x1b[?1006l",
+    "\x1b[?2033l",
+    "\x1b[?1004l",
     "\x1b[?1003l",
     "\x1b[?1002l",
     "\x1b[?1000l",
@@ -76,6 +80,8 @@ pub enum InputEvent {
     Mouse(MouseEvent),
     Paste(String),
     Graphics(GraphicsReport),
+    Focus(bool),
+    Visible(bool),
     Resize(usize, usize),
 }
 
@@ -443,8 +449,15 @@ impl InputParser {
             }
             return;
         }
-        // Ignore Focus In (\x1b[I) and Focus Out (\x1b[O)
+        if final_ch == 'n' {
+            if let Some(state) = params.strip_prefix("?999;") {
+                // Only state 2 means definitely hidden. Unknown states are visible.
+                self.events.push(InputEvent::Visible(state != "2"));
+                return;
+            }
+        }
         if params.is_empty() && (final_ch == 'I' || final_ch == 'O') {
+            self.events.push(InputEvent::Focus(final_ch == 'I'));
             return;
         }
 
@@ -650,8 +663,9 @@ fn parse_csi(bytes: &[u8]) -> Option<(usize, &str, char)> {
 }
 
 pub enum RawMessage {
-    Bytes(Vec<u8>),
+    Bytes(Vec<u8>, f64),
     Resize(usize, usize),
+    OutputReady(String),
     Closed,
 }
 
@@ -722,7 +736,7 @@ impl Drop for ConsoleModes {
 }
 
 impl TerminalGuard {
-    pub fn enter() -> io::Result<(Self, Receiver<RawMessage>)> {
+    pub fn enter() -> io::Result<(Self, Receiver<RawMessage>, Sender<RawMessage>)> {
         let mut stdout = io::stdout();
         if !io::stdin().is_terminal() || !stdout.is_terminal() {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "interactive terminal required"));
@@ -747,8 +761,8 @@ impl TerminalGuard {
         let (tx, rx) = mpsc::channel();
         // Start the blocking reader last so no later setup error leaves it behind.
         spawn_resize_watcher(tx.clone(), Arc::clone(&guard.stop_flag))?;
-        spawn_stdin_reader(tx, Arc::clone(&guard.stop_flag))?;
-        Ok((guard, rx))
+        spawn_stdin_reader(tx.clone(), Arc::clone(&guard.stop_flag))?;
+        Ok((guard, rx, tx))
     }
 
     pub fn terminal_size() -> (usize, usize) {
@@ -787,6 +801,9 @@ fn spawn_stdin_reader(tx: Sender<RawMessage>, stop: Arc<AtomicBool>) -> io::Resu
             {
                 use windows_sys::Win32::Storage::FileSystem::ReadFile;
                 use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+                // On a busy core the renderer can delay a read until separate
+                // key repeats get the same timestamp and hit the click limit.
+                super::prioritize_terminal_io();
                 let h_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
                 let mut buf = [0u8; 4096];
                 while !stop.load(Ordering::Relaxed) {
@@ -804,8 +821,9 @@ fn spawn_stdin_reader(tx: Sender<RawMessage>, stop: Arc<AtomicBool>) -> io::Resu
                         let _ = tx.send(RawMessage::Closed);
                         break;
                     }
+                    let received = cookie_engine::state::now_ms();
                     if tx
-                        .send(RawMessage::Bytes(buf[..read_n as usize].to_vec()))
+                        .send(RawMessage::Bytes(buf[..read_n as usize].to_vec(), received))
                         .is_err()
                     {
                         break;
@@ -825,7 +843,7 @@ fn spawn_stdin_reader(tx: Sender<RawMessage>, stop: Arc<AtomicBool>) -> io::Resu
                             break;
                         }
                         Ok(n) => {
-                            if tx.send(RawMessage::Bytes(buf[..n].to_vec())).is_err() {
+                            if tx.send(RawMessage::Bytes(buf[..n].to_vec(), cookie_engine::state::now_ms())).is_err() {
                                 break;
                             }
                         }
@@ -903,6 +921,18 @@ mod tests {
         }
         assert!(matches!(parser.events.as_slice(), [InputEvent::Paste(s), InputEvent::Key(k)]
             if s == "雪\x1b[M abcafé" && k.ch == "z"));
+    }
+
+    #[test]
+    fn fragmented_visibility_reports_are_independent_of_focus() {
+        let mut parser = InputParser::new();
+        for b in b"\x1b[O\x1b[?999;2n\x1b[?999;1n\x1b[?999;9n\x1b[I" {
+            parser.feed_bytes(std::slice::from_ref(b));
+        }
+        assert_eq!(parser.events, [
+            InputEvent::Focus(false), InputEvent::Visible(false),
+            InputEvent::Visible(true), InputEvent::Visible(true), InputEvent::Focus(true),
+        ]);
     }
 
     #[test]

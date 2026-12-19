@@ -357,6 +357,9 @@ pub fn menu_close_w() -> f64 {
 /// `filter: drop-shadow(0 3px 2px #000)` of `src` of `file` drawn into `dst`:
 /// the blurred alpha only. Draw the image itself afterwards.
 pub fn drop_shadow(screen: &mut ScreenBuffer, sprites: &mut SpriteAtlas, c: &Css, file: &str, src: [f64; 4], dst: &PxRect, alpha: f64) {
+    if !screen.css_filters {
+        return;
+    }
     let (x0, y0, x1, y1) = c.dev_rect(dst);
     let (w, h) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
     if w == 0 || h == 0 {

@@ -13,7 +13,10 @@ pub(super) const BAND: i32 = 0x1b3046;
 
 /// Retain the selected number format where it fits. Never cut off the exponent.
 pub(super) fn amount(g: &GameState, n: f64, decimals: usize, width: i32) -> String {
-    let text = fmt(g, n, decimals);
+    fit_amount(fmt(g, n, decimals), n, width)
+}
+
+pub(super) fn fit_amount(text: String, n: f64, width: i32) -> String {
     if text.len() <= width.max(1) as usize || !n.is_finite() {
         return text;
     }

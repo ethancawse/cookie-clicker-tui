@@ -29,9 +29,9 @@ pub(crate) fn tahoma(size: f64) -> Font {
     Font::new(Family::Tahoma, size)
 }
 
-/// `.listing b`: bold at `opacity: 0.6`.
+/// Secondary listing labels stay distinct from white values on textured panels.
 pub(crate) fn sty_b(size: f64) -> Sty {
-    Sty::new(tahoma(size).bold(), 0xffffffff).opacity(0.6)
+    Sty::new(tahoma(size).bold(), 0xffffffff).opacity(0.78)
 }
 
 pub(crate) fn sty_n(size: f64) -> Sty {

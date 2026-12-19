@@ -25,8 +25,7 @@ impl GameState {
         }
     }
 
-    pub fn click_cookie(&mut self, amount_override: Option<f64>) -> f64 {
-        let now = self.current_time_ms();
+    pub fn click_cookie(&mut self, amount_override: Option<f64>, now: f64) -> f64 {
         if self.on_ascend || self.ascend_timer > 0 || self.t < 3 {
             return 0.0;
         }
@@ -103,7 +102,8 @@ impl GameState {
 
             // Milk & Kitten unlocks
             self.update_milk_progress();
-            for &(thr, name) in &[
+            // Resolve the ordered milk tiers once, not on every 30 Hz tick.
+            static KITTENS: std::sync::LazyLock<[(f64, usize); 15]> = std::sync::LazyLock::new(|| [
                 (0.5, "Kitten helpers"),
                 (1.0, "Kitten workers"),
                 (2.0, "Kitten engineers"),
@@ -119,10 +119,12 @@ impl GameState {
                 (12.0, "Kitten executives"),
                 (13.0, "Kitten admins"),
                 (14.0, "Kitten strategists"),
-            ] {
-                if self.milk_progress >= thr {
-                    self.unlock(name);
+            ].map(|(level, name)| (level, upgrade_id_by_name(name).expect("kitten upgrade"))));
+            for &(level, id) in KITTENS.iter() {
+                if self.milk_progress < level {
+                    break;
                 }
+                self.unlock_id(id);
             }
             self.milk_hd += (self.milk_h - self.milk_hd) * 0.02;
 

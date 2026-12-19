@@ -1212,12 +1212,15 @@ impl GameState {
     }
 
     pub fn update_special_tabs(&mut self) {
-        self.special_tabs.clear();
-        if self.has("A festive hat") {
-            self.special_tabs.push("santa".to_string());
-        }
-        if self.has("A crumbly egg") {
-            self.special_tabs.push("dragon".to_string());
+        let tabs: &[&str] = match (self.has("A festive hat"), self.has("A crumbly egg")) {
+            (true, true) => &["santa", "dragon"],
+            (true, false) => &["santa"],
+            (false, true) => &["dragon"],
+            (false, false) => &[],
+        };
+        if self.special_tabs.as_slice() != tabs {
+            self.special_tabs.clear();
+            self.special_tabs.extend(tabs.iter().map(|&tab| tab.to_owned()));
         }
         if !self.special_tab.is_empty() && !self.special_tabs.contains(&self.special_tab) {
             self.special_tab.clear();

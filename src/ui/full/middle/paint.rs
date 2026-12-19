@@ -2,6 +2,9 @@
 //! with per-side border colors and `box-shadow` lists, `filter: drop-shadow`
 //! under sprite cells, and cached whole-bitmap layers.
 
+use std::cell::RefCell;
+use std::fmt::{Arguments, Write};
+
 use crate::tui::font::RgbaBitmap;
 use crate::tui::screen::{BlitOpts, ScreenBuffer};
 use crate::tui::sprites::{resample_region, SpriteAtlas};
@@ -157,7 +160,7 @@ pub fn draw_box(screen: &mut ScreenBuffer, css: &Css, r: &PxRect, key: &str, sty
 }
 
 /// Blit a whole cached bitmap built at device resolution for `r`.
-pub fn cached<F>(screen: &mut ScreenBuffer, css: &Css, r: &PxRect, key: &str, opts: &BlitOpts, build: F)
+pub fn cached<F>(screen: &mut ScreenBuffer, css: &Css, r: &PxRect, key: Arguments<'_>, opts: &BlitOpts, build: F)
 where
     F: FnOnce(usize, usize) -> RgbaBitmap,
 {
@@ -166,10 +169,16 @@ where
     if w == 0 || h == 0 {
         return;
     }
-    let full_key = format!("{key}:{w}x{h}");
-    if let Some(bmp) = screen.cached_surface(&full_key, || Some(build(w, h))) {
-        screen.blit_device(&full_key, &bmp, x0, y0, opts);
+    thread_local! {
+        static KEY: RefCell<String> = const { RefCell::new(String::new()) };
     }
+    KEY.with_borrow_mut(|full_key| {
+        full_key.clear();
+        write!(full_key, "{key}:{w}x{h}").unwrap();
+        if let Some(bmp) = screen.cached_surface(full_key, || Some(build(w, h))) {
+            screen.blit_device(full_key, &bmp, x0, y0, opts);
+        }
+    });
 }
 
 /// `filter: drop-shadow(0 dy blur #000)` under `src` of `file` drawn into
@@ -186,6 +195,9 @@ pub fn drop_shadow(
     blur: f64,
     alpha: f64,
 ) {
+    if !screen.css_filters {
+        return;
+    }
     let Some(img) = sprites.load_image(file) else {
         return;
     };
@@ -199,9 +211,8 @@ pub fn drop_shadow(
         return;
     }
     let z = css.zoom;
-    let key = format!("mdrop:{file}:{:?}:{blur}", src);
     let opts = BlitOpts { alpha_scale: alpha, ..Default::default() };
-    cached(screen, css, &area, &key, &opts, |w, h| {
+    cached(screen, css, &area, format_args!("mdrop:{file}:{src:?}:{blur}:{z}:{dw}x{dh}"), &opts, |w, h| {
         let icon = resample_region(&img, src[0], src[1], src[2], src[3], dw, dh);
         let off = (pad * z).round() as usize;
         let mut a = vec![0f32; w * h];

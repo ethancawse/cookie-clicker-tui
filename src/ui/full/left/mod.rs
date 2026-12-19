@@ -6,7 +6,6 @@ mod canvas;
 mod gfx;
 mod popup;
 
-use cookie_engine::state::now_ms;
 use cookie_engine::GameState;
 
 use crate::tui::richtext::strip_html;
@@ -20,8 +19,13 @@ use crate::ui::state::UiState;
 
 use canvas::Frame;
 
+pub(crate) fn release_layers() {
+    canvas::release_under_layer();
+    gfx::release_batch_layers();
+}
+
 pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, sprites: &mut SpriteAtlas, v: &View) {
-    let now = now_ms();
+    let now = g.current_time_ms();
     state.prune_particles(now);
     let f = Frame::new(v);
     canvas::render(screen, state, g, sprites, v, &f, now);
@@ -45,14 +49,16 @@ fn crate_box(screen: &mut ScreenBuffer, sprites: &mut SpriteAtlas, css: &Css, r:
     let r = if hover { r.offset(0.0, -k) } else { *r };
     let frame = PxRect::new(r.x - 6.0 * k, r.y - 6.0 * k, 60.0 * k, 60.0 * k);
     let src = Some(if hover { [120.0, 0.0, 60.0, 60.0] } else { [0.0, 0.0, 60.0, 60.0] });
+    let isrc = Some([icon[0] as f64 * 48.0, icon[1] as f64 * 48.0, 48.0, 48.0]);
     // `.crateBox`'s `drop-shadow(0px 3px 2px #000)` of the frame, the
     // translucent box and the icon.
-    let isrc = Some([icon[0] as f64 * 48.0, icon[1] as f64 * 48.0, 48.0, 48.0]);
-    let shadow = BlitOpts { silhouette: Some(0), alpha_scale: 0.8, ..Default::default() };
-    let down = 3.0 * k;
-    css::fill(screen, css, &r.offset(0.0, down), 0x33000000);
-    gfx::image(screen, sprites, css, "icons.png", isrc, &r.offset(0.0, down), &shadow);
-    gfx::image(screen, sprites, css, "upgradeFrame.png", src, &frame.offset(0.0, down), &shadow);
+    if screen.css_filters {
+        let shadow = BlitOpts { silhouette: Some(0), alpha_scale: 0.8, ..Default::default() };
+        let down = 3.0 * k;
+        css::fill(screen, css, &r.offset(0.0, down), 0x33000000);
+        gfx::image(screen, sprites, css, "icons.png", isrc, &r.offset(0.0, down), &shadow);
+        gfx::image(screen, sprites, css, "upgradeFrame.png", src, &frame.offset(0.0, down), &shadow);
+    }
     css::fill(screen, css, &r, 0x40000000);
     gfx::image(screen, sprites, css, "icons.png", isrc, &r, &BlitOpts::default());
     gfx::image(screen, sprites, css, "upgradeFrame.png", src, &frame, &BlitOpts::default());

@@ -3,7 +3,10 @@
 //! so the same save shows the same scene. Grandma name tags and clone titles
 //! use the original's seeded draws too.
 
+use std::sync::LazyLock;
+
 use cookie_engine::prng::SeedRng;
+use cookie_engine::state::upgrade_id_by_name;
 use cookie_engine::GameState;
 
 use crate::ui::helpers::fmt;
@@ -14,25 +17,41 @@ use crate::ui::state::{DioramaPic, UiState};
 /// own layout and this one never reuse each other's pics.
 const KEY_PREFIX: &str = "full:";
 
-/// The grandma pics available now, in `Game.Objects['Grandma'].art.pic` order.
-fn grandma_list(g: &GameState) -> (Vec<&'static str>, u64) {
-    let mut list = vec!["grandma"];
-    let mut mask = 0u64;
-    for (i, &(upgrade, pic)) in GRANDMA_TYPES.iter().enumerate() {
-        if g.has(upgrade) {
-            list.push(pic);
+const ELF: u64 = 1 << 30;
+const BUNNY: u64 = 1 << 31;
+
+fn grandma_mask(g: &GameState) -> u64 {
+    static IDS: LazyLock<[Option<usize>; GRANDMA_TYPES.len()]> =
+        LazyLock::new(|| std::array::from_fn(|i| upgrade_id_by_name(GRANDMA_TYPES[i].0)));
+    let mut mask = match g.season.as_str() {
+        "christmas" => ELF,
+        "easter" => BUNNY,
+        _ => 0,
+    };
+    for (i, id) in IDS.iter().enumerate() {
+        if id.is_some_and(|id| g.has_id(id)) {
             mask |= 1 << i;
         }
     }
-    if g.season == "christmas" {
+    mask
+}
+
+/// Materialize the choices only when placing new grandmas, in the game's order.
+fn grandma_list(mask: u64) -> Vec<&'static str> {
+    let mut list = Vec::with_capacity(1 + mask.count_ones() as usize);
+    list.push("grandma");
+    for (i, &(_, pic)) in GRANDMA_TYPES.iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            list.push(pic);
+        }
+    }
+    if mask & ELF != 0 {
         list.push("elfGrandma");
-        mask |= 1 << 30;
     }
-    if g.season == "easter" {
+    if mask & BUNNY != 0 {
         list.push("bunnyGrandma");
-        mask |= 1 << 31;
     }
-    (list, mask)
+    list
 }
 
 /// Fill `state.diorama_pics[bid]` for a canvas `canvas_w` px wide.
@@ -40,15 +59,34 @@ pub(crate) fn ensure_pics(state: &mut UiState, g: &GameState, bid: usize, canvas
     let spec = &BUILDING_ART[bid];
     let per = spec.w / spec.rows as f64;
     let max_i = ((canvas_w / per + 1.0).floor() as usize).min(g.buildings[bid].amount as usize);
-    let (list, mask) = if spec.grandma { grandma_list(g) } else { (Vec::new(), 0) };
-    let (key_seed, count, key_mask) = &state.diorama_key[bid];
-    if *count == max_i && *key_mask == mask && key_seed.strip_prefix(KEY_PREFIX) == Some(g.seed.as_str()) {
+    let mask = if spec.grandma { grandma_mask(g) } else { 0 };
+    let pics = &mut state.diorama_pics[bid];
+    let (key_seed, count, key_mask) = &mut state.diorama_key[bid];
+    if *key_mask != mask || key_seed.strip_prefix(KEY_PREFIX) != Some(g.seed.as_str()) {
+        pics.clear();
+        *key_seed = format!("{KEY_PREFIX}{}", g.seed);
+        *key_mask = mask;
+    } else if *count == max_i {
         return;
     }
+    *count = max_i;
+    // Each id has its own seed. A purchase or resize changes only the suffix
+    // of ids, not the positions or choices of the existing ones.
+    if max_i <= pics.len() {
+        pics.retain(|p| p.id < max_i);
+        return;
+    }
+    let list = if spec.grandma { grandma_list(mask) } else { Vec::new() };
     let rows = spec.rows.max(1);
-    let mut pics = Vec::with_capacity(max_i);
-    let mut prev_frame = 0usize;
-    for i in 0..max_i {
+    // Pics are in depth order, not id order. Multi-frame art continues the
+    // sequence from the last generated id, even after a shrink.
+    let mut prev_frame = if spec.frames > 1 {
+        pics.iter().find(|p| p.id + 1 == pics.len()).map_or(0, |p| p.frame as usize)
+    } else {
+        0
+    };
+    pics.reserve(max_i - pics.len());
+    for i in pics.len()..max_i {
         let mut rng = SeedRng::from_seed(&format!("{} {bid} {i}", g.seed));
         let (x, y) = if rows != 1 {
             let x = (i / rows) as f64 * spec.w + ((i % rows) as f64 / rows as f64) * spec.w
@@ -78,8 +116,6 @@ pub(crate) fn ensure_pics(state: &mut UiState, g: &GameState, bid: usize, canvas
         pics.push(DioramaPic { x: x.floor(), y: y.floor(), z: y, pic, id: i, frame });
     }
     pics.sort_by(|a, b| a.z.total_cmp(&b.z));
-    state.diorama_pics[bid] = pics;
-    state.diorama_key[bid] = (format!("{KEY_PREFIX}{}", g.seed), max_i, mask);
 }
 
 /// A hovered grandma's tag (`main.js:8402-8418`), in canvas px.
@@ -148,5 +184,26 @@ pub(crate) fn clone_title(g: &GameState, pic_id: usize) -> String {
         0 => number,
         1 => named,
         _ => fancy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resized_diorama_keeps_seeded_frames_and_depth_order() {
+        let mut g = GameState::new();
+        g.seed = "rows".into();
+        let bid = 17; // Four frames; id order differs from depth order.
+        let mut state = UiState::default();
+        for (width, amount) in [(720., 50), (240., 50), (500., 50), (500., 5), (500., 18)] {
+            g.buildings[bid].amount = amount;
+            ensure_pics(&mut state, &g, bid, width);
+            let mut fresh = UiState::default();
+            ensure_pics(&mut fresh, &g, bid, width);
+            let placed = |p: &DioramaPic| (p.id, p.x, p.y, p.frame);
+            assert!(state.diorama_pics[bid].iter().map(placed).eq(fresh.diorama_pics[bid].iter().map(placed)));
+        }
     }
 }

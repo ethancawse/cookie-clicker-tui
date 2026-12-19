@@ -1,7 +1,7 @@
-use crate::sixel::Scratch;
+use crate::sixel::{Scratch, TRANSPARENT};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rayon::prelude::*;
-use std::{fmt::Write, ops::Range, sync::LazyLock};
+use std::{fmt::Write, ops::Range};
 
 /// Pixel cell dimensions come from the terminal's cell-size report. Kitty
 /// placements need an unused contiguous range of image IDs starting at `base`.
@@ -56,23 +56,10 @@ fn begin(out: &mut String) {
     }
 }
 
-static POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-    let threads = std::thread::available_parallelism().ok()?.get().min(6);
-    if threads < 2 {
-        return None;
-    }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("tui-encode-{i}"))
-        .build()
-        .ok()
-});
-
 #[derive(Default)]
 struct Strip {
     runs: Vec<Range<usize>>,
-    pixels: Vec<u32>,
-    codec: Scratch,
+    shown: Vec<u32>,
     out: String,
 }
 
@@ -88,7 +75,7 @@ pub struct Terminal {
     strips: Vec<Strip>,
     kitty_base: u32,
     images: Vec<bool>,
-    rgba: Vec<u8>,
+    image_bytes: Vec<u8>,
 }
 
 impl Terminal {
@@ -144,7 +131,7 @@ impl Terminal {
             strips: (0..rows).map(|_| Strip::default()).collect(),
             kitty_base,
             images: vec![false; tiles],
-            rgba: Vec::new(),
+            image_bytes: Vec::new(),
         })
     }
 
@@ -168,6 +155,18 @@ impl Terminal {
         full: bool,
         out: &mut String,
     ) -> Result<(), &'static str> {
+        self.frame_with_reuse(input, full, out, &[])
+    }
+
+    /// A nonzero entry guarantees that the cell's pixels have not changed
+    /// since the last submitted frame. Omit the map if that isn't known.
+    pub fn frame_with_reuse(
+        &mut self,
+        input: Frame<'_>,
+        full: bool,
+        out: &mut String,
+        retained: &[u8],
+    ) -> Result<(), &'static str> {
         let Frame {
             codes,
             fg,
@@ -183,6 +182,7 @@ impl Terminal {
             .any(|&len| len != n)
             || pixels.len() != self.previous.len()
             || mask.len() != self.visible.len()
+            || (!retained.is_empty() && retained.len() != n)
         {
             return Err("Inconsistent frame dimensions");
         }
@@ -242,9 +242,9 @@ impl Terminal {
         }
         if self.cw != 0 {
             if self.kitty_base > 0 {
-                self.kitty(out, mask, pixels, full);
+                self.kitty(out, mask, pixels, full, retained);
             } else {
-                self.sixel(out, mask, pixels, full);
+                self.sixel(out, mask, pixels, full, retained);
             }
             self.visible.copy_from_slice(mask);
         }
@@ -254,7 +254,7 @@ impl Terminal {
         Ok(())
     }
 
-    fn sixel(&mut self, out: &mut String, mask: &[u8], pixels: &[u32], full: bool) {
+    fn sixel(&mut self, out: &mut String, mask: &[u8], pixels: &[u32], full: bool, retained: &[u8]) {
         let (w, h, cw, ch, pad) = (self.w, self.h, self.cw, self.ch, self.pad);
         let size = cw * ch;
         let (mut dirty, mut rows) = (0, 0);
@@ -264,11 +264,10 @@ impl Terminal {
             let mut start = None;
             for x in 0..w {
                 let i = y * w + x;
-                if mask[i] != 0 {
+                if mask[i] != 0 && (full || retained.is_empty() || retained[i] == 0 || self.visible[i] == 0) {
                     let new = &pixels[i * size..(i + 1) * size];
-                    let old = &mut self.previous[i * size..(i + 1) * size];
+                    let old = &self.previous[i * size..(i + 1) * size];
                     if full || self.visible[i] == 0 || new != old {
-                        old.copy_from_slice(new);
                         start.get_or_insert(x);
                         dirty += size;
                         continue;
@@ -288,42 +287,77 @@ impl Terminal {
         if dirty == 0 {
             return;
         }
-        let encode = |(y, row): (usize, &mut Strip)| {
+        // Only the displayed colors and output survive a row. Keep the RGB
+        // staging buffer and palette workspace per active worker, not per row.
+        thread_local! {
+            static WORK: std::cell::RefCell<(Vec<u32>, Scratch)> = Default::default();
+        }
+        let visible = &self.visible;
+        let encode = |(y, (row, previous)): (usize, (&mut Strip, &mut [u32]))| {
             row.out.clear();
+            if row.runs.is_empty() {
+                return;
+            }
+            let (mut staging, mut codec) = WORK.take();
             for run in &row.runs {
                 let width = run.len() * cw;
-                row.pixels.resize(width * ch, 0);
-                for (v, line) in row.pixels.chunks_exact_mut(width).enumerate() {
-                    for (k, cell) in line.chunks_exact_mut(cw).enumerate() {
-                        let pos = (y * w + run.start + k) * size + v * cw;
-                        cell.copy_from_slice(&pixels[pos..pos + cw]);
+                if staging.len() < width * ch {
+                    staging.resize(width * ch, 0);
+                }
+                let strip = &mut staging[..width * ch];
+                if row.shown.len() < run.end * size {
+                    row.shown.resize(run.end * size, TRANSPARENT);
+                }
+                let shown = &mut row.shown[run.start * size..run.end * size];
+                // P2=1 leaves unset sixel dots intact. A moving sprite need
+                // not resend the background or text sharing its terminal cell.
+                for (k, x) in run.clone().enumerate() {
+                    let i = y * w + x;
+                    let new = &pixels[i * size..(i + 1) * size];
+                    let old = &mut previous[x * size..(x + 1) * size];
+                    let repaint = full || visible[i] == 0;
+                    if repaint {
+                        shown[k * size..(k + 1) * size].fill(TRANSPARENT);
+                    }
+                    let lines = strip[k * cw..].chunks_mut(width);
+                    for ((line, src), history) in lines.zip(new.chunks_exact(cw)).zip(old.chunks_exact_mut(cw)) {
+                        let cell = &mut line[..cw];
+                        for ((dst, &p), prev) in cell.iter_mut().zip(src).zip(history) {
+                            *dst = if !repaint && p == *prev { TRANSPARENT } else { p & 0xffffff };
+                            *prev = p;
+                        }
                     }
                 }
                 let skip = if y + 1 == h { pad } else { 0 };
+                let before = row.out.len();
                 write!(row.out, "\x1b[{};{}H", y + 1 - skip, run.start + 1).unwrap();
-                row.codec
-                    .encode(&mut row.out, &row.pixels, width, skip * ch);
+                let body = row.out.len();
+                codec.encode(&mut row.out, strip, width, skip * ch, shown);
+                if row.out.len() == body {
+                    row.out.truncate(before);
+                }
             }
+            WORK.set((staging, codec));
         };
-        let workers = if rows > 1 && dirty >= 32_768 {
-            POOL.as_ref()
+        if rows > 1 && dirty >= 32_768 {
+            self.strips.par_iter_mut().zip(self.previous.par_chunks_exact_mut(w * size)).enumerate().for_each(encode);
         } else {
-            None
-        };
-        if let Some(workers) = workers {
-            workers.install(|| self.strips.par_iter_mut().enumerate().for_each(encode));
-        } else {
-            self.strips.iter_mut().enumerate().for_each(encode);
+            self.strips.iter_mut().zip(self.previous.chunks_exact_mut(w * size)).enumerate().for_each(encode);
+        }
+        let bytes = self.strips.iter().map(|s| s.out.len()).sum::<usize>();
+        if bytes == 0 {
+            return;
         }
         begin(out);
-        out.reserve(self.strips.iter().map(|s| s.out.len()).sum());
+        out.reserve(bytes + 12);
         for strip in &self.strips {
             out.push_str(&strip.out);
         }
     }
 
-    // Each tile has a stable ID. Transparent gaps expose native text.
-    fn kitty(&mut self, out: &mut String, mask: &[u8], pixels: &[u32], full: bool) {
+    // Keep unchanged images resident. Each tile has one stable ID; a=T on
+    // that ID replaces both its contents and its placement, even after a crop.
+    fn kitty(&mut self, out: &mut String, mask: &[u8], pixels: &[u32], full: bool, retained: &[u8]) {
         let (cw, ch) = (self.cw, self.ch);
         let size = cw * ch;
         let across = self.w.div_ceil(8);
@@ -333,7 +367,8 @@ impl Terminal {
             let cols = (self.w - x).min(8);
             let rows = (self.h - y).min(3);
             let mut changed = full;
-            let mut present = false;
+            let (mut left, mut top, mut right, mut bottom) = (cols, rows, 0, 0);
+            let mut occupied = 0;
             for j in 0..rows {
                 for i in 0..cols {
                     let k = (y + j) * self.w + x + i;
@@ -341,7 +376,14 @@ impl Terminal {
                     if mask[k] == 0 {
                         continue;
                     }
-                    present = true;
+                    occupied += 1;
+                    left = left.min(i);
+                    top = top.min(j);
+                    right = right.max(i + 1);
+                    bottom = bottom.max(j + 1);
+                    if !full && *placed && self.visible[k] != 0 && !retained.is_empty() && retained[k] != 0 {
+                        continue;
+                    }
                     let new = &pixels[k * size..(k + 1) * size];
                     let old = &mut self.previous[k * size..(k + 1) * size];
                     if new != old {
@@ -350,49 +392,60 @@ impl Terminal {
                     }
                 }
             }
-            if (!changed && *placed == present) || (!*placed && !present) {
+            let id = self.kitty_base + tile as u32;
+            if occupied == 0 {
+                if *placed {
+                    begin(out);
+                    delete(out, id);
+                    *placed = false;
+                }
+                continue;
+            }
+            if *placed && !changed {
                 continue;
             }
             begin(out);
-            let id = self.kitty_base + tile as u32;
-            if *placed {
-                delete(out, id);
-            }
-            *placed = present;
-            if !present {
-                continue;
-            }
-            self.rgba.clear();
-            self.rgba.reserve(rows * cols * size * 4);
+            *placed = true;
+            // Trim empty margins at cell boundaries, keeping interior holes
+            // transparent for native text. Solid rectangles need no alpha.
+            let (cols, rows) = (right - left, bottom - top);
+            let opaque = occupied == cols * rows;
+            let channels = if opaque { 3 } else { 4 };
+            let bytes = &mut self.image_bytes;
+            bytes.clear();
+            bytes.reserve(rows * cols * size * channels);
             for v in 0..rows * ch {
-                for i in 0..cols {
-                    let k = (y + v / ch) * self.w + x + i;
-                    if mask[k] == 0 {
-                        self.rgba.resize(self.rgba.len() + 4 * cw, 0);
+                for i in left..right {
+                    let k = (y + top + v / ch) * self.w + x + i;
+                    if !opaque && mask[k] == 0 {
+                        bytes.resize(bytes.len() + 4 * cw, 0);
                         continue;
                     }
                     let start = k * size + (v % ch) * cw;
-                    for p in &pixels[start..start + cw] {
-                        self.rgba.extend_from_slice(&[
-                            (p >> 16) as u8,
-                            (p >> 8) as u8,
-                            *p as u8,
-                            255,
-                        ]);
+                    let line = &pixels[start..start + cw];
+                    if opaque {
+                        for &p in line {
+                            bytes.extend_from_slice(&p.to_be_bytes()[1..]);
+                        }
+                    } else {
+                        for &p in line {
+                            bytes.extend_from_slice(&((p << 8) | 255).to_be_bytes());
+                        }
                     }
                 }
             }
             write!(
                 out,
-                "\x1b[{};{}H\x1b_Ga=T,q=2,f=32,i={id},s={},v={},c={cols},r={rows},C=1,",
-                y + 1,
-                x + 1,
+                "\x1b[{};{}H\x1b_Ga=T,q=2,f={},i={id},s={},v={},c={cols},r={rows},C=1,",
+                y + top + 1,
+                x + left + 1,
+                channels * 8,
                 cols * cw,
                 rows * ch
             )
             .unwrap();
             // 3072 unencoded bytes are exactly one 4096-byte Kitty payload.
-            let mut chunks = self.rgba.chunks(3072);
+            let mut chunks = bytes.chunks(3072);
             while let Some(chunk) = chunks.next() {
                 out.push_str(if chunks.len() == 0 { "m=0;" } else { "m=1;" });
                 STANDARD.encode_string(chunk, out);

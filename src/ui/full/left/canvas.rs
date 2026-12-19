@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use cookie_engine::data::{Pool, DRAGON_LEVELS, UPGRADES};
+use cookie_engine::data::DRAGON_LEVELS;
 use cookie_engine::state::Wrinkler;
 use cookie_engine::GameState;
 
@@ -18,7 +18,7 @@ use crate::tui::screen::{BlitOpts, HitAction, ScreenBuffer, TooltipSource, Wheel
 use crate::tui::sprites::{DecodedImage, SpriteAtlas};
 use crate::ui::css::{self, measure, Family, Font, PxRect, TextStyle};
 use crate::ui::full::View;
-use crate::ui::helpers::{fmt, get_loc, get_milk_visual};
+use crate::ui::helpers::{cookie_icons, fmt, get_loc, get_milk_visual};
 use crate::ui::left_panel::{special_tab_tooltip, wrinkler_tooltip};
 use crate::ui::state::UiState;
 
@@ -47,6 +47,18 @@ struct Particle {
     opacity: f64,
 }
 
+impl Particle {
+    fn queue(self, batch: &mut gfx::Batch, sprites: &mut SpriteAtlas, css: &css::Css, g: &GameState) {
+        let (file, src) = if g.season == "fools" {
+            ("smallDollars.png", [((self.rot * 100.0) as usize % 8) as f64 * 64.0, 0.0, 64.0, 64.0])
+        } else {
+            ("icons.png", [self.icon[0] as f64 * 48.0, self.icon[1] as f64 * 48.0, 48.0, 48.0])
+        };
+        let s = (src[2] * self.size).round();
+        batch.rotated(sprites, css, file, Some(src), (self.x, self.y), (s, s), self.rot, self.opacity);
+    }
+}
+
 /// The canvas box and `Game.cookieOriginX/Y`.
 pub struct Frame {
     /// `#backgroundLeftCanvas`: `#sectionLeft` in whole CSS px.
@@ -61,16 +73,6 @@ impl Frame {
         let r = PxRect::new(l.x, l.y, l.w.floor(), l.h.floor());
         Frame { r, ox: r.x + (r.w / 2.0).floor(), oy: r.y + (r.h * 0.4).floor() }
     }
-}
-
-fn cookie_icons(g: &GameState) -> Vec<[u16; 2]> {
-    let mut icons = vec![[10, 0]];
-    for (id, u) in g.upgrades.iter().enumerate() {
-        if u.bought && UPGRADES[id].pool == Pool::Cookie {
-            icons.push(UPGRADES[id].icon);
-        }
-    }
-    icons
 }
 
 /// `Game.particleAdd`'s icon pick.
@@ -99,7 +101,7 @@ fn wallpaper(screen: &mut ScreenBuffer, sprites: &mut SpriteAtlas, v: &View, f: 
     let (lx, ly) = (f.r.x, f.r.y);
     let (x0, y0, x1, y1) = css.dev_rect(&f.r);
     let (w, h) = ((x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize);
-    let key = format!("lc-wall:{bg}:{fade}:{fade_a}:{vw}x{vh}:{lx},{ly}:{w}x{h}");
+    let key = format!("lc-wall:{bg}:{fade}:{fade_a}:{vw}x{vh}:{lx},{ly}:{w}x{h}:{z}");
     let bmp = screen.cached_surface(&key, || {
         let (bw, bh) = (borders.width as f64, borders.height as f64);
         let (gw, gh) = (grad.width as f64, grad.height as f64);
@@ -160,12 +162,56 @@ impl Pattern {
     }
 }
 
-/// One rotated copy of the big cookie's shine: `ctx.rotate(angle)` and
-/// `globalAlpha`.
-struct ShineLayer {
+/// The second shine, when enabled, rotates in reverse at half opacity.
+struct Shine {
     sin: f64,
     cos: f64,
-    alpha: f64,
+    alpha: f32,
+    mirrored: bool,
+}
+
+struct Column {
+    tile_offsets: [usize; 2],
+    rotation: Option<(f64, f64)>,
+}
+
+impl Column {
+    fn new(cx: f64, sox: f64, patterns: &[Option<Pattern>; 2], shine: &Shine) -> Self {
+        let dx = cx - sox;
+        Self {
+            tile_offsets: patterns.each_ref().map(|p| p.as_ref().map_or(0, |p| (cx as usize % p.img.width) * 4)),
+            rotation: (dx.abs() < 256.0).then(|| (dx * shine.cos, dx * shine.sin)),
+        }
+    }
+}
+
+// Keep the original division's rounding, including at half-byte blend boundaries.
+const CHANNEL: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn composite(c: &mut [f32; 4], rgba: &[u8], opacity: f32, lighter: bool) {
+    if rgba[3] == 0 {
+        return;
+    }
+    let a = CHANNEL[rgba[3] as usize] * opacity;
+    let src = [CHANNEL[rgba[0] as usize] * a, CHANNEL[rgba[1] as usize] * a, CHANNEL[rgba[2] as usize] * a, a];
+    if lighter {
+        for k in 0..4 {
+            c[k] = (c[k] + src[k]).min(1.0);
+        }
+    } else {
+        for k in 0..4 {
+            c[k] = src[k] + c[k] * (1.0 - a);
+        }
+    }
 }
 
 thread_local! {
@@ -173,6 +219,12 @@ thread_local! {
     /// as is when nothing moved, else recomposed in place once the compositor
     /// has released it.
     static UNDER: RefCell<Option<(String, Arc<Vec<u32>>)>> = const { RefCell::new(None) };
+    static COLUMNS: RefCell<Vec<Column>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn release_under_layer() {
+    UNDER.take();
+    COLUMNS.take();
 }
 
 /// Everything `Game.DrawBackground` paints on `#backgroundLeftCanvas` before
@@ -187,8 +239,8 @@ fn under_layer(
     v: &View,
     f: &Frame,
     g: &GameState,
-    patterns: &[Pattern],
-    (pic, layers, lighter): (&str, &[ShineLayer], bool),
+    patterns: &[Option<Pattern>; 2],
+    (pic, rotation, lighter): (&str, Shine, bool),
 ) {
     let css = &v.css;
     let Some((wall_key, wall)) = wallpaper(screen, sprites, v, f, g) else {
@@ -206,12 +258,10 @@ fn under_layer(
     let (sox, soy) = (f.ox - f.r.x, f.oy - f.r.y);
     let opaque = BlitOpts { keep_text: false, ..Default::default() };
 
-    let mut key = format!("{wall_key}:{pic}:{lighter}");
-    for p in patterns {
+    let mut key = format!("{wall_key}:{sox},{soy}:{pic}:{lighter}:{}:{}:{}:{}",
+        rotation.sin, rotation.cos, rotation.alpha, rotation.mirrored);
+    for p in patterns.iter().flatten() {
         let _ = write!(key, "|{:p}:{}:{}:{}", Arc::as_ptr(&p.img), p.alpha, p.y, p.lighter);
-    }
-    for l in layers {
-        let _ = write!(key, "|{}:{}:{}", l.sin, l.cos, l.alpha);
     }
     let (last, mut buf) = UNDER.with(|u| u.borrow_mut().take()).unwrap_or_default();
     if last == key {
@@ -224,65 +274,84 @@ fn under_layer(
     }
     let out = Arc::get_mut(&mut buf).expect("unique");
     out.resize(w * h, 0);
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+    let mut columns = COLUMNS.take();
+    columns.clear();
+    columns.extend((0..w).map(|x| Column::new((x as f64 + 0.5) / z, sox, patterns, &rotation)));
+    out.par_chunks_mut(w).with_min_len(8).enumerate().for_each(|(y, row)| {
         let cy = (y as f64 + 0.5) / z;
-        for (x, px) in row.iter_mut().enumerate() {
-            let cx = (x as f64 + 0.5) / z;
-            // Premultiplied canvas pixel, 0..1.
+        let dy = cy - soy;
+        let shine = shine.as_ref().filter(|_| dy.abs() < 256.0);
+        let (ys, yc) = (dy * rotation.sin, dy * rotation.cos);
+        let tiles = patterns.each_ref().map(|p| p.as_ref().map(|p| {
+            let start = (cy - p.y) as usize % p.img.height * p.img.width * 4;
+            (&p.img.data[start..], p.alpha as f32, p.lighter)
+        }));
+        let wall_row = &wall.data[y * w * 4..][..w * 4];
+        // Early bakeries have no rain. Outside the glow, the original
+        // wallpaper bytes are already the final RGB; skip float blending.
+        if shine.is_none() && tiles.iter().all(Option::is_none) {
+            for (px, wd) in row.iter_mut().zip(wall_row.chunks_exact(4)) {
+                *px = u32::from_be_bytes([255, wd[0], wd[1], wd[2]]);
+            }
+            return;
+        }
+        for ((px, wd), col) in row.iter_mut().zip(wall_row.chunks_exact(4)).zip(&columns) {
             let mut c = [0.0f32; 4];
-            for p in patterns {
-                let (iw, ih) = (p.img.width, p.img.height);
-                let u = (cx.floor() as usize) % iw;
-                let v = ((cy - p.y).floor().max(0.0) as usize) % ih;
-                let i = (v * iw + u) * 4;
-                let d = &p.img.data;
-                let a = d[i + 3] as f32 / 255.0 * p.alpha as f32;
-                let s = [d[i] as f32 / 255.0 * a, d[i + 1] as f32 / 255.0 * a, d[i + 2] as f32 / 255.0 * a, a];
-                if p.lighter {
-                    for k in 0..4 {
-                        c[k] = (c[k] + s[k]).min(1.0);
-                    }
-                } else {
-                    for k in 0..4 {
-                        c[k] = s[k] + c[k] * (1.0 - a);
-                    }
+            for (tile, offset) in tiles.iter().zip(col.tile_offsets) {
+                if let Some((data, alpha, add)) = tile {
+                    composite(&mut c, &data[offset..offset + 4], *alpha, *add);
                 }
             }
-            if let Some(up) = &shine {
-                let s = up.width as f64;
-                let (dx, dy) = (cx - sox, cy - soy);
-                if dx.abs() < 256.0 && dy.abs() < 256.0 {
-                    for l in layers.iter() {
-                        let u = ((dx * l.cos + dy * l.sin + 256.0) * z).floor();
-                        let v = ((-dx * l.sin + dy * l.cos + 256.0) * z).floor();
-                        if u < 0.0 || v < 0.0 || u >= s || v >= s {
-                            continue;
-                        }
+            if let (Some(up), Some((xc, xs))) = (shine, col.rotation) {
+                let mut draw = |x: f64, y: f64, alpha| {
+                    let u = (x + 256.0) * z;
+                    let v = (y + 256.0) * z;
+                    let s = up.width as f64;
+                    if u >= 0.0 && v >= 0.0 && u < s && v < s {
                         let i = (v as usize * up.width + u as usize) * 4;
-                        let d = &up.data;
-                        let a = d[i + 3] as f32 / 255.0 * l.alpha as f32;
-                        let p = [d[i] as f32 / 255.0 * a, d[i + 1] as f32 / 255.0 * a, d[i + 2] as f32 / 255.0 * a, a];
-                        if lighter {
-                            for k in 0..4 {
-                                c[k] = (c[k] + p[k]).min(1.0);
-                            }
-                        } else {
-                            for k in 0..4 {
-                                c[k] = p[k] + c[k] * (1.0 - a);
-                            }
-                        }
+                        composite(&mut c, &up.data[i..i + 4], alpha, lighter);
                     }
+                };
+                draw(xc + ys, -xs + yc, rotation.alpha);
+                if rotation.mirrored {
+                    draw(xc - ys, xs + yc, rotation.alpha * 0.5);
                 }
             }
-            let i = (y * w + x) * 4;
-            let wd = &wall.data[i..i + 3];
             let k = 1.0 - c[3];
-            let ch = |n: usize| ((c[n] * 255.0 + wd[n] as f32 * k).round().clamp(0.0, 255.0)) as u32;
+            let ch = |n: usize| (c[n] * 255.0 + wd[n] as f32 * k + 0.5) as u8 as u32;
             *px = 0xff00_0000 | (ch(0) << 16) | (ch(1) << 8) | ch(2);
         }
     });
+    COLUMNS.set(columns);
     screen.blit_device_pixels(Arc::clone(&buf), w, h, x0, y0, &opaque);
     UNDER.with(|u| *u.borrow_mut() = Some((key, buf)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::composite;
+
+    #[test]
+    fn rain_and_shine_match_direct_channel_division() {
+        for byte in 0..=255u8 {
+            let rgba = [byte, 255 - byte, 127, byte];
+            for (alpha, lighter) in [(0.125, false), (0.75, true), (0.37, false), (1.0, true)] {
+                let mut actual = [0.02, 0.3, 0.64, 0.65];
+                let mut expected = actual;
+                let a = byte as f32 / 255.0 * alpha;
+                for k in 0..4 {
+                    let src = if k == 3 { a } else { rgba[k] as f32 / 255.0 * a };
+                    expected[k] = if lighter {
+                        (expected[k] + src).min(1.0)
+                    } else {
+                        src + expected[k] * (1.0 - a)
+                    };
+                }
+                composite(&mut actual, &rgba, alpha, lighter);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 }
 
 /// `inRect`: is `(x, y)` (relative to the wrinkler) inside the rotated
@@ -430,14 +499,21 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
 
     css::clip(screen, css, &f.r);
 
-    let icons = if g.prefs.particles { cookie_icons(g) } else { Vec::new() };
-    let mut layer2: Vec<Particle> = Vec::new();
+    let mut icons = std::mem::take(&mut state.cookie_icons);
+    icons.clear();
+    let mut icon = |seed| {
+        if icons.is_empty() {
+            cookie_icons(g, &mut icons);
+        }
+        pick_icon(g, &icons, seed)
+    };
+    let mut crumbs = gfx::Batch::new("crumbs");
     // Whether the canvas under the borders is mostly covered, so `'lighter'`
     // there adds onto canvas pixels rather than painting over the wallpaper.
     let mut covered = false;
 
     if g.prefs.particles {
-        let mut patterns = Vec::new();
+        let mut patterns = [None, None];
         if g.elder_wrath_d <= 1.5 || g.prefs.not_scary {
             let pic = if g.cookies_ps >= 1000.0 {
                 "cookieShower3.png"
@@ -454,16 +530,16 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
                 } else {
                     1.0
                 };
-                patterns.extend(Pattern::new(sprites, pic, t * 2.0, a, false));
+                patterns[0] = Pattern::new(sprites, pic, t * 2.0, a, false);
             }
         }
         if g.season == "christmas" {
-            patterns.extend(Pattern::new(sprites, "snow2.jpg", t * 2.5, 0.75, true));
+            patterns[1] = Pattern::new(sprites, "snow2.jpg", t * 2.5, 0.75, true);
         }
         if g.season == "valentines" {
-            patterns.extend(Pattern::new(sprites, "heartStorm.png", t * 2.5, 1.0, false));
+            patterns[1] = Pattern::new(sprites, "heartStorm.png", t * 2.5, 1.0, false);
         }
-        covered = !patterns.is_empty();
+        covered = patterns.iter().any(Option::is_some);
         let r = ((t * 0.5) % 360.0).floor().to_radians();
         let (pic, mult) = if good {
             ("shineGold.png", 1.0)
@@ -474,11 +550,8 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
         } else {
             ("shine.png", 1.0)
         };
-        let layers = [
-            ShineLayer { sin: r.sin(), cos: r.cos(), alpha: 0.5 * mult },
-            ShineLayer { sin: -r.sin(), cos: r.cos(), alpha: 0.25 * mult },
-        ];
-        under_layer(screen, sprites, v, f, g, &patterns, (pic, &layers, good && fancy));
+        let shine = Shine { sin: r.sin(), cos: r.cos(), alpha: 0.5 * mult, mirrored: true };
+        under_layer(screen, sprites, v, f, g, &patterns, (pic, shine, good && fancy));
 
         // Layer 0: a cookie from the top every `ceil(fps/min(10,cps))` frames,
         // each falling for two seconds.
@@ -499,7 +572,7 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
                     let src = [((seed >> 20) % 8) as f64 * 64.0, 0.0, 64.0, 64.0];
                     falling.rotated(sprites, css, "smallDollars.png", Some(src), (x, y), (64.0, 64.0), rot, alpha);
                 } else {
-                    let ic = pick_icon(g, &icons, seed);
+                    let ic = icon(seed);
                     let src = [ic[0] as f64 * 48.0, ic[1] as f64 * 48.0, 48.0, 48.0];
                     falling.rotated(sprites, css, "icons.png", Some(src), (x, y), (48.0, 48.0), rot, alpha);
                 }
@@ -513,8 +586,8 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
             css::fill(screen, css, &f.r, ((a.clamp(0.0, 1.0) * 255.0).round() as u32) << 24);
         }
     } else {
-        let layers = [ShineLayer { sin: 0.0, cos: 1.0, alpha: 0.5 }];
-        under_layer(screen, sprites, v, f, g, &[], ("shine.png", &layers, false));
+        let shine = Shine { sin: 0.0, cos: 1.0, alpha: 0.5, mirrored: false };
+        under_layer(screen, sprites, v, f, g, &[None, None], ("shine.png", shine, false));
     }
 
     if show_dragon {
@@ -657,14 +730,14 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
                 }
                 let age = back as f64;
                 let gy = 0.2 + 0.1 * unit(s, 2);
-                layer2.push(Particle {
+                Particle {
                     x: p.x + (unit(s, 3) * 4.0 - 2.0) * age,
                     y: p.y + (unit(s, 4) * -2.0 - 2.0) * age + gy * age * (age + 1.0) / 2.0,
                     size: unit(s, 5) * 0.5 + 0.5,
                     rot: (unit(s, 6) * 360.0).floor().to_radians(),
-                    icon: pick_icon(g, &icons, s),
+                    icon: icon(s),
                     opacity: 1.0 - age / g.fps,
-                });
+                }.queue(&mut crumbs, sprites, css, g);
             }
         }
         // Hit box: the bounds of the rotated 100×200 rectangle.
@@ -705,6 +778,7 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
         }
     }
 
+    state.cookie_icons = icons;
     special_tabs(screen, sprites, css, g, f, mouse);
 
     // Layer 2: click crumbs, wrinkler crumbs and "+N" numbers.
@@ -716,26 +790,14 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
         }
         let xd = c.vx / 0.65;
         let yd = -2.0 - ((-c.vy - 1.1) / 1.4).clamp(0.0, 1.0) * 2.0;
-        layer2.push(Particle {
+        Particle {
             x: (c.x + 0.5) * cell_w + xd * age,
             y: (c.y + 0.5) * cell_h + yd * age + 0.25 * age * (age + 1.0) / 2.0,
             size: c.scale,
             rot: c.angle,
             icon: [c.icon[0] as u16, c.icon[1] as u16],
             opacity: 1.0 - age / g.fps,
-        });
-    }
-    let mut crumbs = gfx::Batch::new("crumbs");
-    for p in &layer2 {
-        if g.season == "fools" {
-            let src = [((p.rot * 100.0) as usize % 8) as f64 * 64.0, 0.0, 64.0, 64.0];
-            let s = (64.0 * p.size).round();
-            crumbs.rotated(sprites, css, "smallDollars.png", Some(src), (p.x, p.y), (s, s), p.rot, p.opacity);
-        } else {
-            let src = [p.icon[0] as f64 * 48.0, p.icon[1] as f64 * 48.0, 48.0, 48.0];
-            let s = (48.0 * p.size).round();
-            crumbs.rotated(sprites, css, "icons.png", Some(src), (p.x, p.y), (s, s), p.rot, p.opacity);
-        }
+        }.queue(&mut crumbs, sprites, css, g);
     }
     crumbs.flush(screen, css, &f.r);
     let font = Font::new(Family::Merriweather, 20.0);

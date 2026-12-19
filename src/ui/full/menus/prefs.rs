@@ -12,10 +12,10 @@ use crate::tui::sprites::SpriteAtlas;
 use crate::ui::css::{measure, Align, Family, Font, PxRect};
 use crate::ui::helpers::fmt;
 use crate::ui::middle_panel::{active_display_mode, display_mode_tip};
-use crate::ui::state::UiState;
+use crate::ui::state::{unavailable_pref, UiState};
 
 /// `.listing label`.
-const LABEL: Sty = Sty::new(Font::new(Family::Tahoma, 11.0), 0x80ffffff).deco(Deco::Label);
+const LABEL: Sty = Sty::new(Font::new(Family::Tahoma, 12.0), 0xc0ffffff).deco(Deco::Label);
 
 fn label(items: &mut Vec<Inl>, text: &str) {
     items.push(Inl::Pad(8.0, LABEL));
@@ -30,9 +30,23 @@ fn button(page: &mut Page, items: &mut Vec<Inl>, b: Btn) {
 }
 
 fn pref(page: &mut Page, items: &mut Vec<Inl>, key: &str, name: &str, on: bool, desc: Option<&str>) {
-    let text = format!("{name} {}", if on { "ON" } else { "OFF" });
-    button(page, items, Btn::pref(&text, on, format!("optToggle-{key}"), HitAction::TogglePref(key.to_string())));
-    if let Some(d) = desc {
+    let reason = unavailable_pref(key, DisplayMode::Full);
+    let id = format!("optToggle-{key}");
+    let action = HitAction::TogglePref(key.into());
+    let b = if let Some(why) = reason {
+        Btn {
+            disabled: true,
+            color: 0xb8b8b8,
+            action: None,
+            tooltip: Some(TooltipSource::Static(why.into())),
+            ..Btn::fancy(name, id, action)
+        }
+    } else {
+        let text = format!("{name} {}", if on { "ON" } else { "OFF" });
+        Btn::pref(&text, on, id, action)
+    };
+    button(page, items, b);
+    if let Some(d) = reason.or(desc) {
         label(items, &format!("({d})"));
     }
     items.push(Inl::Br);
@@ -41,12 +55,7 @@ fn pref(page: &mut Page, items: &mut Vec<Inl>, key: &str, name: &str, on: bool, 
 /// `WritePrefButton` with `invert`: the button reads OFF and looks off while
 /// the pref is set.
 fn pref_inverted(page: &mut Page, items: &mut Vec<Inl>, key: &str, name: &str, set: bool, desc: Option<&str>) {
-    let text = format!("{name} {}", if set { "OFF" } else { "ON" });
-    button(page, items, Btn::pref(&text, !set, format!("optToggle-{key}"), HitAction::TogglePref(key.to_string())));
-    if let Some(d) = desc {
-        label(items, &format!("({d})"));
-    }
-    items.push(Inl::Br);
+    pref(page, items, key, name, !set, desc);
 }
 
 /// `.block` around one `.subsection` with `padding: 0`. `body` lays out the
@@ -141,31 +150,18 @@ pub(super) fn build(state: &mut UiState, g: &GameState, mx: f64, mw: f64) -> Pag
     let mut play_y = 0.0;
     block(&mut page, &mut y, mx, mw, "Settings", |page, title_y, sx, sw| {
         let mut y = title_y + 36.0 + 8.0;
-        // Steam.writeCloudUI: the pref, then the "no access" note pulled up 8px.
         let mut items = Vec::new();
-        pref(page, &mut items, "cloudSave", "Cloud saving", g.prefs.cloud_save, Some("allow use of Steam Cloud for save backups"));
-        items.pop();
-        page.listing(&mut y, sx, sw, &items, Align::Left);
-        y -= 8.0;
-        let note = Sty::new(tahoma(11.0), 0xffcc0000);
-        let laid = super::flow::layout(
-            &[Inl::text("No Cloud access at the moment.", note)],
-            super::flow::Bx::new(sx + 12.0 + 16.0, y + 3.0, sw, tahoma(11.0)),
-        );
-        y += 3.0 + laid.h + 3.0;
-        page.ops.push(Op::Flow(laid));
-
-        let mut items = Vec::new();
+        pref(page, &mut items, "cloudSave", "Cloud saving", g.prefs.cloud_save, None);
         for music in [false, true] {
             let k = page.atom(Atom::Slider { music });
             items.push(Inl::Atom { key: k, w: 220.0, v: Vert::baseline(41.0, 41.0) });
         }
         items.push(Inl::Br);
         let p = &g.prefs;
-        pref(page, &mut items, "bgMusic", "Music in background", p.bg_music, Some("music will keep playing even when the game window isn't focused"));
+        pref(page, &mut items, "bgMusic", "Music in background", p.bg_music, Some("keep playing when the terminal reports losing focus"));
         pref(page, &mut items, "fullscreen", "Fullscreen", p.fullscreen, None);
         pref(page, &mut items, "fancy", "Fancy graphics", p.fancy, Some("visual improvements; disabling may improve performance"));
-        pref(page, &mut items, "filters", "CSS filters", p.filters, Some("cutting-edge visual improvements; disabling may improve performance"));
+        pref(page, &mut items, "filters", "CSS filters", p.filters, Some("icon shadows and brightness effects"));
         pref(page, &mut items, "particles", "Particles", p.particles, Some("cookies falling down, etc; disabling may improve performance"));
         pref(page, &mut items, "numbers", "Numbers", p.numbers, Some("numbers that pop up when clicking the cookie"));
         pref(page, &mut items, "milk", "Milk", p.milk, Some("only appears with enough achievements"));
@@ -179,8 +175,8 @@ pub(super) fn build(state: &mut UiState, g: &GameState, mx: f64, mw: f64) -> Pag
         pref(page, &mut items, "extraButtons", "Extra buttons", p.extra_buttons, Some("add options on buildings like Mute"));
         pref(page, &mut items, "askLumps", "Lump confirmation", p.ask_lumps, Some("the game will ask you to confirm before spending sugar lumps"));
         pref_inverted(page, &mut items, "notScary", "Scary stuff", p.not_scary, None);
-        pref(page, &mut items, "timeout", "Sleep mode timeout", p.timeout, Some("on slower computers, the game will put itself in sleep mode when it's inactive and starts to lag out; offline CpS production kicks in during sleep mode"));
-        pref(page, &mut items, "screenreader", "Screen reader mode", p.screenreader, Some("allows optimizations for screen readers; game will reload"));
+        pref(page, &mut items, "timeout", "Sleep mode timeout", p.timeout, None);
+        pref(page, &mut items, "screenreader", "Screen reader mode", p.screenreader, None);
         play_y = y;
         page.listing(&mut y, sx, sw, &items, Align::Left);
         y
@@ -240,9 +236,9 @@ pub(super) fn build(state: &mut UiState, g: &GameState, mx: f64, mw: f64) -> Pag
         );
         let p = &g.prefs;
         pref(page, &mut items, "warn", "Closing warning", p.warn, Some("the game will ask you to confirm when you quit"));
-        pref(page, &mut items, "customGrandmas", "Custom grandmas", p.custom_grandmas, Some("some grandmas will be named after Patreon supporters"));
+        pref(page, &mut items, "customGrandmas", "Custom grandmas", p.custom_grandmas, None);
         pref(page, &mut items, "autosave", "Autosave", p.autosave, Some("the game saves every 60 seconds"));
-        pref(page, &mut items, "showBackupWarning", "Backup reminders", p.show_backup_warning, Some("remind you to back up your save when it's due"));
+        pref(page, &mut items, "showBackupWarning", "Backup reminders", p.show_backup_warning, Some("weekly reminder when loading your save"));
         page.listing(&mut y, sx, sw, &items, Align::Left);
 
         let mut items = Vec::new();
@@ -280,7 +276,7 @@ pub(super) fn build(state: &mut UiState, g: &GameState, mx: f64, mw: f64) -> Pag
         page.listing(&mut y, sx, sw, &items, Align::Left);
 
         // The save file, with its full path as a tooltip.
-        let path_sty = Sty::new(tahoma(11.0), 0x80ffffff);
+        let path_sty = Sty::new(tahoma(12.0), 0xc0ffffff);
         let mut items = Vec::new();
         items.push(Inl::text(format!("Save file: {}", state.save_path_display), path_sty));
         let top = y;

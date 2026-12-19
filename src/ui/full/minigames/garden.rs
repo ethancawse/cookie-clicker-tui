@@ -485,7 +485,7 @@ fn plot_field(
             hover,
             active: hover.is_some() && state.mouse.down,
             // `.gardenSoil.disabled{filter:brightness(10%)}`.
-            brightness: if unlocked { 1.0 } else { 0.1 },
+            brightness: if unlocked || !screen.css_filters { 1.0 } else { 0.1 },
         };
         seed_button(screen, sprites, &css, &b, [soil.icon as f64 * 48.0, 34.0 * 48.0], &fx);
         let mut hit = cx.region(id, &b, 22);

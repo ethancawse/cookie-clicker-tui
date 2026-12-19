@@ -332,8 +332,8 @@ pub(super) fn drop_shadow(src: &RgbaBitmap, z: f64) -> RgbaBitmap {
     RgbaBitmap { width: w, height: h, data }
 }
 
-/// Blit a cached device bitmap built by `build` for `dst`, passed through
-/// [`drop_shadow`].
+/// Blit a cached device bitmap built by `build` for `dst`, applying
+/// [`drop_shadow`] when CSS filters are enabled.
 pub(super) fn blit_shadowed(
     screen: &mut ScreenBuffer,
     css: &Css,
@@ -347,10 +347,14 @@ pub(super) fn blit_shadowed(
         return;
     }
     let z = css.zoom;
-    let k = (3.0 * z).ceil() as i32;
+    let shadow = screen.css_filters;
+    let k = if shadow { (3.0 * z).ceil() as i32 } else { 0 };
     let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-    let full = format!("mgDrop:{key}:{w}x{h}:{z}");
-    let Some(bmp) = screen.cached_surface(&full, || build(w, h).map(|b| drop_shadow(&b, z))) else {
+    let full = format!("mgDrop:{shadow}:{key}:{w}x{h}:{z}");
+    let Some(bmp) = screen.cached_surface(&full, || {
+        let base = build(w, h)?;
+        Some(if shadow { drop_shadow(&base, z) } else { base })
+    }) else {
         return;
     };
     screen.blit_device(&full, &bmp, x0 - k, y0, opts);
@@ -368,7 +372,7 @@ pub(super) fn sprite(
     shadow: bool,
     opts: &BlitOpts,
 ) {
-    if !shadow {
+    if !shadow || !screen.css_filters {
         css::image(screen, sprites, css, file, Some(src), dst, opts);
         return;
     }

@@ -58,6 +58,94 @@ fn bottom_row_does_not_scroll_or_repaint_on_idle() {
 }
 
 #[test]
+fn sixel_delta_repaints_changed_dots_and_restores_all_pixels_on_refresh() {
+    let mut term = Terminal::new(1, 1, Graphics::Sixel { cw: 2, ch: 6 }).unwrap();
+    let mut out = String::new();
+    let image = Frame {
+        codes: &[32],
+        fg: &[-1],
+        bg: &[-1],
+        attrs: &[0],
+        mask: &[1],
+        pixels: &[0xffffff; 12],
+    };
+    term.frame(image, true, &mut out).unwrap();
+    let mut pixels = [0xffffff; 12];
+    pixels[11] = 0;
+    let changed = Frame { pixels: &pixels, ..image };
+    term.frame(changed, false, &mut out).unwrap();
+    // Transparent first column, then only the bottom dot painted black.
+    assert!(out.contains("\x1bP7;1;0q\"1;1;2;6#0;2;0;0;0?_\x1b\\"));
+    term.frame(changed, false, &mut out).unwrap();
+    assert!(out.is_empty());
+    term.frame(changed, true, &mut out).unwrap();
+    assert!(out.contains(";2;100;100;100") && out.contains(";2;0;0;0"));
+}
+
+#[test]
+fn sixel_deltas_use_actual_palette_colors_and_forget_replaced_cells() {
+    let mut term = Terminal::new(2, 1, Graphics::Sixel { cw: 1, ch: 6 }).unwrap();
+    let mut out = String::new();
+    let image = Frame {
+        codes: &[65, 66], fg: &[-1; 2], bg: &[-1; 2], attrs: &[0; 2],
+        mask: &[1, 1], pixels: &[0; 12],
+    };
+    term.frame(image, true, &mut out).unwrap();
+    let mut pixels = [0; 12];
+    pixels[11] = 1; // 1/255 rounds to the same Sixel percentage as 0.
+    term.frame(Frame { pixels: &pixels, ..image }, false, &mut out).unwrap();
+    assert!(out.is_empty());
+    pixels[11] = 2;
+    term.frame(Frame { pixels: &pixels, ..image }, false, &mut out).unwrap();
+    assert!(out.contains("\x1b[1;2H") && out.contains(";2;0;0;1_"));
+    // The other changed dots still participate in color averaging, even
+    // when their resulting color has already been drawn.
+    pixels.fill(1);
+    term.frame(Frame { pixels: &pixels, ..image }, false, &mut out).unwrap();
+    assert!(out.contains(";2;0;0;0?_"));
+    term.frame(Frame { mask: &[1, 0], ..image }, false, &mut out).unwrap();
+    term.frame(image, false, &mut out).unwrap();
+    assert!(out.contains("\x1b[1;2H") && out.contains(";2;0;0;0~"));
+    term.frame(image, true, &mut out).unwrap();
+    assert!(out.contains(";2;0;0;0~~"));
+}
+
+#[test]
+fn kitty_crops_moves_and_restores_resident_rgb_tiles() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut term = Terminal::new(9, 3, Graphics::Kitty { cw: 2, ch: 1, base: 81 }).unwrap();
+    let mut out = String::new();
+    let mut pixels = [0x123456; 54];
+    pixels[25] = 0xabcdef;
+    let mut mask = [0; 27];
+    mask[12] = 1;
+    mask[17] = 1;
+    let frame = |mask| Frame {
+        codes: &[88; 27], fg: &[-1; 27], bg: &[-1; 27], attrs: &[0; 27], mask, pixels: &pixels,
+    };
+    term.frame(frame(&mask), true, &mut out).unwrap();
+    let rgb = STANDARD.encode([0x12, 0x34, 0x56, 0xab, 0xcd, 0xef]);
+    let first = format!("\x1b[2;4H\x1b_Ga=T,q=2,f=24,i=81,s=2,v=1,c=1,r=1,C=1,m=0;{rgb}\x1b\\");
+    assert!(out.contains(&first));
+    assert!(out.contains("\x1b[2;9H\x1b_Ga=T,q=2,f=24,i=82,"));
+    term.frame_with_reuse(frame(&mask), false, &mut out, &mask).unwrap();
+    assert!(out.is_empty());
+
+    let mut moved = mask;
+    moved[12] = 0;
+    moved[19] = 1;
+    term.frame_with_reuse(frame(&moved), false, &mut out, &mask).unwrap();
+    assert!(out.contains("\x1b[3;2H\x1b_Ga=T,q=2,f=24,i=81,"));
+    assert!(!out.contains("i=82,") && !out.contains("a=d,"));
+    assert!(out.contains("X"));
+    term.frame_with_reuse(frame(&mask), true, &mut out, &mask).unwrap();
+    assert!(out.contains(&first) && out.contains("i=82,"));
+    term.clear_images();
+    term.frame_with_reuse(frame(&mask), false, &mut out, &mask).unwrap();
+    assert!(out.contains(&first) && out.contains("i=82,"));
+}
+
+#[test]
 fn kitty_chunks_preserve_transparency_and_release_only_placed_tiles() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mode = Graphics::Kitty {
@@ -72,7 +160,7 @@ fn kitty_chunks_preserve_transparency_and_release_only_placed_tiles() {
         fg: &[-1; 9],
         bg: &[-1; 9],
         attrs: &[0; 9],
-        mask: &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        mask: &[1, 0, 0, 0, 0, 0, 0, 1, 0],
         pixels: &[0x123456; 1800],
     };
     term.frame(image, true, &mut output).unwrap();
@@ -91,7 +179,8 @@ fn kitty_chunks_preserve_transparency_and_release_only_placed_tiles() {
     assert_eq!(payload.len(), 6400);
     for line in payload.chunks_exact(320) {
         assert_eq!(&line[..40], &[0x12, 0x34, 0x56, 255].repeat(10));
-        assert!(line[40..].iter().all(|&x| x == 0));
+        assert!(line[40..280].iter().all(|&x| x == 0));
+        assert_eq!(&line[280..], &[0x12, 0x34, 0x56, 255].repeat(10));
     }
     term.frame(image, false, &mut output).unwrap();
     assert!(output.is_empty());

@@ -5,6 +5,21 @@ use std::collections::HashMap;
 use crate::tui::richtext::RichLine;
 pub use crate::tui::screen::{DisplayMode, FullStatus};
 
+/// Imported saves retain all preference bits, including ones the active
+/// renderer or terminal cannot implement. Never offer to toggle those bits.
+pub(crate) fn unavailable_pref(key: &str, mode: DisplayMode) -> Option<&'static str> {
+    match key {
+        "fullscreen" => Some("Use your terminal's fullscreen command (Alt+Enter in Windows Terminal)."),
+        "cloudSave" => Some("Saves are local. Steam Cloud is not connected to this terminal."),
+        "screenreader" => Some("Browser screen reader support is unavailable. Try Minimal for a text layout."),
+        "customGrandmas" => Some("The online supporter name list is unavailable."),
+        "timeout" => Some("Automatic sleep and offline resume are unavailable in the terminal."),
+        "monospace" | "filters" if mode != DisplayMode::Full => Some("Full mode only. The terminal controls the font and text rendering."),
+        "particles" | "crates" if mode == DisplayMode::Minimal => Some("Requires Classic or Full graphics."),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PanelRect {
     pub x: i32,
@@ -33,6 +48,7 @@ pub struct MouseState {
     pub x: i32,
     pub y: i32,
     pub down: bool,
+    pub cookie_down: bool,
     pub drag_x: i32,
     pub drag_y: i32,
 }
@@ -43,6 +59,7 @@ impl Default for MouseState {
             x: -1,
             y: -1,
             down: false,
+            cookie_down: false,
             drag_x: 0,
             drag_y: 0,
         }
@@ -224,6 +241,7 @@ pub struct UiState {
     pub last_cookie_click_ms: f64,
     pub click_particles: Vec<ClickParticle>,
     pub crumb_particles: Vec<CrumbParticle>,
+    pub cookie_icons: Vec<[u16; 2]>,
     pub popups: Vec<PopupMsg>,
     pub diorama_pics: [Vec<DioramaPic>; 20],
     pub diorama_key: [(String, usize, u64); 20],
@@ -331,6 +349,7 @@ impl Default for UiState {
             last_cookie_click_ms: 0.0,
             click_particles: Vec::new(),
             crumb_particles: Vec::new(),
+            cookie_icons: Vec::new(),
             popups: Vec::new(),
             diorama_pics: std::array::from_fn(|_| Vec::new()),
             diorama_key: std::array::from_fn(|_| (String::new(), 0, 0)),

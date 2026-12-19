@@ -182,7 +182,8 @@ fn master(
     paint::draw_box(screen, css, m, "master", &BoxStyle::new(0.0, 0, INSET));
     css::horizontal_beam(screen, sprites, css, &PxRect::new(m.x, m.bottom() - MASTER_MARGIN, m.w, SEPARATOR_H));
     let label = g.loc.t("Muted:");
-    let style = TextStyle::new(MASTER_FONT, 0xffffffff).shadows(MUTED_LABEL_SHADOWS).opacity(0.5);
+    let shadows = if screen.css_filters { MUTED_LABEL_SHADOWS } else { &MUTED_LABEL_SHADOWS[..1] };
+    let style = TextStyle::new(MASTER_FONT, 0xffffffff).shadows(shadows).opacity(0.5);
     // `left:8px; bottom:12px` of `#buildingsMute`, clipped by `#centerArea`.
     let label_box = PxRect::new(m.x + 8.0, m.y + lay.mute_h - 12.0 - 12.0, m.w, 12.0);
     css::text_in(screen, css, &label_box, Align::Left, &label, &style);
@@ -383,20 +384,16 @@ fn canvas(
         Tag { text: t.text, x, y: t.y, w }
     });
 
-    let genes = if bid == 19 {
-        sprites.get_clone(g, 1.0, 1.0);
-        g.you_customizer.save()
-    } else {
-        String::new()
-    };
+    let genes = (bid == 19).then_some(&g.you_customizer.genes);
     let (seed, count, mask) = &state.diorama_key[bid];
-    let sel_key = match (selected, jitter) {
-        (Some(i), Some((jx, jy))) => format!("{i}:{jx}:{jy}"),
-        (Some(i), None) => i.to_string(),
-        _ => String::new(),
-    };
-    let key = format!("mrow:{bid}:{cw}:{seed}:{count}:{mask}:{genes}:{sel_key}");
-    paint::cached(screen, css, c, &key, &BlitOpts { keep_text: false, ..Default::default() }, |w, h| {
+    // The tag itself is drawn live; its backing and connector are part of
+    // the bitmap and can move when the localized name or age changes.
+    let tag_box = tag.as_ref().map(|t| (t.x.to_bits(), t.y.to_bits(), t.w.to_bits()));
+    let opts = BlitOpts { keep_text: false, ..Default::default() };
+    paint::cached(screen, css, c, format_args!("mrow:{bid}:{cw}:{seed:?}:{count}:{mask}:{genes:?}:{selected:?}:{jitter:?}:{tag_box:?}"), &opts, |w, h| {
+        if bid == 19 {
+            sprites.get_clone(g, 1.0, 1.0);
+        }
         let mut buf = vec![0u8; cw * ch * 4];
         for px in buf.chunks_exact_mut(4) {
             px[3] = 255;
@@ -444,6 +441,9 @@ fn canvas(
                 }
             }
         }
+        if (cw, ch) == (w, h) {
+            return RgbaBitmap { width: w, height: h, data: buf };
+        }
         // Upscale the canvas to device pixels like the browser does.
         let mut data = vec![0u8; w * h * 4];
         for y in 0..h {
@@ -476,8 +476,11 @@ fn canvas(
             css::text(screen, css, c.x + mid - tw / 2.0, c.y + 10.0 + dy, &text, &style);
         }
     }
+    if !spec.grandma || g.season != "christmas" {
+        return;
+    }
     let visible = c.intersect(area);
-    for p in state.diorama_pics[bid].iter().filter(|p| p.pic == "elfGrandma.png") {
+    for p in pics.iter().filter(|p| p.pic == "elfGrandma.png") {
         let vis = PxRect::new(c.x + p.x, c.y + p.y, 64.0, 64.0).intersect(&visible);
         if !vis.is_empty() {
             let mut h = hit(css, format!("elf-{}", p.id), &vis, 13);
@@ -512,17 +515,11 @@ fn product_buttons(
     let def = &BUILDINGS[bid];
     let lumps_on = g.can_lumps() && g.ascension_mode != 1;
     let mg_ready = !def.minigame_name.is_empty() && g.is_minigame_ready(bid) && g.ascension_mode != 1;
-    let mut buttons: Vec<Button> = Vec::with_capacity(4);
-    if lumps_on {
-        buttons.push(Button::Level);
-        if mg_ready {
-            buttons.push(Button::Minigame(state.open_minigame.as_deref() == Some(def.name)));
-        }
+    let y = r.bottom() - BUTTON_H;
+    if y >= area.bottom() || r.bottom() <= area.y {
+        return;
     }
-    if g.prefs.extra_buttons {
-        buttons.push(Button::Mute);
-    }
-    if mg_ready && g.has_aura("Supreme Intellect") {
+    let dragon = if mg_ready && g.has_aura("Supreme Intellect") {
         let si = g.aura_mult("Supreme Intellect");
         let desc = match bid {
             2 => format!("Garden plants age and mutate <b>{}%</b> faster.", (5.0 * si).round() as i32),
@@ -534,15 +531,19 @@ fn product_buttons(
             }
             _ => String::new(),
         };
-        if !desc.is_empty() {
-            buttons.push(Button::Dragon(desc));
-        }
-    }
-
-    let y = r.bottom() - BUTTON_H;
+        (!desc.is_empty()).then_some(Button::Dragon(desc))
+    } else {
+        None
+    };
+    let buttons = [
+        lumps_on.then_some(Button::Level),
+        (lumps_on && mg_ready).then(|| Button::Minigame(state.open_minigame.as_deref() == Some(def.name))),
+        g.prefs.extra_buttons.then_some(Button::Mute),
+        dragon,
+    ];
     let mut right = r.right() + 1.0;
     let normal = TextStyle::new(BUTTON_FONT, 0xffcccccc).shadows(OUTLINE_1PX);
-    for b in buttons {
+    for b in buttons.into_iter().flatten() {
         let label = match &b {
             Button::Level => format!("lvl {}", crate::ui::helpers::fmt(g, g.buildings[bid].level as f64, 0)),
             Button::Minigame(open) => g.loc.fmt(if *open { "Close %1" } else { "View %1" }, &[def.minigame_name]),
@@ -569,10 +570,13 @@ fn product_buttons(
             border_colors: [0; 4],
             shadows: BUTTON_SHADOWS,
         };
-        paint::draw_box(screen, css, &rect, &format!("pbtn{}{}", level as u8, hover as u8), &style);
-        let text_style = TextStyle::new(BUTTON_FONT, if hover { 0xffffffff } else { 0xffcccccc }).shadows(OUTLINE_1PX);
-        let text_box = PxRect::new(rect.x + 8.0, rect.y + 4.0, rect.w - 16.0, 11.0);
-        css::text_in(screen, css, &text_box, Align::Left, &label, &text_style);
+        let key = [["pbtn00", "pbtn01"], ["pbtn10", "pbtn11"]][level as usize][hover as usize];
+        paint::draw_box(screen, css, &rect, key, &style);
+        if !label.is_empty() {
+            let text_style = TextStyle::new(BUTTON_FONT, if hover { 0xffffffff } else { 0xffcccccc }).shadows(OUTLINE_1PX);
+            let baseline = rect.y + 4.0 + line_metrics(&BUTTON_FONT).baseline_in(11.0);
+            css::text(screen, css, rect.x + 8.0, baseline, &label, &text_style);
+        }
         let (id, action, tooltip) = match b {
             Button::Level => {
                 let up = PxRect::new(rect.right() - 8.0 - 33.0, rect.bottom() - 19.0, 33.0, 19.0);
@@ -586,7 +590,7 @@ fn product_buttons(
                 Some(HitAction::MuteBuilding(bid, true)),
                 Some(TooltipSource::Static(format!(
                     "<div style=\"width:150px;text-align:center;font-size:11px;\" id=\"tooltipMuteBuilding\"><b>{}</b><br>({})</div>",
-                    g.loc.t("Mute"),
+                    label,
                     g.loc.t("Minimize this building")
                 ))),
             ),
@@ -628,7 +632,7 @@ fn customize_button(screen: &mut ScreenBuffer, state: &UiState, css: &Css, r: &P
         border_colors: if hover { [0xffffffff; 4] } else { FRAME_BORDER },
         shadows: FANCY_SHADOWS,
     };
-    paint::draw_box(screen, css, &rect, &format!("fancy{}", hover as u8), &style);
+    paint::draw_box(screen, css, &rect, if hover { "fancy1" } else { "fancy0" }, &style);
     let text_style = if hover { TextStyle::new(FANCY_FONT, 0xffffffff) } else { base };
     css::text_in(screen, css, &PxRect::new(rect.x + 9.0, rect.y + 5.0, tw, 12.0), Align::Left, label, &text_style);
     let mut h = hit(css, "customizeYou", &vis, 18);

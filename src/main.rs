@@ -17,7 +17,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use app::{App, AppOptions};
-use tui::input::{GraphicsReport, InputEvent, InputParser, MouseKind, RawMessage, TerminalGuard};
+use tui::input::{GraphicsReport, InputEvent, InputParser, RawMessage, TerminalGuard};
 use tui::screen::DisplayMode;
 
 fn print_help() {
@@ -338,7 +338,7 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path, (cols, rows): (usize, usiz
 
 // Measure simulation debt in thirtieths of a nanosecond so even fractional
 // ticks survive short waits, input bursts and slow terminal writes.
-const TICKS_PER_SECOND: u64 = 30;
+const TICKS_PER_SECOND: u64 = cookie_engine::state::GAME_FPS as u64;
 const UNITS_PER_TICK: u64 = 1_000_000_000;
 const MAX_BACKLOG: Duration = Duration::from_secs(5);
 const TICKS_PER_PASS: u64 = 4;
@@ -366,30 +366,42 @@ impl LoopClock {
         ticks
     }
 
-    fn frame_due(&self, now: Instant, eco: bool, dirty: bool) -> Instant {
-        let Some(last) = self.last_frame else { return now };
-        if eco {
-            last + Duration::from_millis(125)
-        } else if dirty {
-            now
-        } else {
-            last + Duration::from_millis(50)
+    // Normal frames follow simulation ticks, not a separate timer that drifts
+    // when the terminal is slow. Input can request a paint between ticks.
+    fn frame_due(&self, now: Instant, eco: bool, dirty: bool) -> Option<Instant> {
+        match self.last_frame {
+            None => Some(now),
+            Some(last) if eco => Some(last + Duration::from_millis(125)),
+            Some(_) if dirty => Some(now),
+            _ => None,
         }
     }
 
-    fn wait(&self, now: Instant, eco: bool, dirty: bool) -> Duration {
+    fn next_tick(&self) -> Instant {
         let remaining = UNITS_PER_TICK.saturating_sub(self.debt);
-        let tick = self.sampled + Duration::from_nanos(remaining.div_ceil(TICKS_PER_SECOND));
-        tick.min(self.frame_due(now, eco, dirty)).saturating_duration_since(now)
+        self.sampled + Duration::from_nanos(remaining.div_ceil(TICKS_PER_SECOND))
+    }
+
+    fn wait(&self, now: Instant, eco: bool, dirty: bool) -> Duration {
+        let tick = self.next_tick();
+        let deadline = self.frame_due(now, eco, dirty).map_or(tick, |frame| frame.min(tick));
+        deadline.saturating_duration_since(now)
     }
 
     fn start_frame(&mut self, now: Instant, eco: bool, dirty: bool, resized: bool) -> bool {
-        if !resized && (self.debt >= UNITS_PER_TICK || now < self.frame_due(now, eco, dirty)) {
+        if !resized && (self.debt >= UNITS_PER_TICK || self.frame_due(now, eco, dirty).is_none_or(|due| now < due)) {
             return false;
         }
         self.last_frame = Some(now);
         true
     }
+}
+
+fn init_render_workers() {
+    // The main thread already waits for each parallel pass. Let it process
+    // rows too; on a single core this avoids handing every pass to a worker.
+    rayon::ThreadPoolBuilder::new().num_threads(tui::output::render_workers()).use_current_thread()
+        .build_global().expect("render workers");
 }
 
 fn main() {
@@ -403,6 +415,7 @@ fn main() {
         return;
     }
     if let Some(dir) = cli.preview_dir {
+        init_render_workers();
         if let Err(e) = run_preview_mode(cli.opts, &dir, cli.preview_size) {
             eprintln!("Preview render failed: {e}");
             std::process::exit(1);
@@ -433,7 +446,7 @@ fn main() {
         prev_hook(info);
     }));
 
-    let (mut guard, rx) = match TerminalGuard::enter() {
+    let (mut guard, rx, tx) = match TerminalGuard::enter() {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("Failed to initialize terminal: {e}");
@@ -446,14 +459,25 @@ fn main() {
     app.start_background_update_check(false);
 
     let mut parser = InputParser::new();
-    let mut stdout = io::stdout();
-
+    let mut writer = tui::output::FrameWriter::default();
+    let workers = std::sync::Once::new();
+    let mut diff = Some(String::new());
+    let mut input_times = Vec::new();
+    let mut repaint = false;
+    let mut visibility = tui::visibility::Visibility::default();
+    let mut visible = true;
     let mut clock = LoopClock::new(Instant::now());
     let mut disconnected = false;
     let mut probe_size = false;
 
-    while !app.quit_requested {
-        let wait = clock.wait(Instant::now(), app.state.eco, app.dirty);
+    while !app.quit_requested && !writer.failed() {
+        let now = Instant::now();
+        let wait = if visible && diff.is_some() {
+            clock.wait(now, app.state.eco, app.dirty)
+        } else {
+            // Input, visibility reports and returned output buffers wake us early.
+            clock.next_tick().saturating_duration_since(now)
+        };
         let first = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
@@ -461,9 +485,16 @@ fn main() {
         };
         // Preserve click ordering across resizes, but only allocate a frame for
         // the final size of a resize burst. Bound work under continuous motion.
+        input_times.clear();
         for msg in first.into_iter().chain(rx.try_iter()).take(256) {
             match msg {
-                RawMessage::Bytes(bytes) => parser.feed_bytes(&bytes),
+                RawMessage::OutputReady(spare) => diff = Some(spare),
+                RawMessage::Bytes(bytes, received) => {
+                    parser.feed_bytes(&bytes);
+                    // Measure clicks at input arrival, not when rendering
+                    // finally lets us drain the keyboard and mouse queue.
+                    input_times.resize(parser.events.len(), received);
+                }
                 RawMessage::Resize(c, r) => {
                     if let Some(InputEvent::Resize(w, h)) = parser.events.last_mut() {
                         (*w, *h) = (c, r);
@@ -478,18 +509,29 @@ fn main() {
             }
         }
         parser.flush_escape_if_elapsed(Instant::now());
-        let mut resized = false;
-        for event in parser.events.drain(..) {
+        for (idx, event) in parser.events.drain(..).enumerate() {
             match event {
-                InputEvent::Key(k) => app.handle_key(k),
+                InputEvent::Key(k) => {
+                    // A lone Escape may have been flushed by the timer.
+                    if let Some(&at) = input_times.get(idx) {
+                        app.handle_key_at(k, at);
+                    } else {
+                        app.handle_key(k);
+                    }
+                }
+                InputEvent::Focus(focused) => {
+                    app.set_focus(focused);
+                    visibility.focus(focused, Instant::now());
+                }
+                InputEvent::Visible(shown) => visibility.report(shown),
                 InputEvent::Mouse(m) => {
-                    app.handle_mouse(m);
-                    app.dirty |= m.kind != MouseKind::Move;
+                    visibility.pointer_activity();
+                    app.handle_mouse_at(m, input_times[idx]);
                 }
                 InputEvent::Paste(p) => app.handle_paste(&p),
                 InputEvent::Graphics(g) => app.handle_graphics_report(g),
                 InputEvent::Resize(c, r) => {
-                    resized = true;
+                    repaint = true;
                     probe_size |= (c, r) != (app.screen.width, app.screen.height);
                     app.handle_resize(c, r);
                 }
@@ -504,34 +546,46 @@ fn main() {
 
         app.check_probe_timeout(Instant::now());
         app.poll_updater();
-        for _ in 0..clock.take_ticks(Instant::now()) {
+        let ticks = clock.take_ticks(Instant::now());
+        for _ in 0..ticks {
             app.tick_logic();
         }
+        app.dirty |= ticks > 0;
 
-        if clock.start_frame(Instant::now(), app.state.eco, app.dirty, resized) {
-            app.render_to_buffer();
-            let diff = app.screen.render_diff();
-            if probe_size || !diff.is_empty() {
-                let result = (|| -> io::Result<()> {
-                    if probe_size {
-                        stdout.write_all(b"\x1b[16t")?;
-                        probe_size = false;
-                    }
-                    stdout.write_all(diff.as_bytes())?;
-                    stdout.flush()
-                })();
-                if result.is_err() {
-                    break;
-                }
+        if !visibility.visible(Instant::now()) {
+            visible = false;
+            continue;
+        }
+        if !visible {
+            visible = true;
+            app.screen.force_full_redraw = true;
+            repaint = true;
+        }
+        if let Some(frame) = &mut diff {
+            if !clock.start_frame(Instant::now(), app.state.eco, app.dirty, repaint) {
+                continue;
             }
+            // Text-only sessions never need the graphics worker pool.
+            if app.screen.pixels.is_some() {
+                workers.call_once(init_render_workers);
+            }
+            app.render_to_buffer();
+            app.screen.render_diff(frame);
+            if (probe_size || !frame.is_empty()) && writer.present(&mut diff, probe_size, &tx).is_err() {
+                break;
+            }
+            probe_size = false;
+            repaint = false;
         }
     }
 
     // Explicit quit already saved. A closed terminal bypasses that action.
     let save_failed = !app.quit_requested && app.can_access_save() && !app.save_now();
     app.stop_audio();
+    drop(writer);
     let cleanup_gfx = app.screen.release_graphics();
     if !cleanup_gfx.is_empty() {
+        let mut stdout = io::stdout();
         let _ = stdout.write_all(cleanup_gfx.as_bytes());
         let _ = stdout.flush();
     }
@@ -570,7 +624,7 @@ mod clock_tests {
             ticks += batch;
         }
         assert_eq!(ticks, 30);
-        assert!(clock.start_frame(now, false, false, false));
+        assert!(clock.start_frame(now, false, ticks > 0, false));
         assert_eq!(clock.take_ticks(now), 0);
         assert_eq!(clock.take_ticks(now + Duration::from_millis(100)), 3);
     }
@@ -611,7 +665,26 @@ mod clock_tests {
     }
 
     #[test]
-    fn normal_mode_redraws_immediately_on_input_or_at_idle_deadline() {
+    fn normal_mode_paints_every_tick_without_input_or_timer_drift() {
+        let start = Instant::now();
+        let mut clock = LoopClock::new(start);
+        let mut now = start;
+        assert!(clock.start_frame(now, false, false, false));
+        for frame in 1..=30 {
+            // Include time spent encoding/writing and jitter in the OS wakeup.
+            now += Duration::from_millis(11);
+            assert!(!clock.start_frame(now, false, false, false));
+            now += clock.wait(now, false, false);
+            assert_eq!(now - start, Duration::from_nanos((frame * UNITS_PER_TICK).div_ceil(30)));
+            now += Duration::from_millis(2);
+            let ticks = clock.take_ticks(now);
+            assert_eq!(ticks, 1);
+            assert!(clock.start_frame(now, false, ticks > 0, false));
+        }
+    }
+
+    #[test]
+    fn normal_mode_input_does_not_postpone_the_next_tick() {
         let start = Instant::now();
         let mut clock = LoopClock::new(start);
         assert!(clock.start_frame(start, false, false, false));
@@ -619,9 +692,10 @@ mod clock_tests {
         assert!(!clock.start_frame(click, false, false, false));
         assert_eq!(clock.wait(click, false, true), Duration::ZERO);
         assert!(clock.start_frame(click, false, true, false));
-        let now = start + Duration::from_millis(34);
-        assert_eq!(clock.take_ticks(now), 1);
-        assert_eq!(clock.wait(now, false, false), Duration::from_millis(26));
-        assert!(clock.start_frame(click + Duration::from_millis(50), false, false, false));
+        let now = click + clock.wait(click, false, false);
+        assert_eq!(now - start, Duration::from_nanos(33_333_334));
+        let ticks = clock.take_ticks(now);
+        assert_eq!(ticks, 1);
+        assert!(clock.start_frame(now, false, ticks > 0, false));
     }
 }

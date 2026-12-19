@@ -136,6 +136,7 @@ pub struct App {
     pub restart_exe: Option<PathBuf>,
     pub dirty: bool,
     music_tick: u32,
+    focused: bool,
     effects_rng: SeedRng,
     last_click_term: Option<(i32, i32)>,
     update_tx: Sender<UpdateEvent>,
@@ -239,6 +240,7 @@ impl App {
             restart_exe: None,
             dirty: true,
             music_tick: 0,
+            focused: true,
             effects_rng: SeedRng::from_entropy(),
             last_click_term: None,
             update_tx,
@@ -487,6 +489,15 @@ impl App {
     pub fn set_display_mode(&mut self, mode: DisplayMode) -> bool {
         if !self.is_display_mode_selectable(mode) {
             return false;
+        }
+        // Release large Full-mode surfaces on an explicit downgrade, not
+        // during the temporary text fallback in a resize or graphics probe.
+        if self.state.preferred_display == DisplayMode::Full && mode != DisplayMode::Full {
+            self.screen.release_bitmap_caches();
+            full::left::release_layers();
+        }
+        if mode == DisplayMode::Minimal && self.state.preferred_display != mode {
+            self.sprites = SpriteAtlas::new(self.paths.clone());
         }
         self.state.preferred_display = mode;
         self.storage.set("tuiDisplay", mode.as_str());
@@ -745,11 +756,28 @@ impl App {
         }
     }
 
+    pub fn set_focus(&mut self, focused: bool) {
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        if !focused {
+            // A release in another window may never arrive here.
+            self.invalidate_pointer();
+        }
+        self.sync_music(true);
+    }
+
+    fn music_paused(&self) -> bool {
+        self.state.jukebox_paused || (!self.focused && !self.game.prefs.bg_music)
+    }
+
     pub fn sync_music(&mut self, force: bool) {
         self.music_tick = self.music_tick.wrapping_add(1);
         if !force && self.music_tick % 5 != 0 {
             return;
         }
+        let paused = self.music_paused();
         let jb = &mut self.game.jukebox;
         if jb.track_auto {
             let name = if self.game.on_ascend {
@@ -768,13 +796,15 @@ impl App {
             return;
         }
         let volume = (self.game.volume_music / 100.0).powi(2) * 0.65;
-        let paused = self.state.jukebox_paused || !self.game.prefs.bg_music;
         if sound.update_music(MUSIC_TRACKS[jb.on_track].0, volume, jb.track_looped, paused) {
             self.state.jukebox_paused = true;
         }
     }
 
     pub fn drain_engine_events(&mut self) {
+        if self.game.popups.is_empty() && self.game.sounds.is_empty() {
+            return;
+        }
         let now = now_ms();
         for p in self.game.popups.drain(..) {
             self.state.popups.push(PopupMsg {
@@ -851,6 +881,20 @@ impl App {
         self.game.update_special_tabs();
         // Reset cached dioramas so new seed/grandmas render immediately
         self.state.diorama_key = std::array::from_fn(|_| (String::new(), 0, 0));
+        self.remind_about_backup();
+    }
+
+    fn remind_about_backup(&mut self) {
+        const WEEK_MS: f64 = 7.0 * 86_400_000.0;
+        if !self.game.prefs.show_backup_warning {
+            return;
+        }
+        let now = self.game.current_time_ms();
+        let last = self.storage.get("lastBackupReminder").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        if now - last.max(self.game.full_date) >= WEEK_MS {
+            self.game.notify("Back up your save!", "Use Export save or Save to file in Options to keep a separate copy.", [25, 7], 8.0);
+            self.storage.set("lastBackupReminder", now.to_string());
+        }
     }
 
     // Reincarnation resets the bakery before starting its cosmetic intro.
@@ -886,6 +930,9 @@ impl App {
         check_destination(&self.paths, path)?;
         let data = self.game.write_save(1);
         save_file_atomic(path, &data, self.paths.steam_save_path.as_deref())?;
+        if path != self.save_path {
+            self.storage.set("lastBackupReminder", self.game.current_time_ms().to_string());
+        }
         Ok(path.display().to_string())
     }
 
@@ -943,10 +990,21 @@ impl App {
     }
 
     pub fn click_big_cookie(&mut self, term_x: i32, term_y: i32) {
+        self.click_big_cookie_at(term_x, term_y, self.game.current_time_ms());
+    }
+
+    // Paint the first press immediately. While the press animation is
+    // active, keep every click but display it on the next simulation tick.
+    fn press_cookie(&mut self, x: i32, y: i32, received: f64) {
+        let previous = self.state.last_cookie_click_ms;
+        self.click_big_cookie_at(x, y, received);
+        self.dirty |= self.state.last_cookie_click_ms - previous >= 100.0;
+    }
+
+    fn click_big_cookie_at(&mut self, term_x: i32, term_y: i32, now: f64) {
         self.touch_activity();
-        let now = now_ms();
         self.last_click_term = Some((term_x, term_y));
-        let gained = self.game.click_cookie(None);
+        let gained = self.game.click_cookie(None, now);
         self.drain_engine_events();
         self.last_click_term = None;
         if gained > 0.0 {
@@ -968,14 +1026,8 @@ impl App {
             }
             if self.game.prefs.particles && !self.screen.minimal {
                 // REAL `main.js:4785, 5979-5988`: pop a real rotating cookie icon from `[10, 0]` + owned cookie upgrades
-                let mut pool: Vec<[usize; 2]> = vec![[10, 0]];
-                for (id, st) in self.game.upgrades.iter().enumerate() {
-                    if st.bought && UPGRADES[id].pool == cookie_engine::data::Pool::Cookie {
-                        let ic = UPGRADES[id].icon;
-                        pool.push([ic[0] as usize, ic[1] as usize]);
-                    }
-                }
-                let mut icon = pool[(self.effects_rng.next_f64() * pool.len() as f64).floor() as usize % pool.len()];
+                let pool = crate::ui::helpers::cookie_icons(&self.game, &mut self.state.cookie_icons);
+                let mut icon = pool[(self.effects_rng.next_f64() * pool.len() as f64) as usize % pool.len()].map(usize::from);
                 if self.game.bakery_name.eq_ignore_ascii_case("ortiel")
                     || self.effects_rng.next_f64() < 0.0001
                 {
@@ -1065,6 +1117,7 @@ impl App {
     }
 
     pub fn render_to_buffer(&mut self) {
+        self.screen.css_filters = self.game.prefs.filters;
         self.screen.clear(THEME.bg_deep, THEME.text);
         self.state.minigame_hits = 0..0;
         if !self.full_layout() {
@@ -1203,6 +1256,10 @@ impl App {
        ======================================================================== */
 
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        self.handle_mouse_at(ev, self.game.current_time_ms());
+    }
+
+    pub fn handle_mouse_at(&mut self, ev: MouseEvent, received: f64) {
         if !self.full_layout() {
             return;
         }
@@ -1220,6 +1277,7 @@ impl App {
 
         match ev.kind {
             MouseKind::WheelUp | MouseKind::WheelDown => {
+                self.dirty = true;
                 let dir = if ev.kind == MouseKind::WheelUp { -1 } else { 1 };
                 if let Some(act) = self
                     .screen
@@ -1227,8 +1285,7 @@ impl App {
                     .hit_test(ev.x, ev.y, |r| r.on_wheel.is_some())
                     .and_then(|r| r.on_wheel.clone())
                 {
-                    self.dispatch_wheel(act, dir, ev.x, ev.y);
-                    self.dirty = true;
+                    self.dispatch_wheel(act, dir, ev.x, ev.y, received);
                 }
             }
             MouseKind::Down => {
@@ -1240,6 +1297,7 @@ impl App {
                 self.state.ascend_pan_ready = false;
                 self.state.ascend_pending_node = None;
                 self.state.mouse.down = true;
+                self.state.mouse.cookie_down = false;
                 self.state.mouse.drag_x = ev.x;
                 self.state.mouse.drag_y = ev.y;
 
@@ -1249,43 +1307,36 @@ impl App {
                         .hits
                         .hit_test(ev.x, ev.y, |r| {
                             r.on_click.is_some() || r.drag_god.is_some() || r.id == "ascendCanvasPan"
-                        })
-                        .cloned();
-                    let drag_src = self
-                        .screen
-                        .hits
-                        .hit_test(ev.x, ev.y, |r| r.drag_god.is_some())
-                        .cloned();
-
-                    if let Some(ref t) = top {
+                        });
+                    if matches!(top.and_then(|h| h.on_click.as_ref()), Some(HitAction::ClickBigCookie)) {
+                        self.state.mouse.cookie_down = true;
+                        self.press_cookie(ev.x, ev.y, received);
+                        return;
+                    }
+                    self.dirty = true;
+                    if let Some(t) = top {
                         self.state.ascend_pan_ready =
                             t.id == "ascendCanvasPan" || t.id.starts_with("heavenlyNode-");
-                    }
-                    if let (Some(ds), Some(t)) = (drag_src, top.as_ref()) {
-                        if ds.id == t.id {
-                            if let Some(gid) = ds.drag_god {
-                                self.state.drag_candidate = Some(DragCandidate {
-                                    god_id: gid,
-                                    hit_id: ds.id.clone(),
-                                    from_slot: ds.id.starts_with("pantheonSlot-"),
-                                    x: ev.x,
-                                    y: ev.y,
-                                    active: false,
-                                });
-                                return;
-                            }
+                        if let Some(gid) = t.drag_god {
+                            self.state.drag_candidate = Some(DragCandidate {
+                                god_id: gid,
+                                hit_id: t.id.clone(),
+                                from_slot: t.id.starts_with("pantheonSlot-"),
+                                x: ev.x,
+                                y: ev.y,
+                                active: false,
+                            });
+                            return;
                         }
                     }
 
-                    let hit = self
-                        .screen
-                        .hits
-                        .hit_test(ev.x, ev.y, |r| r.on_click.is_some())
-                        .cloned();
+                    let hit = top.filter(|h| h.on_click.is_some()).or_else(|| {
+                        self.screen.hits.hit_test(ev.x, ev.y, |r| r.on_click.is_some())
+                    });
                     if self.state.ascend_pan_ready {
                         if let Some(h) = hit {
                             if let Some(HitAction::AscendClickNode(uid)) = h.on_click {
-                                self.state.ascend_pending_node = Some((h.id, uid));
+                                self.state.ascend_pending_node = Some((h.id.clone(), uid));
                                 return;
                             }
                         }
@@ -1295,12 +1346,15 @@ impl App {
                         if let Some(HitAction::SlideVolume { start_x, len, music }) = h.on_slide {
                             self.state.active_slider = Some(SliderTarget { start_x, len, music });
                         }
-                        if let Some(act) = h.on_click {
+                        if let Some(act) = h.on_click.clone() {
                             self.dispatch_action(act, ev.x, ev.y, ev.shift, ev.ctrl);
-                            self.dirty = true;
                         }
                     }
-                } else if ev.button == 2 {
+                } else {
+                    self.dirty = true;
+                    if ev.button != 2 {
+                        return;
+                    }
                     if let Some(act) = self
                         .screen
                         .hits
@@ -1308,11 +1362,11 @@ impl App {
                         .and_then(|r| r.on_right_click.clone())
                     {
                         self.dispatch_action(act, ev.x, ev.y, ev.shift, ev.ctrl);
-                        self.dirty = true;
                     }
                 }
             }
             MouseKind::Drag => {
+                self.dirty = true;
                 if let Some(sl) = self.state.active_slider {
                     let pct = ((ev.x - sl.start_x) as f64 * 100.0 / (sl.len - 1).max(1) as f64)
                         .round()
@@ -1323,7 +1377,6 @@ impl App {
                     } else {
                         self.game.volume = pct;
                     }
-                    self.dirty = true;
                     return;
                 }
                 if let Some(ref mut dc) = self.state.drag_candidate {
@@ -1333,7 +1386,6 @@ impl App {
                         self.state.selected_god_id = Some(dc.god_id);
                     }
                     if dc.active {
-                        self.dirty = true;
                         return;
                     }
                 }
@@ -1355,11 +1407,17 @@ impl App {
                     self.state.ascend_cam.y -= dy / (uy * z);
                     self.state.mouse.drag_x = ev.x;
                     self.state.mouse.drag_y = ev.y;
-                    self.dirty = true;
                 }
             }
             MouseKind::Up => {
-                self.state.mouse.down = false;
+                // A quick release at the same spot doesn't change the pressed
+                // appearance. A long hold, pointer move or other control does.
+                let mouse = &mut self.state.mouse;
+                self.dirty |= !mouse.cookie_down
+                    || (ev.x, ev.y) != (mouse.drag_x, mouse.drag_y)
+                    || received - self.state.last_cookie_click_ms >= 100.0;
+                mouse.cookie_down = false;
+                mouse.down = false;
                 self.state.active_slider = None;
                 let pending = self.state.ascend_pending_node.take();
                 self.state.ascend_pan_ready = false;
@@ -1421,11 +1479,11 @@ impl App {
         }
     }
 
-    fn dispatch_wheel(&mut self, act: WheelAction, dir: i32, x: i32, y: i32) {
+    fn dispatch_wheel(&mut self, act: WheelAction, dir: i32, x: i32, y: i32, received: f64) {
         match act {
             WheelAction::BigCookieTriggerFinger => {
                 if self.game.ascension_mode == 2 {
-                    self.click_big_cookie(x, y);
+                    self.click_big_cookie_at(x, y, received);
                 }
             }
             WheelAction::Scroll { key, step, max } => {
@@ -1602,6 +1660,9 @@ impl App {
                 }
             }
             HitAction::TogglePref(k) => {
+                if crate::ui::state::unavailable_pref(&k, self.state.effective_display).is_some() {
+                    return;
+                }
                 let p = &mut self.game.prefs;
                 match k.as_str() {
                     "particles" => {
@@ -1630,17 +1691,12 @@ impl App {
                     "showBackupWarning" => p.show_backup_warning = !p.show_backup_warning,
                     "extraButtons" => p.extra_buttons = !p.extra_buttons,
                     "askLumps" => p.ask_lumps = !p.ask_lumps,
-                    "customGrandmas" => p.custom_grandmas = !p.custom_grandmas,
-                    "timeout" => p.timeout = !p.timeout,
                     "bgMusic" => {
                         p.bg_music = !p.bg_music;
                         self.sync_music(true);
                     }
                     "notScary" => p.not_scary = !p.not_scary,
-                    "cloudSave" => p.cloud_save = !p.cloud_save,
-                    "fullscreen" => p.fullscreen = !p.fullscreen,
                     "filters" => p.filters = !p.filters,
-                    "screenreader" => p.screenreader = !p.screenreader,
                     _ => {}
                 }
             }
@@ -2330,6 +2386,9 @@ impl App {
 
     fn copy_prompt_value(&mut self, message: &str, icon: [u16; 2]) {
         if copy_to_clipboard(&self.state.prompt_input.value) {
+            if self.game.active_prompt.as_ref().is_some_and(|prompt| prompt.id == "ExportSave") {
+                self.storage.set("lastBackupReminder", self.game.current_time_ms().to_string());
+            }
             self.game.notify("Copied!", message, icon, 3.0);
         } else {
             self.game.notify("Clipboard not confirmed", "Check your clipboard or copy the text manually.", icon, 5.0);
@@ -2796,6 +2855,10 @@ impl App {
     }
 
     pub fn handle_key(&mut self, ev: KeyEvent) {
+        self.handle_key_at(ev, self.game.current_time_ms());
+    }
+
+    pub fn handle_key_at(&mut self, ev: KeyEvent, received: f64) {
         self.touch_activity();
         let name = ev.name.to_lowercase();
 
@@ -3126,12 +3189,14 @@ impl App {
         // Core Gameplay Hotkeys
         match name.as_str() {
             "space" | "enter" => {
-                if let Some(hit) = self.screen.hits.find_by_id("bigCookie") {
-                    self.click_big_cookie(hit.x + hit.w / 2, hit.y + hit.h / 2);
+                let (x, y) = if let Some(hit) = self.screen.hits.find_by_id("bigCookie") {
+                    (hit.x + hit.w / 2, hit.y + hit.h / 2)
                 } else {
                     let left = self.compute_layout().left;
-                    self.click_big_cookie(left.w / 2, left.h * 2 / 5);
-                }
+                    (left.w / 2, left.h * 2 / 5)
+                };
+                self.press_cookie(x, y, received);
+                return;
             }
             "s" => self.dispatch_action(HitAction::SaveNow, 0, 0, false, false),
             "e" => self.dispatch_action(HitAction::ExportSave, 0, 0, false, false),
@@ -3387,10 +3452,10 @@ mod tests {
         let evs = p.drain_events();
         assert_eq!(evs, vec![InputEvent::Paste("hello\nworld".into())]);
 
-        // DA1 Sixel + CSI 16t cell size + Kitty reply + Focus In/Out (ignored)
+        // DA1 Sixel + CSI 16t cell size + Kitty reply + Focus In/Out
         p.feed_bytes(b"\x1b[?62;4;22c\x1b[6;20;10t\x1b_Gi=31;OK\x1b\\\x1b[I\x1b[O");
         let evs = p.drain_events();
-        assert_eq!(evs.len(), 3);
+        assert_eq!(&evs[3..], &[InputEvent::Focus(true), InputEvent::Focus(false)]);
         assert_eq!(
             evs[0],
             InputEvent::Graphics(GraphicsReport {
@@ -3442,6 +3507,231 @@ mod tests {
         );
         assert!(lines.len() >= 4);
         assert!(lines.iter().any(|l| matches!(l, RichLine::Divider)));
+    }
+
+    /// Reproducible, headless workload. No wall-clock thresholds in CI.
+    /// cargo test --release --bin cookie-clicker-tui bench_bakery -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual rendering benchmark"]
+    fn bench_bakery() {
+        let workers = crate::tui::output::render_workers();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+        pool.install(|| {
+            let mut app = make_fresh_app(280, 70, true);
+            app.handle_graphics_report(GraphicsReport {
+                sixel: Some(true), kitty: None, width: Some(9), height: Some(20),
+            });
+            app.game.seed = "fixture".into();
+            app.game.bakery_name = "Perf".into();
+            app.game.season = "christmas".into();
+            app.game.cookies_ps = 1.0e8;
+            app.game.cookies = 1.0e9;
+            app.game.milk_h = 0.28;
+            app.game.milk_hd = 0.28;
+            app.effects_rng = SeedRng::from_seed("benchmark");
+            let mut out = String::new();
+            for held in [false, true] {
+                let mut render = Duration::ZERO;
+                let mut encode = Duration::ZERO;
+                let mut bytes = 0;
+                let mut times = Vec::with_capacity(30);
+                for i in 0..36 {
+                    app.game.t = 100 + i + if held { 36 } else { 0 };
+                    let now = app.game.t as f64 * 1000.0 / 30.0;
+                    app.game.now_override = Some(now);
+                    if held {
+                        app.handle_key_at(KeyEvent {
+                            name: "space".into(), ch: " ".into(), ctrl: false, shift: false, alt: false,
+                        }, now);
+                    }
+                    let t = Instant::now();
+                    app.render_to_buffer();
+                    let split = Instant::now();
+                    app.screen.render_diff(&mut out);
+                    let end = Instant::now();
+                    if i >= 6 {
+                        render += split - t;
+                        encode += end - split;
+                        bytes += out.len();
+                        times.push(end - t);
+                    }
+                }
+                times.sort_unstable();
+                println!("280x70 Sixel, {workers} workers, held={held}: render {:?}, encode {:?}, p95 {:?}, {} bytes/frame (excludes terminal I/O)",
+                    render / 30, encode / 30, times[28], bytes / 30);
+            }
+        });
+    }
+
+    #[test]
+    fn repeat_bakes_use_arrival_times_and_share_animation_frames() {
+        let mut app = make_fresh_app(80, 24, false);
+        app.render_to_buffer();
+        let key = KeyEvent { name: "space".into(), ch: " ".into(), ctrl: false, shift: false, alt: false };
+        app.handle_key_at(key.clone(), 1000.0);
+        assert!(app.dirty);
+        // Consume the paint request without aging synthetic input against wall time.
+        app.dirty = false;
+        for at in [1019.0, 1033.0, 1066.0] {
+            app.handle_key_at(key.clone(), at);
+            assert!(!app.dirty);
+        }
+        assert_eq!(app.game.cookie_clicks, 3);
+        assert_eq!(app.state.click_particles.len(), 3);
+        app.handle_key_at(key, 1200.0);
+        assert!(app.dirty);
+        assert_eq!(app.game.cookie_clicks, 4);
+    }
+
+    #[test]
+    fn queued_mouse_clicks_share_frames_but_keep_their_arrival_times() {
+        for full in [false, true] {
+            let mut app = make_fresh_app(120, 36, full);
+            app.game.now_override = Some(2000.0);
+            app.render_to_buffer();
+            let (x, y) = target(&app, "bigCookie");
+            let down = mouse(MouseKind::Down, x, y);
+            let up = mouse(MouseKind::Up, x, y);
+            app.handle_mouse_at(down, 1000.0);
+            assert!(app.dirty);
+            app.dirty = false;
+            app.handle_mouse_at(up, 1008.0);
+            assert!(!app.state.mouse.down && !app.dirty);
+            for t in [1019.0, 1033.0, 1066.0] {
+                app.handle_mouse_at(down, t);
+                app.handle_mouse_at(up, t + 4.0);
+                assert!(!app.dirty);
+            }
+            assert_eq!(app.game.cookie_clicks, 3);
+            assert_eq!(app.state.last_cookie_click_ms, 1066.0);
+            app.handle_mouse_at(down, 1200.0);
+            assert!(app.dirty);
+            app.dirty = false;
+            app.handle_mouse_at(up, 1400.0);
+            assert!(app.dirty && !app.state.mouse.down);
+            app.handle_mouse_at(down, 1500.0);
+            app.dirty = false;
+            app.handle_mouse_at(mouse(MouseKind::Up, x + 1, y), 1505.0);
+            assert!(app.dirty);
+            app.game.ascension_mode = 2;
+            app.handle_mouse_at(mouse(MouseKind::WheelUp, x, y), 1525.0);
+            assert_eq!(app.game.last_click, 1525.0);
+        }
+    }
+
+    #[test]
+    fn unfocused_hover_preserves_music_pause_and_production_still_autosaves() {
+        let mut app = make_fresh_app(100, 30, false);
+        app.game.prefs.bg_music = false;
+        app.game.earn(1000.0);
+        app.game.buy_building(1, Some(1));
+        app.game.calculate_gains();
+        app.render_to_buffer();
+        let (x, y) = target(&app, "product-0");
+        app.set_focus(false);
+        app.handle_mouse(mouse(MouseKind::Move, x, y));
+        app.render_to_buffer();
+        assert!(app.state.tooltip_rect.is_some() && app.music_paused());
+        let dir = std::env::temp_dir().join(format!("cookie-focus-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir(&dir).unwrap();
+        app.opts.ephemeral = false;
+        app.save_path = dir.join("save.txt");
+        app.game.prefs.autosave = true;
+        app.game.t = app.game.fps as u64 * 60 - 1;
+        let before = app.game.cookies;
+        app.tick_logic();
+        let mut loaded = GameState::new();
+        loaded.load_save(&fs::read_to_string(&app.save_path).unwrap(), false).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(app.game.cookies > before && loaded.cookies > before);
+        app.set_focus(true);
+        assert!(!app.music_paused());
+    }
+
+    #[test]
+    fn backup_reminder_respects_opt_out_and_weekly_interval() {
+        let mut app = make_fresh_app(80, 24, false);
+        let week = 7.0 * 86_400_000.0;
+        app.game.now_override = Some(app.game.full_date + week);
+        app.game.prefs.show_backup_warning = false;
+        app.remind_about_backup();
+        let reminded = |a: &App| a.game.notes.iter().any(|n| n.title == "Back up your save!");
+        assert!(!reminded(&app));
+        app.game.prefs.show_backup_warning = true;
+        app.remind_about_backup();
+        assert!(reminded(&app));
+        app.game.notes.clear();
+        app.remind_about_backup();
+        assert!(!reminded(&app));
+        app.game.now_override = Some(app.game.full_date + 2.0 * week);
+        app.remind_about_backup();
+        assert!(reminded(&app));
+    }
+
+    #[test]
+    fn options_disable_unavailable_actions_without_changing_imported_preferences() {
+        for mode in [DisplayMode::Classic, DisplayMode::Minimal, DisplayMode::Full] {
+            let full = mode == DisplayMode::Full;
+            let mut app = make_fresh_app(150, 48, full);
+            app.set_display_mode(mode);
+            app.game.on_menu = "prefs".into();
+            app.game.prefs.fullscreen = true;
+            app.game.prefs.monospace = true;
+            let disabled = if full { "fullscreen" } else { "monospace" };
+            let mut found = false;
+            let mut toggled = false;
+            for step in 0..8 {
+                app.state.scroll_set(if full { "centerArea" } else { "options" }, step * if full { 350 } else { 10 });
+                app.render_to_buffer();
+                if let Some(hit) = app.screen.hits.find_by_id(&format!("optToggle-{disabled}")) {
+                    assert!(hit.on_click.is_none() && hit.tooltip.is_some());
+                    let (x, y) = (hit.x + hit.w / 2, hit.y + hit.h / 2);
+                    app.handle_mouse(mouse(MouseKind::Down, x, y));
+                    app.handle_mouse(mouse(MouseKind::Up, x, y));
+                    found = true;
+                }
+                if !toggled && app.screen.hits.find_by_id("optToggle-numbers").is_some() {
+                    let before = app.game.prefs.numbers;
+                    let (x, y) = target(&app, "optToggle-numbers");
+                    app.handle_mouse(mouse(MouseKind::Down, x, y));
+                    app.handle_mouse(mouse(MouseKind::Up, x, y));
+                    assert_ne!(app.game.prefs.numbers, before, "{mode:?}");
+                    toggled = true;
+                }
+                if found && toggled { break; }
+            }
+            assert!(found && toggled, "{mode:?}");
+            app.dispatch_action(HitAction::TogglePref(disabled.into()), 0, 0, false, false);
+            assert!(app.game.prefs.fullscreen && app.game.prefs.monospace);
+        }
+    }
+
+    #[test]
+    fn full_hover_filters_can_be_disabled_and_restored() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut app = make_fresh_app(120, 36, true);
+        app.game.earn(100.0);
+        app.game.refresh_store();
+        app.game.prefs.filters = true;
+        app.render_to_buffer();
+        let (x, y) = target(&app, "product-0");
+        app.handle_mouse(mouse(MouseKind::Move, x, y));
+        let product = |app: &mut App| {
+            app.render_to_buffer();
+            let hit = app.screen.hits.find_by_id("product-0").unwrap();
+            let p = app.screen.pixels.as_ref().unwrap();
+            let mut hash = DefaultHasher::new();
+            for row in hit.y..hit.y + hit.h {
+                let i = row as usize * app.screen.width + hit.x as usize;
+                p.colors[i * p.size..(i + hit.w as usize) * p.size].hash(&mut hash);
+            }
+            hash.finish()
+        };
+        let on = product(&mut app);
+        app.dispatch_action(HitAction::TogglePref("filters".into()), 0, 0, false, false);
+        assert_ne!(product(&mut app), on);
+        app.dispatch_action(HitAction::TogglePref("filters".into()), 0, 0, false, false);
+        assert_eq!(product(&mut app), on);
     }
 
     #[test]
@@ -3534,6 +3824,75 @@ mod tests {
             app.game.milk_type = 11;
             app.game.ascension_mode = 1;
             assert_eq!(left_scene(&mut app, 0..36), baseline);
+        }
+    }
+
+    #[test]
+    fn classic_bakery_numbers_keep_their_columns_and_particle_spaces() {
+        let mut app = make_fresh_app(140, 40, false);
+        app.game.prefs.format = false;
+        app.game.cookies_ps = 1_270_000_000.0;
+        let rows = |app: &mut App| {
+            app.render_to_buffer();
+            app.screen.codes.chunks(app.screen.width).map(|row| {
+                row.iter().map(|&c| char::from_u32(c).unwrap_or(' ')).collect::<String>()
+            }).collect::<Vec<_>>()
+        };
+        let mut origin = None;
+        for (millions, label) in [(273872, "273.872"), (273900, "273.900"), (274000, "274.000"), (274001, "274.001")] {
+            app.game.cookies = millions as f64 * 1_000_000.0;
+            let lines = rows(&mut app);
+            let (y, x) = lines.iter().enumerate().find_map(|(y, line)| {
+                line.find(&format!("{label} billion cookies")).map(|x| (y, x))
+            }).unwrap();
+            assert_eq!(*origin.get_or_insert((y, x)), (y, x));
+            assert!(lines[y + 1].contains("per second: 1.270 billion"));
+        }
+
+        // Rapid clicks can round to the same row with slightly different x.
+        for x in [18.6, 19.4] {
+            app.state.click_particles.push(ClickParticle {
+                text: "+55.898 million".into(), x: Some(x), y: Some(16.0),
+                vx: 0.0, created_at_ms: now_ms() + 1000.0,
+            });
+        }
+        let lines = rows(&mut app);
+        assert!(lines[16].contains("+55.898 million"), "{}", lines[16]);
+        assert_eq!(lines[16].matches('+').count(), 1);
+    }
+
+    #[test]
+    fn full_cookie_shower_resumes_after_toggling_graphics_and_skipping_frames() {
+        let mut app = make_fresh_app(82, 67, true);
+        app.game.on_menu = "prefs".into();
+        app.game.season.clear();
+        app.game.prefs.particles = true;
+        app.game.cookies_ps = 1_000.0;
+        // No individual falling sprites. Sample above the cookie and shine,
+        // away from the ticker and counters, so only the shower can move.
+        app.game.cookies = 0.0;
+        let sample = |app: &mut App, tick| {
+            app.game.t = tick;
+            app.render_to_buffer();
+            let p = app.screen.pixels.as_ref().unwrap();
+            let start = (p.cols + 2) * p.size;
+            p.colors[start..start + 12 * p.size].to_vec()
+        };
+        let before = sample(&mut app, 10);
+        assert_ne!(before, sample(&mut app, 11));
+        for pref in ["particles", "fancy", "fancy"] {
+            app.dispatch_action(HitAction::TogglePref(pref.into()), 0, 0, false, false);
+        }
+        let off = sample(&mut app, 30);
+        assert_ne!(off, before);
+        assert_eq!(off, sample(&mut app, 60));
+        app.dispatch_action(HitAction::TogglePref("particles".into()), 0, 0, false, false);
+        let mut prev = sample(&mut app, 80);
+        assert_ne!(prev, off);
+        for tick in [84, 89, 95, 101, 109, 110] {
+            let next = sample(&mut app, tick);
+            assert_ne!(prev, next, "shower stalled at tick {tick}");
+            prev = next;
         }
     }
 
@@ -4051,6 +4410,30 @@ mod tests {
     }
 
     #[test]
+    fn classic_bulk_purchase_survives_stacked_controls_and_compact_reflow() {
+        let mut app = make_fresh_app(80, 24, false);
+        app.game.earn(1e30);
+        app.game.refresh_store();
+        app.game.notes.clear();
+        for (cols, rows, compact) in [(50, 18, false), (80, 24, true), (140, 40, false)] {
+            app.handle_resize(cols, rows);
+            app.state.compact_store = compact;
+            app.render_to_buffer();
+            for (id, qty) in [("storeBulk-100", 100), ("storeBulk-1", 1)] {
+                let (x, y) = target(&app, id);
+                app.handle_mouse(mouse(MouseKind::Down, x, y));
+                app.render_to_buffer();
+                let before = app.game.buildings[0].amount;
+                let (x, y) = target(&app, "product-0");
+                app.handle_mouse(mouse(MouseKind::Down, x, y));
+                assert_eq!(app.game.buildings[0].amount, before + qty, "{id} at {cols}×{rows}");
+                app.game.notes.clear();
+                app.render_to_buffer();
+            }
+        }
+    }
+
+    #[test]
     fn minimal_keeps_hover_and_purchases_after_reflow_and_restores_full() {
         let mut app = make_fresh_app(120, 36, true);
         app.game.earn(1e15);
@@ -4059,7 +4442,8 @@ mod tests {
         app.game.rebuild_upgrades();
         app.game.notes.clear();
         app.render_to_buffer();
-        app.screen.render_diff();
+        let mut out = String::new();
+        app.screen.render_diff(&mut out);
         app.handle_key(KeyEvent { name: "f7".into(), ch: String::new(), ctrl: false, shift: false, alt: false });
         app.handle_graphics_report(GraphicsReport { sixel: Some(true), width: Some(9), height: Some(19), ..Default::default() });
         app.state.upgrades_expanded = true;
@@ -4067,7 +4451,7 @@ mod tests {
             app.handle_resize(cols, rows);
             app.state.compact_store = compact;
             app.render_to_buffer();
-            let out = app.screen.render_diff();
+            app.screen.render_diff(&mut out);
             assert!(app.screen.pixels.is_none() && out.contains("Cursor"));
             let (x, y) = target(&app, "product-0");
             app.handle_mouse(mouse(MouseKind::Move, x, y));
@@ -4295,13 +4679,15 @@ mod tests {
 
     #[test]
     fn shrink_restore_discards_stale_hits_and_keeps_viewport_coordinates() {
+        let mut out = String::new();
         let mut app = make_fresh_app(92, 70, true);
         app.game.spawn_shimmer("golden", "frenzy", Some(false), false, false);
         app.game.shimmers[0].x = 460.0;
         app.game.shimmers[0].y = 700.0;
         app.game.shimmers[0].opacity = 1.0;
         app.render_to_buffer();
-        assert!(app.screen.render_diff().contains("\x1b[2J"));
+        app.screen.render_diff(&mut out);
+        assert!(out.contains("\x1b[2J"));
         let hit = app.screen.hits.find_by_id("bigCookie").unwrap();
         let center = (hit.x + hit.w / 2, hit.y + hit.h / 2);
         assert!(hit.w >= app.compute_layout().left.w - 2 && center.1 < 32);
@@ -4313,7 +4699,8 @@ mod tests {
             assert!(!app.state.mouse.down && app.state.ascend_pending_node.is_none());
             app.render_to_buffer();
             assert_eq!((app.screen.width, app.screen.height), (cols, rows));
-            assert!(app.screen.render_diff().contains("\x1b[2J"));
+            app.screen.render_diff(&mut out);
+            assert!(out.contains("\x1b[2J"));
             let before_clicks = app.game.cookie_clicks;
             let on_live_cookie = app
                 .screen
@@ -4327,7 +4714,8 @@ mod tests {
         app.handle_resize(92, 70);
         app.handle_mouse(mouse(MouseKind::Down, center.0, center.1));
         assert_eq!(app.game.cookie_clicks, clicks_before_restore + 1);
-        assert!(app.screen.render_diff().contains("\x1b[2J"));
+        app.screen.render_diff(&mut out);
+        assert!(out.contains("\x1b[2J"));
         app.handle_graphics_report(GraphicsReport { width: Some(8), height: Some(20), ..Default::default() });
         assert_eq!((app.game.window_w, app.game.window_h), (736.0, 1400.0));
         assert!((app.game.shimmers[0].x - 368.0).abs() < 0.001);
@@ -4351,7 +4739,8 @@ mod tests {
         assert!(app.screen.pixels.is_none());
         assert!(matches!(app.state.full_status, FullStatus::InvalidCellSize { cw: 65, .. }));
         app.render_to_buffer();
-        assert!(app.screen.render_diff().contains("\x1b[2J"));
+        app.screen.render_diff(&mut out);
+        assert!(out.contains("\x1b[2J"));
     }
 
     #[test]
@@ -4469,6 +4858,7 @@ mod tests {
 
     #[test]
     fn responsive_layout_sixel_halfblock_and_minimal_rendering() {
+        let mut out = String::new();
         for &(cols, rows) in &[(75usize, 18usize), (80, 24), (120, 36), (180, 50)] {
             for mode in DisplayMode::ALL {
                 let mut app = make_fresh_app(cols, rows, mode == DisplayMode::Full);
@@ -4488,25 +4878,28 @@ mod tests {
                 for menu in ["", "prefs", "stats", "log"] {
                     app.game.on_menu = menu.into();
                     app.render_to_buffer();
-                    let out = app.screen.render_diff();
+                    app.screen.render_diff(&mut out);
                     assert!(!out.is_empty(), "render_diff should emit bytes for {cols}x{rows} mode={mode:?} menu={menu}");
                 }
                 app.game.on_menu.clear();
                 app.state.show_help = true;
                 app.render_to_buffer();
-                assert!(!app.screen.render_diff().is_empty());
+                app.screen.render_diff(&mut out);
+                assert!(!out.is_empty());
                 app.state.show_help = false;
 
                 app.game.on_ascend = true;
                 app.game.build_ascend_tree();
                 app.render_to_buffer();
-                assert!(!app.screen.render_diff().is_empty());
+                app.screen.render_diff(&mut out);
+                assert!(!out.is_empty());
             }
         }
     }
 
     #[test]
     fn resizable_tiny_windows_and_parity_regressions() {
+        let mut out = String::new();
         // 1. Fully resizable terminals down to ultra-small sizes (no "Resize to 75x18" lockout!)
         for &(cols, rows) in &[(20usize, 10usize), (35, 15), (45, 18), (60, 14), (74, 17)] {
             for mode in DisplayMode::ALL {
@@ -4528,7 +4921,8 @@ mod tests {
                     app.state.narrow_tab = tab;
                     app.screen.force_full_redraw = true;
                     app.render_to_buffer();
-                    assert!(!app.screen.render_diff().is_empty());
+                    app.screen.render_diff(&mut out);
+                    assert!(!out.is_empty());
                 }
                 app.state.narrow_tab = 0;
                 app.render_to_buffer();
@@ -4539,21 +4933,24 @@ mod tests {
                     app.state.open_minigame = Some(mg.into());
                     app.screen.force_full_redraw = true;
                     app.render_to_buffer();
-                    assert!(!app.screen.render_diff().is_empty());
+                    app.screen.render_diff(&mut out);
+                    assert!(!out.is_empty());
                 }
                 app.state.open_minigame = None;
                 for menu in ["prefs", "stats", "log"] {
                     app.game.on_menu = menu.into();
                     app.screen.force_full_redraw = true;
                     app.render_to_buffer();
-                    assert!(!app.screen.render_diff().is_empty());
+                    app.screen.render_diff(&mut out);
+                    assert!(!out.is_empty());
                 }
                 app.game.on_menu.clear();
                 app.game.on_ascend = true;
                 app.game.build_ascend_tree();
                 app.screen.force_full_redraw = true;
                 app.render_to_buffer();
-                assert!(!app.screen.render_diff().is_empty());
+                app.screen.render_diff(&mut out);
+                assert!(!out.is_empty());
             }
         }
 

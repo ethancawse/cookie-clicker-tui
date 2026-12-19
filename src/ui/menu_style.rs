@@ -42,6 +42,20 @@ pub const MENU: MenuPalette = MenuPalette {
     red: 0xff6666,
 };
 
+/// Opaque ink wells keep terminal glyphs legible next to half-block artwork.
+pub(super) const CLASSIC: MenuPalette = MenuPalette {
+    base: 0x10141c,
+    row: 0x1c2430,
+    hover: 0x2c4054,
+    well: 0x0b0f16,
+    rule: 0x52647b,
+    ink: 0xfff7e9,
+    muted: 0xc3d1e3,
+    gold: BRASS,
+    green: MINT,
+    red: CORAL,
+};
+
 pub(super) fn palette(screen: &ScreenBuffer) -> &'static MenuPalette {
     const MINIMAL: MenuPalette = MenuPalette {
         base: THEME.bg_panel,
@@ -55,7 +69,7 @@ pub(super) fn palette(screen: &ScreenBuffer) -> &'static MenuPalette {
         green: MINT,
         red: CORAL,
     };
-    if screen.minimal { &MINIMAL } else { &MENU }
+    if screen.minimal { &MINIMAL } else if screen.pixels.is_none() { &CLASSIC } else { &MENU }
 }
 
 #[inline]
@@ -378,18 +392,19 @@ pub fn crate_box_real(
     let rim = if shadow {
         if hover { 0xe5a8ff } else if enabled { 0xa864cc } else { 0x4b3b55 }
     } else if hover {
-        0xffe488
+        CLASSIC.ink
     } else if enabled {
-        0xc4954b
+        CLASSIC.gold
     } else {
-        0x4c4034
+        CLASSIC.rule
     };
-    let base = if hover { 0x26201a } else if enabled { 0x161210 } else { 0x100e0d };
+    let base = if hover { CLASSIC.hover } else if enabled { 0x382b20 } else { CLASSIC.row };
+    let shade = mix(rim, CLASSIC.well, 0.42);
     screen.fill_rect(x, y, w, h, ' ', rim, Some(base), 0);
     screen.draw_h_line(x, y, w, rim, Some(base), '▀');
-    screen.draw_h_line(x, y + h - 1, w, rim, Some(base), '▄');
-    screen.draw_v_line(x, y, h, rim, Some(base), '▌');
-    screen.draw_v_line(x + w - 1, y, h, rim, Some(base), '▐');
+    screen.draw_h_line(x, y + h - 1, w, shade, Some(base), '▄');
+    screen.draw_v_line(x, y, h, rim, Some(base), '▐');
+    screen.draw_v_line(x + w - 1, y, h, shade, Some(base), '▌');
 }
 
 /// Compatibility helper when `sprites` is not in scope (falls back cleanly to CSS bevel frame).
@@ -509,6 +524,12 @@ pub fn button(
         else if opts.active { 0x2f506e }
         else if opts.primary { 0x21504c }
         else { BAND }
+    } else if screen.pixels.is_none() {
+        if opts.disabled { CLASSIC.well }
+        else if opts.danger { 0x512633 }
+        else if opts.primary { 0x205052 }
+        else if opts.active { 0x574128 }
+        else { opts.bg.unwrap_or(CLASSIC.row) }
     } else if opts.disabled {
         0x0d0d0d
     } else if opts.danger {
@@ -526,17 +547,23 @@ pub fn button(
         base_bg
     } else if screen.minimal {
         THEME.bg_button_hover
+    } else if screen.pixels.is_none() {
+        if opts.danger { 0x743346 } else { CLASSIC.hover }
     } else {
         mix(base_bg, 0x383838, 0.35)
     };
     let fg = if opts.disabled {
-        if screen.minimal { THEME.text_muted } else { 0x666666 }
+        if screen.minimal { THEME.text_muted } else if screen.pixels.is_none() { 0x9aaabf } else { 0x666666 }
+    } else if opts.danger && !screen.minimal && screen.pixels.is_none() {
+        if hover { 0xffffff } else { CORAL }
     } else if hover {
         if opts.danger { 0xff4444 } else { 0xffffff }
     } else if let Some(f) = opts.fg {
         f
     } else if screen.minimal {
         if opts.danger { CORAL } else if opts.primary { MINT } else if opts.active { THEME.text_bright } else { THEME.text }
+    } else if screen.pixels.is_none() {
+        if opts.active { BRASS } else if opts.primary { MINT } else { CLASSIC.ink }
     } else if opts.danger {
         0xcc2222
     } else if opts.primary {
@@ -548,7 +575,7 @@ pub fn button(
     };
 
     if screen.pixels.is_none() || screen.minimal {
-        let attr = if !screen.minimal || opts.active || hover || opts.primary { ATTR_BOLD } else { 0 };
+        let attr = if opts.active || hover || opts.primary || opts.danger { ATTR_BOLD } else { 0 };
         screen.fill_rect(x, y, w, 1, ' ', fg, Some(bg), 0);
         if opts.align_left {
             let pad = i32::from(display_width(label) < w as usize);
@@ -1012,6 +1039,26 @@ pub fn pref_row(
 ) -> bool {
     if w < 4 {
         return false;
+    }
+    if let HitAction::TogglePref(key) = &on_click {
+        if let Some(reason) = crate::ui::state::unavailable_pref(key, state.effective_display) {
+            let menu = palette(screen);
+            let bg = if y % 2 != 0 { menu.row } else { menu.base };
+            screen.fill_rect(x, y, w, 1, ' ', menu.muted, Some(bg), 0);
+            let status = if w >= 24 { "N/A" } else { "—" };
+            let status_w = display_width(status) as i32;
+            let label_w = (w - status_w - 3).clamp(1, 20);
+            screen.draw_text(x + 1, y, label, menu.muted, None, 0, label_w as usize);
+            screen.draw_text(x + 2 + label_w, y, status, menu.muted, None, 0, status_w as usize);
+            let rest = w - label_w - status_w - 4;
+            if rest > 0 {
+                screen.draw_text(x + w - rest, y, reason, menu.muted, None, 0, rest as usize);
+            }
+            let mut hit = HitRegion::new(id, x, y, w, 1, 17);
+            hit.tooltip = Some(TooltipSource::Static(reason.into()));
+            screen.add_hit(hit);
+            return false;
+        }
     }
     let btn_w = if screen.minimal || screen.pixels.is_none() {
         if desc.is_empty() || w < 38 {

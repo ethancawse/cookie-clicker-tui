@@ -195,16 +195,97 @@ pub fn rotated(
     screen.blit_device(&key, &bmp, x0 as i32, y0 as i32, opts);
 }
 
+/// Interior bilinear taps need neither clipping nor four separate coordinate
+/// conversions. Keep the sample order and weight rounding of `sample`.
+#[inline]
+fn particle_sample(img: &DecodedImage, u: f64, v: f64, r: [f64; 4]) -> [f64; 4] {
+    let (fx, fy) = (u - 0.5, v - 0.5);
+    // Interior texels are nonnegative. Truncation gives both floor and
+    // the indices without calling floor twice per destination pixel.
+    let (x, y) = (fx as u32, fy as u32);
+    let (ix, iy) = (x as f64, y as f64);
+    if fx < 0.0 || fy < 0.0 || ix < r[0] || iy < r[1] || ix + 1.0 >= r[2] || iy + 1.0 >= r[3] {
+        return sample(img, u, v, r, false);
+    }
+    let (tx, ty) = (fx - ix, fy - iy);
+    let i = (y as usize * img.width + x as usize) * 4;
+    let j = i + img.width * 4;
+    let top = &img.data[i..i + 8];
+    let bottom = &img.data[j..j + 8];
+    if top[3] | top[7] | bottom[3] | bottom[7] == 0 {
+        return [0.0; 4];
+    }
+    let mut p = [0.0; 4];
+    for (row, wy) in [(top, 1.0 - ty), (bottom, ty)] {
+        for (offset, wx) in [(0, 1.0 - tx), (4, tx)] {
+            let a = row[offset + 3] as f64 * (wx * wy) / 255.0;
+            p[0] += row[offset] as f64 * a;
+            p[1] += row[offset + 1] as f64 * a;
+            p[2] += row[offset + 2] as f64 * a;
+            p[3] += a;
+        }
+    }
+    p
+}
+
+// The saturating byte cast clamps both ends. Add the half in f64 so the
+// f32 immediately below a half-integer cannot round up in the addition.
+#[inline]
+fn byte(v: f32) -> u32 {
+    (v as f64 + 0.5) as u8 as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{byte, particle_sample, sample, DecodedImage};
+
+    #[test]
+    fn particle_bytes_preserve_half_steps_and_saturation() {
+        for i in -1..=256 {
+            let half = i as f32 + 0.5;
+            for v in [half.next_down(), half, half.next_up()] {
+                assert_eq!(byte(v), v.round().clamp(0.0, 255.0) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn particle_samples_match_clipped_atlas_bilinear() {
+        let img = DecodedImage {
+            width: 6,
+            height: 5,
+            data: (0..120).map(|i| (i * 73) as u8).collect(),
+        };
+        for bounds in [[1.0, 1.0, 5.0, 4.0], [0.0, 0.0, 6.0, 5.0], [2.0, 1.0, 3.0, 2.0]] {
+            for u in [-0.1, 0.5, 1.49, 1.5, 2.7, 3.5, 4.5, 5.99] {
+                for v in [-0.2, 0.5, 1.5, 2.3, 3.49, 4.5, 5.1] {
+                    assert_eq!(particle_sample(&img, u, v, bounds), sample(&img, u, v, bounds, false));
+                }
+            }
+        }
+    }
+}
+
 thread_local! {
     /// Each batch's composed layer, recomposed in place once the compositor
     /// has released last frame's copy.
     static BATCH_LAYERS: RefCell<HashMap<(&'static str, u32), Arc<Vec<u32>>>> = RefCell::new(HashMap::new());
+    static BATCH_ROW: RefCell<Vec<[f32; 4]>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn release_batch_layers() {
+    BATCH_LAYERS.take();
 }
 
 struct BatchItem {
     img: Arc<DecodedImage>,
-    src: [f64; 4],
+    origin: [f64; 2],
+    scale: [f64; 2],
     bounds: [f64; 4],
+    left: i32,
+    right: i32,
+    top: f64,
+    bottom: f64,
     /// Center and size in device px.
     cx: f64,
     cy: f64,
@@ -253,14 +334,23 @@ impl Batch {
         let z = css.zoom;
         let (sin, cos) = angle.sin_cos();
         let bounds = bounds(&img, src);
+        let (cx, cy, w, h) = (cx * z, cy * z, w * z, h * z);
+        let (s, c) = (sin.abs(), cos.abs());
+        let ex = (w * c + h * s) / 2.0 + 1.0;
+        let ey = (w * s + h * c) / 2.0 + 1.0;
         self.items.push(BatchItem {
             img,
-            src,
+            origin: [src[0], src[1]],
+            scale: [src[2] / w, src[3] / h],
             bounds,
-            cx: cx * z,
-            cy: cy * z,
-            w: w * z,
-            h: h * z,
+            left: (cx - ex).floor() as i32,
+            right: (cx + ex).ceil() as i32,
+            top: cy - ey,
+            bottom: cy + ey,
+            cx,
+            cy,
+            w,
+            h,
             sin,
             cos,
             alpha: alpha.min(1.0) as f32,
@@ -273,21 +363,16 @@ impl Batch {
         if self.items.is_empty() {
             return;
         }
-        let ext = |it: &BatchItem| {
-            let (s, c) = (it.sin.abs(), it.cos.abs());
-            ((it.w * c + it.h * s) / 2.0 + 1.0, (it.w * s + it.h * c) / 2.0 + 1.0)
-        };
-        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, f64::MAX, i32::MIN, f64::MIN);
         for it in &self.items {
-            let (ex, ey) = ext(it);
-            x0 = x0.min(it.cx - ex);
-            y0 = y0.min(it.cy - ey);
-            x1 = x1.max(it.cx + ex);
-            y1 = y1.max(it.cy + ey);
+            x0 = x0.min(it.left);
+            y0 = y0.min(it.top);
+            x1 = x1.max(it.right);
+            y1 = y1.max(it.bottom);
         }
         let (cx0, cy0, cx1, cy1) = css.dev_rect(clip);
-        let (bx0, by0) = ((x0.floor() as i32).max(cx0), (y0.floor() as i32).max(cy0));
-        let (bx1, by1) = ((x1.ceil() as i32).min(cx1), (y1.ceil() as i32).min(cy1));
+        let (bx0, by0) = (x0.max(cx0), (y0.floor() as i32).max(cy0));
+        let (bx1, by1) = (x1.min(cx1), (y1.ceil() as i32).min(cy1));
         if bx1 <= bx0 || by1 <= by0 {
             self.items.clear();
             return;
@@ -301,39 +386,41 @@ impl Batch {
         let out = Arc::get_mut(&mut buf).expect("unique");
         out.clear();
         out.resize(bw * bh, 0);
+        for it in &mut self.items {
+            it.left = it.left.clamp(bx0, bx1) - bx0;
+            it.right = it.right.clamp(bx0, bx1) - bx0;
+        }
         let items = &self.items;
-        out.par_chunks_mut(bw).enumerate().for_each_init(
-            || vec![[0f32; 4]; bw],
-            |acc, (y, row)| {
+        out.par_chunks_mut(bw).with_min_len(8).enumerate().for_each(|(y, row)| {
+            BATCH_ROW.with_borrow_mut(|acc| {
                 let py = by0 as f64 + y as f64 + 0.5;
                 let mut any = false;
                 for it in items {
-                    let (ex, ey) = ext(it);
-                    if py < it.cy - ey || py > it.cy + ey {
+                    if py < it.top || py > it.bottom || it.left == it.right {
                         continue;
                     }
                     if !any {
-                        acc.fill([0.0; 4]);
+                        acc.clear();
+                        acc.resize(bw, [0.0; 4]);
                         any = true;
                     }
-                    let from = ((it.cx - ex).floor() as i32 - bx0).clamp(0, bw as i32) as usize;
-                    let to = ((it.cx + ex).ceil() as i32 - bx0).clamp(0, bw as i32) as usize;
-                    let (kx, ky) = (it.src[2] / it.w, it.src[3] / it.h);
+                    let [kx, ky] = it.scale;
                     let dy = py - it.cy;
-                    for (x, c) in acc.iter_mut().enumerate().take(to).skip(from) {
+                    let (ys, yc) = (dy * it.sin, dy * it.cos);
+                    let k = it.alpha / 255.0;
+                    for (x, c) in acc.iter_mut().enumerate().take(it.right as usize).skip(it.left as usize) {
                         let dx = bx0 as f64 + x as f64 + 0.5 - it.cx;
                         // Rotate the destination offset back into the image frame.
-                        let ux = dx * it.cos + dy * it.sin + it.w / 2.0;
-                        let uy = -dx * it.sin + dy * it.cos + it.h / 2.0;
+                        let ux = dx * it.cos + ys + it.w / 2.0;
+                        let uy = -dx * it.sin + yc + it.h / 2.0;
                         if ux < -1.0 || uy < -1.0 || ux > it.w + 1.0 || uy > it.h + 1.0 {
                             continue;
                         }
-                        let p = sample(&it.img, it.src[0] + ux * kx, it.src[1] + uy * ky, it.bounds, false);
+                        let p = particle_sample(&it.img, it.origin[0] + ux * kx, it.origin[1] + uy * ky, it.bounds);
                         let a = p[3] as f32 * it.alpha;
                         if a <= 0.0 {
                             continue;
                         }
-                        let k = it.alpha / 255.0;
                         let keep = 1.0 - a;
                         c[0] = p[0] as f32 * k + c[0] * keep;
                         c[1] = p[1] as f32 * k + c[1] * keep;
@@ -348,12 +435,12 @@ impl Batch {
                     if c[3] <= 1.0 / 512.0 {
                         continue;
                     }
-                    let ch = |v: f32| ((v / c[3] * 255.0).round().clamp(0.0, 255.0)) as u32;
-                    let a = (c[3] * 255.0).round().clamp(0.0, 255.0) as u32;
+                    let ch = |v: f32| byte(v / c[3] * 255.0);
+                    let a = byte(c[3] * 255.0);
                     *px = a << 24 | ch(c[0]) << 16 | ch(c[1]) << 8 | ch(c[2]);
                 }
-            },
-        );
+            });
+        });
         screen.blit_device_pixels(Arc::clone(&buf), bw, bh, bx0, by0, &BlitOpts::default());
         BATCH_LAYERS.with(|l| l.borrow_mut().insert(key, buf));
         self.seq += 1;

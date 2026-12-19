@@ -233,8 +233,10 @@ pub fn render(screen: &mut ScreenBuffer, state: &UiState, g: &GameState, sprites
     let (pic, frame) = if dragon { ("dragon.png", level.pic as usize) } else { ("santa.png", g.santa_level) };
     let src = Some([96.0 * frame as f64, 0.0, 96.0, 96.0]);
     let pr = PxRect::new(pb.x - 16.0, pb.y - 64.0, 96.0, 96.0);
-    let shadow = BlitOpts { silhouette: Some(0), alpha_scale: 0.75, ..Default::default() };
-    gfx::image(screen, sprites, css, pic, src, &pr.offset(0.0, 3.0), &shadow);
+    if screen.css_filters {
+        let shadow = BlitOpts { silhouette: Some(0), alpha_scale: 0.75, ..Default::default() };
+        gfx::image(screen, sprites, css, pic, src, &pr.offset(0.0, 3.0), &shadow);
+    }
     gfx::image(screen, sprites, css, pic, src, &pr, &BlitOpts::default());
     if dragon && g.dragon_level >= 4 && g.has("Pet the dragon") {
         let mut hit = css.hit("petDragonPortrait", &pr, 62);

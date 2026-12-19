@@ -245,7 +245,15 @@ mod tests {
         song.by_ref().take(4096).for_each(drop);
         let before = position(&app);
         assert!(before > Duration::ZERO);
+        app.game.prefs.bg_music = false;
+        app.sync_music(true);
+        assert!(song.by_ref().take(441000).any(|s| s != 0.0));
+        app.set_focus(false);
+        assert!(song.by_ref().skip(1024).take(4096).all(|s| s == 0.0));
+        app.dispatch_action(HitAction::TogglePref("bgMusic".into()), 0, 0, false, false);
+        assert!(song.by_ref().take(441000).any(|s| s != 0.0));
         app.dispatch_action(HitAction::JukeboxTogglePause, 0, 0, false, false);
+        app.set_focus(true);
         assert!(song.by_ref().skip(1024).take(4096).all(|s| s == 0.0));
         let paused = position(&app);
         app.dispatch_action(HitAction::JukeboxToggleLoop, 0, 0, false, false);

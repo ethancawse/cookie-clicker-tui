@@ -100,6 +100,9 @@ pub fn line(screen: &mut ScreenBuffer, css: &Css, r: &PxRect, alpha: f64) {
 /// `filter: drop-shadow(dx dy blur #000)` of an image region drawn at `dst`.
 #[allow(clippy::too_many_arguments)]
 pub fn drop_shadow(screen: &mut ScreenBuffer, sprites: &mut SpriteAtlas, css: &Css, file: &str, src: Option<[f64; 4]>, dst: &PxRect, off: (f64, f64), blur: f64, alpha: f64) {
+    if !screen.css_filters {
+        return;
+    }
     let Some(img) = sprites.load_image(file) else {
         return;
     };
@@ -595,6 +598,7 @@ pub fn transformed(
     };
     let ox = ((x + w / 2.0) * z - bw as f64 / 2.0).round() as i32;
     let oy = ((y + h / 2.0) * z - bh as f64 / 2.0).round() as i32;
+    let shadows = if screen.css_filters { shadows } else { &[] };
     for (i, &(sx, sy, blur, color)) in shadows.iter().enumerate() {
         let sigma = blur / 2.0 * z;
         let pad = (sigma * 3.0).ceil() as usize + 1;
@@ -615,6 +619,7 @@ pub fn transformed(
         let o = BlitOpts { alpha_scale: alpha, keep_text: false, ..Default::default() };
         screen.blit_device(&skey, &sb, ox + (sx * z).round() as i32 - pad as i32, oy + (sy * z).round() as i32 - pad as i32, &o);
     }
+    let brightness = if screen.css_filters { brightness } else { 1.0 };
     let o = BlitOpts { alpha_scale: alpha, brightness, keep_text: false, ..Default::default() };
     screen.blit_device(&key, &bmp, ox, oy, &o);
 }

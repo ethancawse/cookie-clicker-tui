@@ -16,10 +16,66 @@ use crate::ui::helpers::{
 };
 use crate::ui::menu_style::{
     button, caption, crate_box_real, crate_icon_size, crate_size, dialog_framed, label_left,
-    over, ButtonOpts,
+    over, ButtonOpts, CLASSIC,
 };
-use crate::ui::minimal::{amount, meter, pair, BAND, BRASS, CORAL, MINT, SKY};
+use crate::ui::minimal::{amount, fit_amount, meter, pair, BAND, BRASS, CORAL, MINT, SKY};
 use crate::ui::state::{PanelRect, UiState};
+
+#[derive(Clone, Copy, Default)]
+struct Ray {
+    angle: f64,
+    falloff: f64,
+    glow: f64,
+}
+
+// Only the two wave phases animate. The cookie center can move when the
+// counter wraps or special tabs appear, even without a terminal resize.
+#[derive(Default)]
+struct Wallpaper {
+    key: Option<(i32, i32, f64, f64, f64, bool, i32, i32, i32)>,
+    stripes: Vec<i32>,
+    rays: Vec<Ray>,
+}
+
+impl Wallpaper {
+    fn prepare(&mut self, w: i32, h: i32, cx: f64, cy: f64, aspect: f64, fancy: bool, theme: BgTheme) {
+        let key = (w, h, cx, cy, aspect, fancy, theme.base, theme.stripe, theme.vignette);
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        self.stripes.clear();
+        self.stripes.extend((0..w).map(|col| {
+            let base = if (col / 2) % 2 == 0 { theme.stripe } else { theme.base };
+            let edge = (col as f64 / (w - 1).max(1) as f64 * 2.0 - 1.0).abs();
+            let strength = edge.powf(2.2) * 0.62;
+            if strength > 0.02 { lerp_color(base, theme.vignette, strength) } else { base }
+        }));
+        self.rays.clear();
+        if !fancy {
+            return;
+        }
+        let radius = (w as f64 * 0.68).max(10.0);
+        let core = radius * 0.45;
+        self.rays.reserve(w as usize * h as usize);
+        for row in 0..h {
+            let dy = (row as f64 - cy) / aspect;
+            for col in 0..w {
+                let dx = col as f64 - cx;
+                let dist = dx.hypot(dy);
+                self.rays.push(if dist < radius {
+                    Ray {
+                        angle: dy.atan2(dx),
+                        falloff: (1.0 - dist / radius).powf(1.5),
+                        glow: if dist < core { (1.0 - dist / core) * 0.35 } else { 0.0 },
+                    }
+                } else {
+                    Ray::default()
+                });
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn paint_striped_wallpaper_with_rays(
@@ -49,49 +105,31 @@ fn paint_striped_wallpaper_with_rays(
         bg_theme.ray
     };
 
-    for row in y..(y + h) {
-        for col in x..(x + w) {
-            let rel_x = col - x;
-            let is_stripe = (rel_x / 2) % 2 == 0;
-            let mut cell_bg = if is_stripe {
-                bg_theme.stripe
-            } else {
-                bg_theme.base
-            };
-
-            let edge_norm = ((rel_x as f64 / (w - 1).max(1) as f64) * 2.0 - 1.0).abs();
-            let vig_strength = edge_norm.powf(2.2) * 0.62;
-            if vig_strength > 0.02 {
-                cell_bg = lerp_color(cell_bg, bg_theme.vignette, vig_strength);
-            }
-
-            if fancy {
-                let dx = col as f64 - cookie_cx;
-                let dy = (row as f64 - cookie_cy) / screen.cell_aspect();
-                let dist = dx.hypot(dy);
-                let max_dist = (w as f64 * 0.68).max(10.0);
-                if dist < max_dist {
-                    let ang = dy.atan2(dx);
-                    let falloff = (1.0 - dist / max_dist).powf(1.5);
-                    let wave1 = (ang * 8.0 + rot1).sin().max(0.0).powi(3);
-                    let wave2 = (ang * 12.0 + rot2).sin().max(0.0).powi(4) * 0.65;
-                    let core_glow = if dist < max_dist * 0.45 {
-                        (1.0 - dist / (max_dist * 0.45)) * 0.35
-                    } else {
-                        0.0
-                    };
-                    let mult = if has_frenzy { 1.45 } else { 1.0 };
-                    let intensity = ((wave1 * 0.28 + wave2 * 0.20 + core_glow) * falloff * mult)
-                        .min(0.68);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    thread_local! {
+        static WALL: std::cell::RefCell<Wallpaper> = Default::default();
+    }
+    WALL.with_borrow_mut(|wall| {
+        wall.prepare(w, h, cookie_cx - x as f64, cookie_cy - y as f64, screen.cell_aspect(), fancy, bg_theme);
+        let mult = if has_frenzy { 1.45 } else { 1.0 };
+        let mut rays = wall.rays.iter();
+        for row in y..y + h {
+            for (col, &base) in (x..x + w).zip(&wall.stripes) {
+                let mut bg = base;
+                if let Some(ray) = rays.next().filter(|r| r.falloff > 0.0) {
+                    let wave1 = (ray.angle * 8.0 + rot1).sin().max(0.0).powi(3);
+                    let wave2 = (ray.angle * 12.0 + rot2).sin().max(0.0).powi(4) * 0.65;
+                    let intensity = ((wave1 * 0.28 + wave2 * 0.20 + ray.glow) * ray.falloff * mult).min(0.68);
                     if intensity > 0.03 {
-                        cell_bg = lerp_color(cell_bg, ray_color, intensity);
+                        bg = lerp_color(base, ray_color, intensity);
                     }
                 }
+                screen.set_cell(col, row, ' ', THEME.text, Some(bg), 0);
             }
-
-            screen.set_cell(col, row, ' ', THEME.text, Some(cell_bg), 0);
         }
-    }
+    });
 }
 
 fn paint_cookie_shower(
@@ -452,7 +490,7 @@ fn biscuit_ink(u: i32, v: i32, hot: bool, base: i32) -> i32 {
 fn draw_biscuit(screen: &mut ScreenBuffer, g: &GameState, area: PanelRect, hot: bool, pressed: bool) {
     let PanelRect { x, y, w, h } = area;
     let diameter = ((h as f64 / screen.cell_aspect()).round() as i32).min(w);
-    let inset = i32::from(pressed && h >= 6);
+    let inset = i32::from(g.prefs.wobbly && pressed && h >= 6);
     let cols = diameter - inset * 2;
     let rows = h - inset;
     let left = x + (w - cols) / 2;
@@ -743,15 +781,19 @@ fn render_full_bakery(
     let (tab_w, tab_h) = crate_size(screen);
     let tall = h >= 36;
     let name_y = y + if tall { (h / 14).min(6) } else { 0 };
-    let counter_y = name_y + if tall { 2 } else { 1 };
+    let counter_y = name_y + if tall && pixel_mode { 2 } else { 1 };
+    // Pad before fitting: otherwise a trailing zero moves the centered
+    // caption and can even switch between one and two lines every tick.
     let value = pad_million_cookies(fmt(g, g.cookies, 0), g.cookies, g.prefs.format);
+    let value = if pixel_mode { value } else { fit_amount(value, g.cookies, w - 2) };
     let unit = if (g.cookies - 1.0).abs() < 1e-9 { "cookie" } else { "cookies" };
     let counter = if g.loc.is_en {
         format!("{value} {unit}")
     } else {
         strip_html(&g.loc.plural("%1 cookie", g.cookies, &value))
     };
-    let wrap_count = tall && display_width(&counter) > (w - 2).max(0) as usize * 3 / 4;
+    let count_width = (w - 2).max(0) as usize;
+    let wrap_count = tall && display_width(&counter) > if pixel_mode { count_width * 3 / 4 } else { count_width };
     let line_step = if tall && pixel_mode { 1.5 } else { 1.0 };
     let count_rows = (line_step * if wrap_count { 2.0_f64 } else { 1.0 }).ceil() as i32;
     let counter_end = counter_y + count_rows + 1;
@@ -887,15 +929,11 @@ fn render_full_bakery(
                 let is_fools = g.season == "fools";
                 let is_orteil = g.bakery_name.eq_ignore_ascii_case("ortiel");
                 // Collect `[10, 0]` + owned `Pool::Cookie` upgrade icons (`main.js:5979-5985`)
-                let mut cookie_icons: Vec<[u16; 2]> = Vec::new();
-                if !is_fools && !is_orteil {
-                    cookie_icons.push([10, 0]);
-                    for (uid, upg) in g.upgrades.iter().enumerate() {
-                        if upg.bought && cookie_engine::data::UPGRADES[uid].pool == cookie_engine::data::Pool::Cookie {
-                            cookie_icons.push(cookie_engine::data::UPGRADES[uid].icon);
-                        }
-                    }
-                }
+                let cookie_icons = if !is_fools && !is_orteil {
+                    crate::ui::helpers::cookie_icons(g, &mut state.cookie_icons)
+                } else {
+                    &[]
+                };
                 while spawn_t <= g.t {
                     let age = (g.t - spawn_t) as f64;
                     let opacity = (1.0 - age / life_ticks as f64).clamp(0.0, 1.0);
@@ -1508,7 +1546,7 @@ fn render_full_bakery(
     // Keep the name and production values readable over the moving background.
     let cur_y = name_y;
     let bakery_label = bakery_title(g);
-    let rib_w = ((w as f64 * 0.78).round() as i32).clamp(1, (w - 2).max(1));
+    let rib_w = if pixel_mode { ((w as f64 * 0.78).round() as i32).clamp(1, (w - 2).max(1)) } else { w };
     let rib_x = x + (w - rib_w) / 2;
     let name_hover = mouse.y == cur_y && mouse.x >= rib_x && mouse.x < rib_x + rib_w;
     if pixel_mode {
@@ -1522,12 +1560,10 @@ fn render_full_bakery(
             if outside { [0, 0, 0, 0] } else { [0, 0, 0, alpha] }
         });
     } else {
-        let name_bg = if name_hover {
-            0x202020
-        } else {
-            lerp_color(bg_theme.vignette, 0x000000, 0.45)
-        };
-        screen.draw_plate(rib_x as f64, cur_y as f64, rib_w as usize, name_bg, 0.65);
+        let bg = if name_hover { CLASSIC.hover } else { CLASSIC.row };
+        screen.draw_h_line(rib_x, cur_y, rib_w, 0x886746, Some(bg), '─');
+        let title_w = (display_width(&bakery_label) as i32 + 2).min(rib_w);
+        screen.fill_rect(rib_x + (rib_w - title_w) / 2, cur_y, title_w, 1, ' ', BRASS, Some(bg), 0);
     }
     caption(
         screen,
@@ -1535,23 +1571,30 @@ fn render_full_bakery(
         cur_y as f64,
         (rib_w - 2).max(1) as f64,
         &bakery_label,
-        if name_hover { 0xffffff } else { 0xd8d8d8 },
+        if name_hover { 0xffffff } else if pixel_mode { 0xd8d8d8 } else { BRASS },
         if tall { 1.15 } else { 0.98 },
         1.0,
         !g.prefs.monospace,
     );
     add_bakery_hit(screen, g, rib_x, cur_y, rib_w);
 
-    let cps = fmt(g, g.cookies_ps * (1.0 - g.cps_sucked), 1);
+    let rate = g.cookies_ps * (1.0 - g.cps_sucked);
+    let cps = fmt(g, rate, 1);
+    let cps = if pixel_mode { cps } else {
+        fit_amount(pad_million_cookies(cps, rate, g.prefs.format), rate, w - 4)
+    };
     let per_sec_lbl = get_loc(g, "per second:");
     let cps_str = if display_width(&cps) + display_width(&per_sec_lbl) + 1 <= (w - 2).max(1) as usize {
         format!("{per_sec_lbl} {cps}")
     } else {
         format!("{cps}/s")
     };
-    // REAL `#cookiesPerSecond` (`main.js:16679`, `style.css:1327-1334`):
-    // always white `#fff`, turning `#f00` ONLY when `cpsSucked > 0` (`class="wrinkled"`).
-    let cps_color = if g.cps_sucked > 0.0 { 0xff0000 } else { 0xffffff };
+    let cps_color = match (pixel_mode, g.cps_sucked > 0.0) {
+        (true, true) => 0xff0000,
+        (true, false) => 0xffffff,
+        (false, true) => CORAL,
+        (false, false) => MINT,
+    };
 
     if pixel_mode {
         let band_h = (counter_end - counter_y).max(1);
@@ -1559,10 +1602,7 @@ fn render_full_bakery(
             [0, 0, 0, 146]
         });
     } else {
-        let counter_bg = lerp_color(bg_theme.vignette, 0x000000, 0.55);
-        for row in counter_y..counter_end {
-            screen.draw_plate(x as f64, row as f64, w as usize, counter_bg, 0.57);
-        }
+        screen.fill_rect(x, counter_y, w, counter_end - counter_y, ' ', CLASSIC.ink, Some(CLASSIC.well), 0);
     }
     let lines: &[&str] = if wrap_count {
         &[&value, unit]
@@ -1596,6 +1636,8 @@ fn render_full_bakery(
         let cw_cells = (ch_cells as f64 / ratio).round().clamp(3.0, 6.0) as i32;
         let mut bx = x + w - 1;
         let mut by = buff_y;
+        let slots = if pixel_mode { 1 } else { g.buffs.values().filter(|b| b.visible).count().max(1) as i32 };
+        let slot_w = ((w - 1) / slots - 1).clamp(9, 18).min((w - 2).max(1));
         for buff in g.buffs.values() {
             if !buff.visible {
                 continue;
@@ -1645,22 +1687,22 @@ fn render_full_bakery(
                 screen.add_hit(bhit);
                 by += ch_cells + 1;
             } else {
-                let pill_w = (time_txt.len() as i32 + 5).max(9).min((w - 2).max(1));
+                let pill_w = (display_width(buff_name(buff)).max(time_txt.len()) as i32 + 5).min(slot_w);
                 bx -= pill_w;
                 if bx < x + 1 {
                     break;
                 }
                 let b_hover = mouse.y >= by && mouse.y < by + 2 && mouse.x >= bx && mouse.x < bx + pill_w;
-                let pill_bg = if b_hover { THEME.bg_hover } else if is_bad { 0x4d1414 } else { 0x2e2612 };
-                let border_col = if is_bad { THEME.red } else { THEME.gold };
+                let pill_bg = if b_hover { CLASSIC.hover } else if is_bad { 0x49222b } else { CLASSIC.row };
+                let border_col = if is_bad { CORAL } else { BRASS };
                 screen.draw_plate(bx as f64, by as f64, pill_w as usize, pill_bg, 0.92);
                 screen.draw_plate(bx as f64, (by + 1) as f64, pill_w as usize, pill_bg, 0.92);
                 if let Some(icon_sp) = sprites.get_icon(buff.icon, 4.0, 2.0) {
                     screen.blit_sprite(&icon_sp, bx as f64, by as f64, &BlitOpts::default());
                 }
-                let name_short = truncate_text(buff_name(buff), (pill_w - 5).max(4) as usize);
-                screen.draw_overlay_text((bx + 4) as f64, by as f64, &name_short, border_col, (pill_w - 4) as usize, 1.0);
-                screen.draw_overlay_text((bx + 4) as f64, (by + 1) as f64, &time_txt, THEME.text_bright, (pill_w - 4) as usize, 1.0);
+                let text_w = (pill_w - 4).max(0) as usize;
+                screen.draw_text(bx + 4, by, buff_name(buff), border_col, None, ATTR_BOLD, text_w);
+                screen.draw_text(bx + 4, by + 1, &time_txt, CLASSIC.ink, None, 0, text_w);
                 let mut bhit = HitRegion::new(format!("buff-{}", buff.name), bx, by, pill_w, 2, 19);
                 bhit.tooltip = Some(TooltipSource::Static(buff_details(buff, &time_txt)));
                 screen.add_hit(bhit);
@@ -1726,15 +1768,23 @@ fn render_full_bakery(
         }
     }
 
-    for p in state.click_particles.iter() {
-        let elapsed_s = ((now - p.created_at_ms).max(0.0)) / 1000.0;
+    let drift = (60.0 / ch).clamp(2.2, 4.5);
+    let click_row = |p: &crate::ui::state::ClickParticle| {
+        let elapsed = (now - p.created_at_ms).max(0.0) / 1000.0;
+        (p.y.unwrap_or(cookie_cy) - elapsed * drift, elapsed)
+    };
+    let click_span = |p: &crate::ui::state::ClickParticle| {
+        let width = display_width(&p.text).min((w - 2).max(1) as usize) as i32;
+        let left = (p.x.unwrap_or(cookie_cx) - width as f64 * 0.5).round() as i32;
+        (left.clamp(x + 1, (x + w - 1 - width).max(x + 1)), width)
+    };
+    for (i, p) in state.click_particles.iter().enumerate() {
+        let (py, elapsed_s) = click_row(p);
         let age = (elapsed_s / 3.2).clamp(0.0, 1.0);
         let opacity = (1.0 - age).clamp(0.0, 1.0);
         if opacity <= 0.02 {
             continue;
         }
-        // Straight upward drift (`xd = 0`, `yd = -2 px/frame` ≈ `-60 px/s` in `main.js:4787`)
-        let py = p.y.unwrap_or(cookie_cy) - elapsed_s * (60.0 / ch).clamp(2.2, 4.5);
         if py < (y - 1) as f64 {
             continue;
         }
@@ -1754,9 +1804,19 @@ fn render_full_bakery(
                 !g.prefs.monospace,
             );
         } else {
-            let width = display_width(&p.text).min((w - 2).max(1) as usize) as f64;
-            let px = (cx - width * 0.5).clamp((x + 1) as f64, (x + w - 1) as f64 - width);
-            screen.draw_overlay_text(px, py, &p.text, 0xffffff, width as usize, opacity);
+            // Two overlapping labels can't share a terminal cell. Show the
+            // newer one intact instead of leaving stray digits at its edges.
+            let (px, width) = click_span(p);
+            if state.click_particles[i + 1..].iter().any(|later| {
+                if click_row(later).0.round() != py.round() {
+                    return false;
+                }
+                let (lx, lw) = click_span(later);
+                lx < px + width && px < lx + lw
+            }) {
+                continue;
+            }
+            screen.draw_overlay_text(px as f64, py, &p.text, 0xffffff, width as usize, opacity);
         }
     }
     screen.pop_clip();
@@ -1847,6 +1907,12 @@ pub fn render_left_panel(
 
     let footer_y = y + h - 1;
     let ver_txt = format!("v. {}", g.version);
+    if !screen.minimal && screen.pixels.is_none() {
+        screen.fill_rect(x, footer_y, w, 1, ' ', CLASSIC.muted, Some(CLASSIC.base), 0);
+        if !g.can_lumps() || g.buildings[0].amount == 0 {
+            screen.draw_right(x, footer_y, w - 1, if w >= 24 { "Space · Bake" } else if w >= 16 { "Space" } else { "" }, BRASS, None, 0);
+        }
+    }
     if !screen.minimal && screen.pixels.is_some() {
         // Real `#versionNumber` (`style.css:3055-3064`): Merriweather-Black at 50% opacity!
         label_left(

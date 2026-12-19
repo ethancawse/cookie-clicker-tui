@@ -414,7 +414,10 @@ pub fn text(screen: &mut ScreenBuffer, css: &Css, x: f64, baseline: f64, s: &str
         return text_width(style, s);
     }
     let dx = x * css.zoom;
+    // Keep fine horizontal strokes on a consistent pixel row. Fractional
+    // horizontal advances still preserve kerning and the measured line width.
     let dy = baseline * css.zoom;
+    let dy = if style.font.size * css.zoom <= 15.0 { dy.round() } else { dy };
     // Quarter-pixel pen phases keep the cache small without visible jitter.
     let fx = (dx - dx.floor()) * 4.0;
     let fy = (dy - dy.floor()) * 4.0;

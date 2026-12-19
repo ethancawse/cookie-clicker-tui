@@ -21,7 +21,7 @@ use crate::ui::helpers::{
 use crate::ui::menu_style::{
     banner, button, caption, crate_box_real, crate_icon_size, crate_size, divider_real,
     draw_menu_rich_line, label_left, label_right, over, palette, pref_row, section, slider_box,
-    subsection_title, subsection_title_colored, tabs, volume_row, ButtonOpts, TabChoice, MENU,
+    subsection_title, subsection_title_colored, tabs, volume_row, ButtonOpts, TabChoice, CLASSIC, MENU,
 };
 use crate::ui::minimal::{amount, heading, meter, pair, BAND, BRASS, MINT, RULE, SKY};
 use crate::ui::state::{DioramaPic, InfoCache, InfoRow, PanelRect, UiState};
@@ -132,13 +132,11 @@ fn draw_panel_menu_button(
             true,
         );
     } else {
-        let bg = if active { 0x4a3119 } else if hover { 0x3b2715 } else { 0x1f1610 };
-        let border_fg = if active { THEME.gold } else if hover { 0xb8894a } else { 0x5c3e24 };
-        let text_fg = if lit { 0xffffff } else { 0xcccccc };
-        screen.fill_rect(x, y, w, h, ' ', text_fg, Some(bg), 0);
-        screen.fill_rect(x, y, w, 1, ' ', text_fg, Some(lerp_color(bg, border_fg, 0.22)), 0);
-        screen.draw_h_line(x + 1, y + 1, (w - 2).max(0), border_fg, Some(bg), '─');
-        screen.draw_centered(x, y, w, label, text_fg, None, ATTR_BOLD);
+        let bg = if hover { CLASSIC.hover } else if active { 0x574128 } else { CLASSIC.row };
+        let ink = if active { BRASS } else { CLASSIC.ink };
+        screen.fill_rect(x, y, w, h, ' ', ink, Some(bg), 0);
+        screen.draw_centered(x, y, w, label, ink, None, ATTR_BOLD);
+        screen.draw_h_line(x + 1, y + 1, w - 2, if lit { BRASS } else { CLASSIC.rule }, None, '─');
     }
     let mut hit = HitRegion::new(id, x, y, w, h, 18);
     hit.on_click = Some(on_click);
@@ -173,7 +171,7 @@ fn render_navigation(
     progress: f64,
 ) {
     let (x, cur_y, w) = (rect.x, rect.y, rect.w);
-    if screen.minimal {
+    if screen.minimal || side_w == 0 {
         let legacy = if w >= 35 { format!("Legacy {:.0}%", progress * 100.0) } else { "Legacy".into() };
         let labels = if w >= 25 { ["Options", "Stats", "Info", legacy.as_str()] }
             else if w >= 22 { ["Opts", "Stats", "Info", "Legacy"] }
@@ -307,10 +305,8 @@ fn render_navigation(
             progress,
         );
     } else {
-        let leg_bg = if leg_hover { 0x3b2715 } else { 0x1f1610 };
-        let leg_border = if leg_hover { 0xb8894a } else { 0x5c3e24 };
+        let leg_bg = if leg_hover { CLASSIC.hover } else { CLASSIC.row };
         screen.fill_rect(right_x, cur_y + 2, side_w, 2, ' ', THEME.text_bright, Some(leg_bg), 0);
-        screen.fill_rect(right_x, cur_y + 2, side_w, 1, ' ', THEME.gold, Some(lerp_color(leg_bg, leg_border, 0.22)), 0);
         screen.draw_centered(
             right_x,
             cur_y + 2,
@@ -352,15 +348,22 @@ pub fn render_middle_panel<F>(
 {
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
     let mouse = state.mouse;
-    screen.fill_rect(x, y, w, h, ' ', THEME.text, Some(THEME.bg_panel), 0);
+    let has_px = screen.pixels.is_some();
+    let classic = !screen.minimal && !has_px;
+    let bg = if classic { CLASSIC.base } else { THEME.bg_panel };
+    screen.fill_rect(x, y, w, h, ' ', THEME.text, Some(bg), 0);
     screen.push_clip(x, y, w, h);
 
-    let has_px = screen.pixels.is_some();
-    let side_w = (w / 5).clamp(if has_px { 5 } else { 6 }, 12).min(((w - 2).max(2)) / 2);
+    // Move the tabs above the news before the side buttons squeeze it to a few words.
+    let side_w = if classic && w < 46 { 0 } else {
+        (w / 5).clamp(if has_px { 5 } else { 6 }, 12).min(((w - 2).max(2)) / 2)
+    };
     let (pending, progress, _) = get_pending_prestige(g);
     render_navigation(screen, state, g, sprites, rect, side_w, pending, progress);
     let (mut cur_y, header_h, inset) = if screen.minimal {
         (y + 1, if h >= 23 { 3 } else { 2 }, 1)
+    } else if side_w == 0 {
+        (y + 1, 3, 1)
     } else { (y, 4, side_w + 1) };
     let tick_x = x + inset;
     let tick_w = (w - 2 * inset).max(1);
@@ -397,6 +400,8 @@ pub fn render_middle_panel<F>(
         THEME.bg_hover
     } else if screen.minimal {
         THEME.bg_panel
+    } else if classic {
+        CLASSIC.base
     } else {
         THEME.bg_header
     };
@@ -617,6 +622,10 @@ pub fn render_middle_panel<F>(
         }
     } else {
         divider_real(screen, sprites, x, cur_y, w);
+        if classic && side_w == 0 && w < 35 {
+            let bar_w = (w / 3).min(10);
+            meter(screen, x + w - bar_w, cur_y, bar_w, progress, SKY);
+        }
     }
     if show_lumps {
         // REAL `#lumps` hangs right over the left end of the horizontal wood beam (`style.css:1589-1624`)
@@ -935,18 +944,17 @@ fn clone_label(g: &GameState, pic_id: usize) -> String {
     }
 }
 
-fn grandma_label(g: &GameState, obj_level: u32, pic_id: usize) -> (String, bool) {
+fn grandma_label(g: &GameState, obj_level: u32, pic_id: usize) -> String {
     let seed_base = if g.seed.is_empty() { "bakery" } else { g.seed.as_str() };
     let mut gh = seeded_hash(&format!("{seed_base} {pic_id}"));
     let years = ((g.current_time_ms() - 1_375_920_000_000.0) / (1000.0 * 60.0 * 60.0 * 24.0 * 365.0)).max(0.0);
     let r_age = seeded_next(&mut gh);
     let r_name = seeded_next(&mut gh);
-    let r_custom = seeded_next(&mut gh);
+    seeded_next(&mut gh); // Preserve the subsequent age roll without a supporter list.
     let r_num = seeded_next(&mut gh);
     let name = GRANDMA_NAMES[(r_name * GRANDMA_NAMES.len() as f64).floor() as usize % GRANDMA_NAMES.len()];
-    let custom = g.prefs.custom_grandmas && r_custom < 0.2;
     let age = (70.0 + (r_num * 30.0).floor() + years + r_age + obj_level as f64).floor() as u32;
-    (format!("{name}, age {age}"), custom)
+    format!("{name}, age {age}")
 }
 
 fn render_building_diorama(
@@ -1070,7 +1078,7 @@ fn render_building_diorama(
                     caption(screen, tx, y as f64 + 0.05, lw, &lbl, 0xffffff, 0.78, 1.0, true);
                 }
             } else if bid == 1 && screen.pixels.is_some() {
-                let (lbl, is_custom) = grandma_label(g, obj.level, pic_id);
+                let lbl = grandma_label(g, obj.level, pic_id);
                 let lw = (display_width(&lbl) as i32 + 2).clamp(10, w.max(10));
                 let tx = (dx + sw * 0.5 - lw as f64 * 0.5)
                     .round()
@@ -1082,7 +1090,7 @@ fn render_building_diorama(
                     y as f64,
                     lw.min(w) as f64,
                     &lbl,
-                    if is_custom { 0xffffff } else { 0xcfcfcf },
+                    0xcfcfcf,
                     0.78,
                     1.0,
                     true,
@@ -1172,14 +1180,22 @@ fn render_building_row(
     if screen.minimal {
         render_building_summary(screen, state, g, bid, rect);
     } else {
-        render_building_diorama(screen, state, g, sprites, bid, rect);
+        // The caption is outside the artwork, including the seasonal sprite hit boxes.
+        let art = PanelRect { h: h - 1, ..rect };
+        screen.push_clip(x, y, w, art.h);
+        render_building_diorama(screen, state, g, sprites, bid, art);
+        screen.pop_clip();
     }
     let mouse = state.mouse;
     let obj = &g.buildings[bid];
     let def = &BUILDINGS[bid];
     let controls_y = y + h - 1;
-    let bar_bg = 0x101010;
-    let tight = screen.minimal && w < 22;
+    let classic = !screen.minimal && screen.pixels.is_none();
+    let bar_bg = if classic { CLASSIC.row } else { 0x101010 };
+    if classic {
+        screen.fill_rect(x, controls_y, w, 1, ' ', CLASSIC.ink, Some(CLASSIC.well), 0);
+    }
+    let tight = w < if classic { 32 } else { 22 };
     let edge = i32::from(!tight);
     let mut rbx = x + w - edge;
     let customize = bid == 19 && obj.amount > 0 && (!screen.minimal || h >= 2);
@@ -1263,8 +1279,8 @@ fn render_building_row(
                 controls_y,
                 mw,
                 &m_label,
-                if screen.minimal { THEME.cyan } else if is_open { 0xffffff } else { 0xcccccc },
-                if !screen.minimal && is_open { 0x606060 } else if is_open { 0x1e3d52 } else { bar_bg },
+                if screen.minimal { THEME.cyan } else if is_open { 0xffffff } else { SKY },
+                if is_open { 0x1e3d52 } else { bar_bg },
                 mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + mw,
                 false,
                 format!("openMg-{bid}"),
@@ -1277,13 +1293,14 @@ fn render_building_row(
     }
 
     if g.prefs.extra_buttons && rbx - controls_x >= if tight { 1 } else { 3 } {
-        let mw = if tight { 1 } else if rbx - controls_x < 6 { 3 } else { 6 };
+        let mw = if classic && tight && rbx - controls_x >= 12 { 4 }
+            else if tight { 1 } else if rbx - controls_x < 6 { 3 } else { 6 };
         rbx -= mw;
         screen.draw_overlay_button(
             rbx,
             controls_y,
             mw,
-            if mw < 6 { "-" } else { "Mute" },
+            if mw < 4 { "-" } else { "Mute" },
             0xd8cdc0,
             bar_bg,
             mouse.y == controls_y && mouse.x >= rbx && mouse.x < rbx + mw,
@@ -1367,6 +1384,19 @@ fn render_building_row(
             Some(HitAction::OpenCustomizeYou),
             None,
         );
+    }
+
+    if classic && !customize && rbx - controls_x >= 4 {
+        let room = rbx - controls_x;
+        let name = building_name(g, bid);
+        let color = if over(state, x, y, w, h) { BRASS } else { CLASSIC.ink };
+        let used = screen.draw_text(controls_x, controls_y, &name, color, None, ATTR_BOLD, room as usize) as i32;
+        if room - used >= 3 {
+            let qty = format!("×{}", obj.amount);
+            if (display_width(&qty) as i32) < room - used {
+                screen.draw_text(controls_x + used + 1, controls_y, &qty, BRASS, None, 0, (room - used - 1) as usize);
+            }
+        }
     }
 
     let mut rhit = HitRegion::new(format!("centerBldRow-{bid}"), x, y, w, h, 12);
@@ -1552,34 +1582,7 @@ fn render_buildings_and_minigames<F>(
         }
     }
     if unmuted.is_empty() {
-        if screen.minimal {
-            empty_bakery(screen, g, PanelRect { x, y: cur_y, w, h: avail_h }, !muted.is_empty());
-            return;
-        }
-        let cursor_amt = g.buildings[0].amount;
-        let (title, hint) = if !muted.is_empty() {
-            (None, "All building dioramas are muted. Click a muted building above to restore it.")
-        } else if cursor_amt > 0 {
-            let verb = if cursor_amt == 1 { " is" } else { "s are" };
-            (Some(format!("Your {cursor_amt} Cursor{verb} orbiting the Big Cookie on the left!")),
-             "Building backdrops appear here starting with Grandmas, Farms, Mines & beyond.")
-        } else {
-            (None, "Buy a Grandma in the store to start your first building row.")
-        };
-        let width = (w - 4).max(4) as usize;
-        let title = title.map(|t| wrap_text_lines(&t, width, 4)).unwrap_or_default();
-        let hint = wrap_text_lines(hint, width, 5);
-        let gap = i32::from(!title.is_empty());
-        let mut line_y = cur_y + (avail_h - (title.len() + hint.len()) as i32 - gap) / 2;
-        for line in title {
-            screen.draw_centered(x + 2, line_y, w - 4, &line, THEME.gold, None, ATTR_BOLD);
-            line_y += 1;
-        }
-        line_y += gap;
-        for line in hint {
-            screen.draw_centered(x + 2, line_y, w - 4, &line, THEME.text_muted, None, ATTR_ITALIC);
-            line_y += 1;
-        }
+        empty_bakery(screen, g, PanelRect { x, y: cur_y, w, h: avail_h }, !muted.is_empty());
         return;
     }
 
@@ -1620,22 +1623,22 @@ fn render_buildings_and_minigames<F>(
     let mut game_y = cur_y;
     let mut ry = cur_y + if inline.is_none() { game_h } else { 0 };
     for (i, &bid) in unmuted.iter().enumerate().skip(start).take(visible) {
-        render_building_row(screen, state, g, sprites, bid, PanelRect { x, y: ry, w: list_w, h: row_h });
-        ry += row_h;
+        // Classic uses the inter-row separator as a caption. Only the final
+        // visible row may lack that extra cell when the viewport is an exact fit.
+        let remaining = rows_h - (i - start) as i32 * (row_h + gap);
+        let height = if screen.minimal { row_h } else { (row_h + gap).min(remaining) };
+        render_building_row(screen, state, g, sprites, bid, PanelRect { x, y: ry, w: list_w, h: height });
+        ry += height;
         if Some(i) == inline {
             game_y = ry;
             ry += game_h;
         }
-        if gap > 0 && ry < y + h {
-            if screen.minimal {
-                screen.draw_h_line(x, ry, list_w, RULE, Some(THEME.bg_deep), '─');
-            } else {
-                divider_real(screen, sprites, x, ry, list_w);
-            }
+        if screen.minimal && gap > 0 && ry < y + h {
+            screen.draw_h_line(x, ry, list_w, RULE, Some(THEME.bg_deep), '─');
             ry += 1;
         }
     }
-    if screen.minimal && open_bid.is_none() && max_scroll == 0 {
+    if open_bid.is_none() && max_scroll == 0 {
         bakery_ledger(screen, g, PanelRect { x, y: ry, w, h: y + h - ry });
     }
     if let Some(bid) = open_bid {
@@ -2042,7 +2045,7 @@ fn render_options_menu_authentic(
     rows.push(SteamOptRow::Toggle { pref_key: "notScary", label: "Scary stuff", desc: "grandmapocalypse visuals", on: !g.prefs.not_scary });
     rows.push(SteamOptRow::Toggle { pref_key: "timeout", label: "Sleep mode timeout", desc: "offline CpS kicks in when inactive", on: g.prefs.timeout });
     rows.push(SteamOptRow::Toggle { pref_key: "autosave", label: "Autosave", desc: "save automatically every 60 seconds", on: g.prefs.autosave });
-    rows.push(SteamOptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "remind to back up your save when due", on: g.prefs.show_backup_warning });
+    rows.push(SteamOptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "weekly reminder when loading your save", on: g.prefs.show_backup_warning });
     rows.push(SteamOptRow::AutoUpdate);
     rows.push(SteamOptRow::Listing {
         btns: vec![OptBtn {
@@ -2438,7 +2441,7 @@ fn render_options_menu(
     rows.push(OptRow::Toggle { pref_key: "notScary", label: "Scary stuff", desc: "Toggle scary grandmapocalypse visuals", invert: true, on: !g.prefs.not_scary });
     rows.push(OptRow::Toggle { pref_key: "timeout", label: "Sleep mode timeout", desc: "Offline CpS kicks in when inactive", invert: false, on: g.prefs.timeout });
     rows.push(OptRow::Toggle { pref_key: "autosave", label: "Autosave", desc: "Save automatically every 60 seconds", invert: false, on: g.prefs.autosave });
-    rows.push(OptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "Show the backup reminder when due", invert: false, on: g.prefs.show_backup_warning });
+    rows.push(OptRow::Toggle { pref_key: "showBackupWarning", label: "Backup reminders", desc: "Weekly reminder when loading your save", invert: false, on: g.prefs.show_backup_warning });
     rows.push(OptRow::AutoUpdate);
 
     // Owned Heavenly Selectors

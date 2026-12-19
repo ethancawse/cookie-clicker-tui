@@ -636,6 +636,59 @@ mod hit_tests {
     use super::*;
 
     #[test]
+    fn retained_pixels_match_repainting_after_layer_changes() {
+        let mut screen = ScreenBuffer::new(4, 2);
+        screen.pixels = Some(PixelLayer::new(4, 2, 2, 2));
+        let tile = RgbaBitmap { width: 8, height: 4, data: [80, 40, 20, 128].repeat(32) };
+        let spot = RgbaBitmap { width: 2, height: 2, data: [100, 200, 150, 255].repeat(4) };
+        let frame = |s: &mut ScreenBuffer, step: u32| {
+            s.clear(if step < 4 { 0 } else { 0xffffff }, 0);
+            s.blit_device("tile", &tile, 0, 0, &BlitOpts::default());
+            if step != 3 {
+                let opts = BlitOpts { alpha_scale: if step == 5 { 0.5 } else { 1.0 }, ..Default::default() };
+                s.blit_device("spot", &spot, if step < 2 { 0 } else { 2 }, 0, &opts);
+            }
+            if step == 6 {
+                s.dim_backdrop();
+            }
+            s.blit_device_pixels(Arc::new(vec![0xff000000 | step; 4]), 2, 2, 6, 2, &BlitOpts::default());
+            s.end_frame();
+        };
+        for step in 0..8 {
+            frame(&mut screen, step);
+            let mut fresh = ScreenBuffer::new(4, 2);
+            fresh.pixels = Some(PixelLayer::new(4, 2, 2, 2));
+            frame(&mut fresh, step);
+            assert_eq!(screen.pixels.as_ref().unwrap().colors, fresh.pixels.unwrap().colors, "frame {step}");
+        }
+    }
+
+    #[test]
+    fn a_retained_but_unsubmitted_scene_still_reaches_the_terminal() {
+        let mut screen = ScreenBuffer::new(2, 1);
+        screen.set_pixel_size(3, 6, GfxProtocol::Sixel);
+        let tile = RgbaBitmap { width: 6, height: 6, data: [255, 0, 0, 255].repeat(36) };
+        let paint = |s: &mut ScreenBuffer, x| {
+            s.clear(0, 0);
+            s.blit_device("tile", &tile, x, 0, &BlitOpts::default());
+            s.end_frame();
+        };
+        let mut out = String::new();
+        paint(&mut screen, 3);
+        screen.render_diff(&mut out);
+        paint(&mut screen, 0); // Hit testing after a resize, not sent.
+        paint(&mut screen, 0);
+        screen.render_diff(&mut out);
+        assert!(out.contains("\x1b[1;1H\x1bP") && out.contains(";2;100;0;0"));
+        paint(&mut screen, 0);
+        screen.render_diff(&mut out);
+        assert!(out.is_empty());
+        screen.force_full_redraw = true;
+        screen.render_diff(&mut out);
+        assert!(out.contains(";2;100;0;0!6~"));
+    }
+
+    #[test]
     fn disc_samples_cell_centers_at_different_aspects() {
         for (cw, ch) in [(1.0, 2.0), (9.0, 19.0), (12.0, 12.0)] {
             let radius = 6.25 * cw;
@@ -704,6 +757,7 @@ impl Default for BlitOpts {
 
 struct QueuedBlit {
     pixels: Arc<Vec<u32>>,
+    transient: bool,
     width: usize,
     height: usize,
     x: i32,
@@ -714,6 +768,22 @@ struct QueuedBlit {
     opacity: f64,
     flip: bool,
     additive: bool,
+}
+
+impl QueuedBlit {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pixels, &other.pixels)
+            && self.x == other.x && self.y == other.y
+            && self.width == other.width && self.height == other.height
+            && self.cols == other.cols && self.rows == other.rows && self.clip == other.clip
+            && self.opacity == other.opacity && self.flip == other.flip && self.additive == other.additive
+    }
+
+    fn invalidate(&self, cols: usize, prior: &mut [Option<(u32, usize)>]) {
+        for y in self.rows.clone() {
+            prior[y * cols + self.cols.start..y * cols + self.cols.end].fill(None);
+        }
+    }
 }
 
 // Retire old sizes gradually: a single large animation shouldn't evict every glyph.
@@ -759,6 +829,12 @@ pub struct PixelLayer {
     pub colors: Vec<u32>,
     pub first: Vec<u32>,
     queue: Vec<QueuedBlit>,
+    previous: Vec<QueuedBlit>,
+    pending_bg: Vec<Option<u32>>,
+    prior_seed: Vec<Option<(u32, usize)>>,
+    // Survives multiple composition passes between terminal submissions.
+    retained: Vec<u8>,
+    single_pass: bool,
     raster_cache: BitmapCache<RgbaBitmap>,
     packed_cache: BitmapCache<Vec<u32>>,
     plates: HashMap<usize, Arc<RgbaBitmap>>,
@@ -779,6 +855,11 @@ impl PixelLayer {
             colors: vec![0; len * size],
             first: vec![0; len],
             queue: Vec::with_capacity(512),
+            previous: Vec::new(),
+            pending_bg: vec![None; len],
+            prior_seed: vec![None; len],
+            retained: vec![0; len],
+            single_pass: false,
             raster_cache: BitmapCache::new(24 << 20),
             packed_cache: BitmapCache::new(32 << 20),
             plates: HashMap::new(),
@@ -789,9 +870,73 @@ impl PixelLayer {
     pub fn begin(&mut self) {
         self.queue.clear();
         self.first.fill(0);
+        self.pending_bg.fill(None);
+        self.single_pass = true;
     }
 
+    // Match from the top: adding particles early in the frame need not
+    // invalidate the store painted after them. Both old and new footprints
+    // matter when a sprite moves. No hashes or mutable pixel identities.
+    fn prepare_cells(&mut self) {
+        for (a, b) in self.previous.iter().rev().zip(self.queue.iter().rev()) {
+            if !a.matches(b) {
+                a.invalidate(self.cols, &mut self.prior_seed);
+                b.invalidate(self.cols, &mut self.prior_seed);
+            }
+        }
+        // Only cells with the same number of draws since their first
+        // visible sprite can be reused, so unmatched prefixes are excluded.
+        for i in 0..self.mask.len() {
+            let seed = self.pending_bg[i].take().filter(|_| self.mask[i] != 0)
+                .map(|bg| (bg, self.queue.len() - self.first[i] as usize));
+            if let Some((bg, _)) = seed {
+                if seed == self.prior_seed[i] {
+                    self.first[i] = u32::MAX;
+                    continue;
+                }
+                self.colors[i * self.size..(i + 1) * self.size].fill(bg);
+            }
+            self.retained[i] = 0;
+            self.prior_seed[i] = seed;
+        }
+    }
+
+    // A mid-frame read/modify/write (e.g. dimming behind a dialog)
+    // invalidates the single-pass history even when no draws are pending.
     pub fn flush(&mut self) {
+        if self.single_pass {
+            self.prepare_cells();
+        }
+        self.previous.clear();
+        self.prior_seed.fill(None);
+        self.retained.fill(0);
+        self.single_pass = false;
+        self.compose();
+        self.queue.clear();
+    }
+
+    fn finish(&mut self) {
+        if !self.single_pass {
+            if !self.queue.is_empty() {
+                self.flush();
+            }
+            return;
+        }
+        self.prepare_cells();
+        self.single_pass = false;
+        self.previous.clear();
+        self.compose();
+        std::mem::swap(&mut self.previous, &mut self.queue);
+        // Dynamic canvas buffers must be uniquely owned again between frames.
+        static EMPTY: std::sync::LazyLock<Arc<Vec<u32>>> = std::sync::LazyLock::new(Arc::default);
+        for q in &mut self.previous {
+            if q.transient {
+                q.pixels = Arc::clone(&EMPTY);
+            }
+        }
+    }
+
+    fn compose(&mut self) {
         if self.queue.is_empty() {
             return;
         }
@@ -821,7 +966,6 @@ impl PixelLayer {
             mask: &self.mask,
         }
         .compose(&draws);
-        self.queue.clear();
         self.first.fill(0);
     }
 
@@ -846,6 +990,14 @@ impl PixelLayer {
             return Arc::clone(p);
         }
         let n = bmp.width * bmp.height;
+        if opts.brightness == 1.0 && opts.tint.is_none() && opts.silhouette.is_none() {
+            let pixels = bmp.data.chunks_exact(4)
+                .map(|p| u32::from_be_bytes([p[3], p[0], p[1], p[2]]))
+                .collect();
+            let arc = Arc::new(pixels);
+            self.packed_cache.insert(&pkey, &arc, n * size_of::<u32>());
+            return arc;
+        }
         let mut pixels = vec![0u32; n];
         let mix = opts.tint.map(|t| t[3]).unwrap_or(0.0);
         let light = opts.brightness * (1.0 - mix);
@@ -1025,6 +1177,7 @@ pub struct ScreenBuffer {
     px_clip_stack: Vec<[i32; 4]>,
     /// True when rendering in Minimal (text-only) display mode.
     pub minimal: bool,
+    pub css_filters: bool,
     pub pixels: Option<PixelLayer>,
     pub text_aspect: f64,
     pub protocol: GfxProtocol,
@@ -1048,6 +1201,7 @@ impl ScreenBuffer {
             clip_stack: Vec::new(),
             px_clip_stack: Vec::new(),
             minimal: false,
+            css_filters: true,
             pixels: None,
             text_aspect: 0.5,
             protocol: GfxProtocol::Text,
@@ -1126,7 +1280,7 @@ impl ScreenBuffer {
 
     pub fn end_frame(&mut self) {
         if let Some(ref mut p) = self.pixels {
-            p.flush();
+            p.finish();
         }
     }
 
@@ -1137,14 +1291,18 @@ impl ScreenBuffer {
         self.encoder = None;
     }
 
+    pub(crate) fn release_bitmap_caches(&mut self) {
+        self.surface_cache = BitmapCache::new(self.surface_cache.limit);
+        self.text_cache = BitmapCache::new(self.text_cache.limit);
+    }
+
     pub fn release_graphics(&mut self) -> String {
         self.reset_encoder();
         std::mem::take(&mut self.pending_delete)
     }
 
-    pub fn render_diff(&mut self) -> String {
+    pub fn render_diff(&mut self, out: &mut String) {
         self.end_frame();
-        let remove = std::mem::take(&mut self.pending_delete);
         if self.encoder.is_none() {
             let mode = match (&self.pixels, self.protocol) {
                 (Some(p), GfxProtocol::Kitty) => Graphics::Kitty {
@@ -1161,16 +1319,17 @@ impl ScreenBuffer {
             self.encoder = Terminal::new(self.width as u32, self.height as u32, mode).ok();
         }
         let Some(ref mut enc) = self.encoder else {
-            return remove;
+            out.clear();
+            std::mem::swap(out, &mut self.pending_delete);
+            return;
         };
         static EMPTY_U8: &[u8] = &[];
         static EMPTY_U32: &[u32] = &[];
-        let (mask, pixels): (&[u8], &[u32]) = match &self.pixels {
-            Some(p) => (&p.mask, &p.colors),
-            None => (EMPTY_U8, EMPTY_U32),
+        let (mask, pixels, retained): (&[u8], &[u32], &[u8]) = match &self.pixels {
+            Some(p) => (&p.mask, &p.colors, &p.retained),
+            None => (EMPTY_U8, EMPTY_U32, EMPTY_U8),
         };
-        let mut out = String::new();
-        let _ = enc.frame(
+        let sent = enc.frame_with_reuse(
             Frame {
                 codes: &self.codes,
                 fg: &self.fg,
@@ -1180,13 +1339,20 @@ impl ScreenBuffer {
                 pixels,
             },
             self.force_full_redraw,
-            &mut out,
+            out,
+            retained,
         );
-        self.force_full_redraw = false;
-        if remove.is_empty() {
-            out
-        } else {
-            format!("{remove}{out}")
+        if let Some(p) = &mut self.pixels {
+            if sent.is_ok() {
+                p.retained.copy_from_slice(&p.mask);
+            } else {
+                p.retained.fill(0);
+            }
+        }
+        self.force_full_redraw = sent.is_err();
+        if !self.pending_delete.is_empty() {
+            out.insert_str(0, &self.pending_delete);
+            self.pending_delete.clear();
         }
     }
 
@@ -1375,7 +1541,7 @@ impl ScreenBuffer {
         let idx = y as usize * self.width + x as usize;
         if let Some(ref p) = self.pixels {
             if p.mask[idx] != 0 {
-                return (p.colors[idx * p.size] & 0xffffff) as i32;
+                return (p.pending_bg[idx].unwrap_or(p.colors[idx * p.size]) & 0xffffff) as i32;
             }
         }
         self.bg[idx]
@@ -1552,32 +1718,12 @@ impl ScreenBuffer {
     }
 
     pub fn draw_wood_beam_v(&mut self, x: i32, y: i32, h: i32) {
-        let wood_dark = 0x2c1b0e;
-        let wood_mid = 0x5c3a1e;
-        let wood_light = 0x8c5c30;
-        let wood_bolt = 0xc99c57;
-        for row in 0..h {
-            let ry = y + row;
-            if row % 12 == 5 {
-                self.set_cell(x, ry, '▪', wood_bolt, Some(wood_dark), 0);
-                self.set_cell(x + 1, ry, '▪', wood_bolt, Some(wood_dark), 0);
-            } else {
-                self.set_cell(x, ry, '▐', wood_light, Some(wood_dark), 0);
-                self.set_cell(x + 1, ry, '▌', wood_mid, Some(wood_dark), 0);
-            }
-        }
+        self.draw_v_line(x, y, h, 0x92683f, Some(0x15151b), '▐');
+        self.draw_v_line(x + 1, y, h, 0x563b2a, Some(0x15151b), '▌');
     }
 
     pub fn draw_wood_bar_h(&mut self, x: i32, y: i32, w: i32) {
-        let wood_dark = 0x2c1b0e;
-        let wood_light = 0x7d5027;
-        let wood_bolt = 0xc99c57;
-        for col in 0..w {
-            let cx = x + col;
-            let ch = if col % 16 == 0 { '▪' } else { '═' };
-            let fg = if col % 16 == 0 { wood_bolt } else { wood_light };
-            self.set_cell(cx, y, ch, fg, Some(wood_dark), 0);
-        }
+        self.draw_h_line(x, y, w, 0x92683f, Some(0x19191f), '─');
     }
 
     pub fn draw_box(
@@ -1645,7 +1791,7 @@ impl ScreenBuffer {
             bg
         };
         let use_fg = if disabled {
-            if self.minimal { THEME.text_muted } else { 0x7a6e63 }
+            if self.minimal { THEME.text_muted } else if self.pixels.is_none() { 0xaca399 } else { 0x7a6e63 }
         } else if hover {
             0xffffff
         } else {
@@ -1686,8 +1832,9 @@ impl ScreenBuffer {
             let tw = display_width(&t) as f64;
             self.draw_overlay_text(x as f64 + (w as f64 - tw) / 2.0, y as f64, &t, use_fg, w as usize, 1.0);
         } else {
-            self.fill_rect(x, y, w, 1, ' ', use_fg, Some(use_bg), ATTR_BOLD);
-            self.draw_centered(x, y, w, label, use_fg, Some(use_bg), ATTR_BOLD);
+            let attr = if self.minimal || hover { ATTR_BOLD } else { 0 };
+            self.fill_rect(x, y, w, 1, ' ', use_fg, Some(use_bg), attr);
+            self.draw_centered(x, y, w, label, use_fg, Some(use_bg), attr);
         }
         let mut hit = HitRegion::new(id, x, y, w, 1, z);
         if !disabled {
@@ -1768,14 +1915,14 @@ impl ScreenBuffer {
             });
             return;
         }
-        let thumb_fg = if self.minimal { THEME.border } else { 0xbbbbbb };
-        let track_bg = if self.minimal { None } else { Some(0x111111) };
+        let thumb_fg = if self.minimal { THEME.border } else { 0xd2a46e };
+        let track_bg = if self.minimal { None } else { Some(0x0e121a) };
         for i in 0..h {
             let is_thumb = i >= thumb_top && i < thumb_top + thumb_h;
             self.set_cell(
                 x,
                 y + i,
-                if is_thumb { '█' } else if self.minimal { '░' } else { ' ' },
+                if self.minimal { if is_thumb { '█' } else { '░' } } else if is_thumb { '▌' } else { '│' },
                 if is_thumb { thumb_fg } else { THEME.text_dim },
                 track_bg,
                 0,
@@ -1797,9 +1944,16 @@ impl ScreenBuffer {
         let p = self.pixels.as_mut().unwrap();
         let (cw, ch, size) = (p.cw, p.ch, p.size);
         let start = cell * size;
-        p.colors[start..start + size].fill(bg_c);
         p.mask[cell] = 1;
-        if !keep || cp == 0 || cp == ' ' as u32 {
+        let plain = !keep || cp == 0 || cp == ' ' as u32;
+        if plain && p.single_pass {
+            p.pending_bg[cell] = Some(bg_c);
+            return true;
+        }
+        p.pending_bg[cell] = None;
+        p.prior_seed[cell] = None;
+        p.colors[start..start + size].fill(bg_c);
+        if plain {
             return true;
         }
         let fg_c = if (attr & ATTR_DIM) != 0 {
@@ -1864,7 +2018,7 @@ impl ScreenBuffer {
         if bmp.width == 0 || bmp.height == 0 {
             return;
         }
-        self.blit_queued(bmp.width, bmp.height, dx, dy, opts, |p| p.pack_bitmap(cache_key, bmp, opts));
+        self.blit_queued(bmp.width, bmp.height, dx, dy, opts, |p| (p.pack_bitmap(cache_key, bmp, opts), false));
     }
 
     /// Blit pixels already packed as `0xAARRGGBB` (straight alpha) at an
@@ -1877,12 +2031,12 @@ impl ScreenBuffer {
         if width == 0 || height == 0 || pixels.len() < width * height {
             return;
         }
-        self.blit_queued(width, height, x as f64 / cw, y as f64 / ch, opts, |_| pixels);
+        self.blit_queued(width, height, x as f64 / cw, y as f64 / ch, opts, |_| (pixels, true));
     }
 
     fn blit_queued<F>(&mut self, bw: usize, bh: usize, dx: f64, dy: f64, opts: &BlitOpts, pack: F)
     where
-        F: FnOnce(&mut PixelLayer) -> Arc<Vec<u32>>,
+        F: FnOnce(&mut PixelLayer) -> (Arc<Vec<u32>>, bool),
     {
         if opts.alpha_scale <= 0.0 || self.pixels.is_none() {
             return;
@@ -1920,7 +2074,7 @@ impl ScreenBuffer {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let packed = pack(self.pixels.as_mut().unwrap());
+        let (packed, transient) = pack(self.pixels.as_mut().unwrap());
         let order = self.pixels.as_ref().unwrap().queue.len() as u32;
 
         for y in y0..y1 {
@@ -1955,6 +2109,7 @@ impl ScreenBuffer {
 
         self.pixels.as_mut().unwrap().queue.push(QueuedBlit {
             pixels: packed,
+            transient,
             width: bw,
             height: bh,
             x: ox,
@@ -2352,7 +2507,9 @@ impl ScreenBuffer {
         let mut col = rx;
         for ch in s.chars() {
             let cw = if is_wide_codepoint(ch as u32) { 2 } else { 1 };
-            if ch != ' ' {
+            // In cell mode a space must replace any earlier glyph (a crumb,
+            // half block or digit), while preserving the background color.
+            if ch != ' ' || self.pixels.is_none() {
                 let bg = self.get_bg(col, ry);
                 let col_fg = if alpha_scale < 0.99 {
                     lerp_color(bg, fg, alpha_scale)

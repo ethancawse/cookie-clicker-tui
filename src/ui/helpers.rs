@@ -1,6 +1,6 @@
 //! Formatting, Milk/Wallpaper palettes, Building badges, Language table, and UI helpers.
 
-use cookie_engine::data::{ALL_BGS, ALL_MILKS, BUILDINGS, MILKS};
+use cookie_engine::data::{Pool, ALL_BGS, ALL_MILKS, BUILDINGS, MILKS, UPGRADES};
 use cookie_engine::format::{beautify, say_time};
 use cookie_engine::gains::{how_many_cookies_reset, how_much_prestige};
 use cookie_engine::state::GAME_FPS;
@@ -8,6 +8,23 @@ use cookie_engine::GameState;
 
 use crate::tui::richtext::strip_html;
 use crate::tui::screen::THEME;
+
+/// Keep the original upgrade order for seeded particles. Only membership in
+/// the cookie pool is static; purchases can change on import or ascension.
+pub(crate) fn cookie_icons<'a>(g: &GameState, icons: &'a mut Vec<[u16; 2]>) -> &'a [[u16; 2]] {
+    static COOKIES: std::sync::LazyLock<Vec<(usize, [u16; 2])>> = std::sync::LazyLock::new(|| {
+        UPGRADES.iter().enumerate().filter(|(_, u)| u.pool == Pool::Cookie)
+            .map(|(id, u)| (id, u.icon)).collect()
+    });
+    icons.clear();
+    icons.push([10, 0]);
+    for &(id, icon) in COOKIES.iter() {
+        if g.upgrades[id].bought {
+            icons.push(icon);
+        }
+    }
+    icons
+}
 
 pub fn fmt(g: &GameState, val: f64, floats: usize) -> String {
     beautify(val, floats, g.prefs.format)
