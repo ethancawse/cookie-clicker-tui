@@ -140,20 +140,24 @@ impl Css {
     /// A hit region covering `r`, rounded to cells.
     pub fn hit(&self, id: impl Into<String>, r: &PxRect, z: i32) -> HitRegion {
         let c = self.cells(r);
-        HitRegion::new(id, c.x, c.y, c.w, c.h, z)
+        let mut hit = HitRegion::new(id, c.x, c.y, c.w, c.h, z);
+        hit.px = Some([r.x, r.y, r.w, r.h]);
+        hit
     }
     /// A round hit region inscribed in `r`.
     pub fn hit_ellipse(&self, id: impl Into<String>, r: &PxRect, z: i32) -> HitRegion {
         let cell_w = self.cw / self.zoom;
         let cell_h = self.ch / self.zoom;
-        HitRegion::ellipse(
+        let mut hit = HitRegion::ellipse(
             id,
             (r.x + r.w / 2.0) / cell_w,
             (r.y + r.h / 2.0) / cell_h,
             r.w / 2.0 / cell_w,
             r.h / 2.0 / cell_h,
             z,
-        )
+        );
+        hit.px = Some([r.x, r.y, r.w, r.h]);
+        hit
     }
 }
 

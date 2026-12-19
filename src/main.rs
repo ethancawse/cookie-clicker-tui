@@ -288,6 +288,50 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path, (cols, rows): (usize, usiz
     app.game.notes.clear();
     save_preview_png(&mut app, dir, "ascension.png")?;
 
+    // 11. Overlays: tooltip, notes, prompt, selector, sleep
+    app.game.on_ascend = false;
+    app.render_to_buffer();
+    let grandma = app.screen.hits.regions.iter().find(|r| {
+        matches!(r.tooltip, Some(crate::tui::screen::TooltipSource::Building(1)))
+    }).map(|r| (r.x + r.w / 2, r.y + r.h / 2));
+    if let Some((x, y)) = grandma {
+        app.state.mouse.x = x;
+        app.state.mouse.y = y;
+        save_preview_png(&mut app, dir, "ov_tip_building.png")?;
+    }
+    app.state.mouse.x = -1;
+    app.state.mouse.y = -1;
+    app.state.tooltip_rect = None;
+    // Reference: a Frenzy note, "Game saved", then the Cookie-dunker achievement.
+    app.game.notify("Frenzy", "Cookie production x7 for 1 minute, 17 seconds!", [10, 14], 0.0);
+    app.game.notify("Game saved", "", [0, 0], 0.0);
+    if let Some(id) = cookie_engine::data::ACHIEVEMENTS.iter().position(|a| a.name == "Cookie-dunker") {
+        app.game.achievements[id].won = false;
+        app.game.win("Cookie-dunker");
+    }
+    save_preview_png(&mut app, dir, "ov_notes.png")?;
+    app.game.notes.clear();
+    if let Some(uid) = cookie_engine::data::UPGRADES.iter().position(|u| u.name == "Milk selector") {
+        app.game.choice_selector_on = uid as i32;
+        app.game.choice_selector_selected = app.game.milk_type as i32;
+        save_preview_png(&mut app, dir, "ov_selector_milk.png")?;
+        app.game.choice_selector_on = -1;
+    }
+    app.game.open_prompt(
+        "WipeSave",
+        "<h3>Wipe save</h3><div class=\"block\">Do you REALLY want to wipe your save?<br><small>You will lose your progress, your achievements, and your prestige!</small></div>".into(),
+        vec![
+            cookie_engine::state::PromptOption { label: "Yes!".into(), action: "wipe".into() },
+            cookie_engine::state::PromptOption { label: "No".into(), action: "close".into() },
+        ],
+        false,
+    );
+    save_preview_png(&mut app, dir, "ov_prompt_wipe.png")?;
+    app.game.close_prompt();
+    app.game.timedout = true;
+    save_preview_png(&mut app, dir, "ov_sleep.png")?;
+    app.game.timedout = false;
+
     println!("Rendered previews to {}", dir.display());
     Ok(())
 }

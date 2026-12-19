@@ -1146,7 +1146,11 @@ impl App {
         render_notifications(&mut self.screen, &self.state, &self.game, &mut self.sprites);
         if !self.game.on_ascend && self.game.ascend_timer == 0 {
             render_shimmers(&mut self.screen, &self.state, &self.game, &mut self.sprites);
-            render_popups(&mut self.screen, &self.state, &self.game);
+            if let Some(v) = full::View::of(&self.screen) {
+                full::overlays::popups::render(&mut self.screen, &self.state, &self.game, &mut self.sprites, &v);
+            } else {
+                render_popups(&mut self.screen, &self.state, &self.game);
+            }
         }
         render_drag_ghost(&mut self.screen, &self.state, &mut self.sprites);
         render_sesame_panel(&mut self.screen, &self.state, &self.game, &mut self.sprites);
@@ -3478,6 +3482,10 @@ mod tests {
             app.game.prefs.wobbly = false;
             app.game.prefs.particles = false;
             app.game.achievements_owned = 600;
+            for unlock in ["Fanciful dairy selection", "Distinguished wallpaper assortment"] {
+                let id = upgrade_id_by_name(unlock).unwrap();
+                app.game.upgrades[id].bought = true;
+            }
             app.game.calculate_gains();
             app.game.milk_hd = app.game.milk_h;
             let baseline = left_scene(&mut app, 0..36);
@@ -4510,7 +4518,7 @@ mod tests {
         r_app.game.shimmers[0].life = 2.0; // almost done -> exiting right edge!
         r_app.render_to_buffer();
         let hit = r_app.screen.hits.find_by_id(&format!("shimmer-{rid}")).expect("reindeer still visible while exiting right edge");
-        assert!(hit.x > 70, "reindeer should reach right edge before disappearing (x={})", hit.x);
+        assert!(hit.x + hit.w >= 80, "reindeer should reach right edge before disappearing (x={}, w={})", hit.x, hit.w);
 
         // 4. Confirm quit Enter option + ask_lumps confirmation on minigames & Santa exact-cost
         let mut q_app = make_fresh_app(80, 24, true);
