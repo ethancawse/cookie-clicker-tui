@@ -1628,6 +1628,10 @@ impl App {
                         self.sync_music(true);
                     }
                     "notScary" => p.not_scary = !p.not_scary,
+                    "cloudSave" => p.cloud_save = !p.cloud_save,
+                    "fullscreen" => p.fullscreen = !p.fullscreen,
+                    "filters" => p.filters = !p.filters,
+                    "screenreader" => p.screenreader = !p.screenreader,
                     _ => {}
                 }
             }
@@ -2692,6 +2696,17 @@ impl App {
             if self.state.narrow_tab == 2 {
                 self.state.scroll_by("buildings", delta, 100);
             }
+            return;
+        }
+        if self.state.effective_display == DisplayMode::Full && !self.game.on_menu.is_empty() {
+            // Full-mode menus scroll in CSS px (40px per arrow step, as Chrome);
+            // the menu clamps to its content height when drawn.
+            let key = match self.game.on_menu.as_str() {
+                "prefs" => "options",
+                "stats" => "stats",
+                _ => "info",
+            };
+            self.state.scroll_by(key, delta.saturating_mul(40), 4_000_000);
             return;
         }
         match self.game.on_menu.as_str() {

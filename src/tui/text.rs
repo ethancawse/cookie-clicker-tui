@@ -174,10 +174,12 @@ fn candidates(key: FaceKey) -> Vec<(&'static str, bool, bool)> {
             pick("DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf"),
         ],
         Family::ComicSans => vec![
-            if b { ("comicbd.ttf", true, false) } else { ("comic.ttf", false, false) },
+            pick("comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf"),
+            if b { ("Comic Sans MS Bold.ttf", true, false) } else { ("Comic Sans MS.ttf", false, false) },
             pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
             pick("Arial.ttf", "Arial Bold.ttf", "Arial Italic.ttf", "Arial Bold Italic.ttf"),
             pick("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf", "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"),
+            pick("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"),
         ],
     }
 }
