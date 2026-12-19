@@ -486,6 +486,7 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
             let every = (g.fps / g.cookies_ps.min(10.0)).ceil().max(1.0) as u64;
             let life = (g.fps * 2.0) as u64;
             let mut st = g.t.saturating_sub(life - 1).div_ceil(every) * every;
+            let mut falling = gfx::Batch::new("falling");
             while st <= g.t {
                 let age = (g.t - st) as f64;
                 let seed = mix(st ^ 0x5eed_0000);
@@ -493,17 +494,18 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
                 let x = f.r.x + (unit(seed, 2) * f.r.w).floor();
                 let y = f.r.y - 64.0 + gy * age * (age + 1.0) / 2.0;
                 let rot = (unit(seed, 3) * 360.0).floor().to_radians();
-                let o = BlitOpts { alpha_scale: 1.0 - age / life as f64, ..Default::default() };
+                let alpha = 1.0 - age / life as f64;
                 if g.season == "fools" {
                     let src = [((seed >> 20) % 8) as f64 * 64.0, 0.0, 64.0, 64.0];
-                    gfx::rotated(screen, sprites, css, "smallDollars.png", Some(src), (x, y), (64.0, 64.0), rot, 360, &o);
+                    falling.rotated(sprites, css, "smallDollars.png", Some(src), (x, y), (64.0, 64.0), rot, alpha);
                 } else {
                     let ic = pick_icon(g, &icons, seed);
                     let src = [ic[0] as f64 * 48.0, ic[1] as f64 * 48.0, 48.0, 48.0];
-                    gfx::rotated(screen, sprites, css, "icons.png", Some(src), (x, y), (48.0, 48.0), rot, 360, &o);
+                    falling.rotated(sprites, css, "icons.png", Some(src), (x, y), (48.0, 48.0), rot, alpha);
                 }
                 st += every;
             }
+            falling.flush(screen, css, &f.r);
         }
 
         if g.reincarnate_timer > 0 && g.reincarnate_duration > 0 {
@@ -551,8 +553,9 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
 
     // Cursors: ring `n = i/50`, each 7.2° past the previous one.
     if g.prefs.cursors {
-        let o = BlitOpts { alpha_scale: if show_dragon { 0.25 } else { 1.0 }, ..Default::default() };
+        let alpha = if show_dragon { 0.25 } else { 1.0 };
         let spin = if fancy { t * 0.1 } else { 0.0 };
+        let mut ring = gfx::Batch::new("cursors");
         for i in 0..g.buildings[0].amount as usize {
             let n = (i / 50) as f64;
             let mut w = 0.0;
@@ -571,8 +574,9 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
             if cx < f.r.x - 24.0 || cx > f.r.right() + 24.0 || cy < f.r.y - 24.0 || cy > f.r.bottom() + 24.0 {
                 continue;
             }
-            gfx::rotated(screen, sprites, css, "cursor.png", Some([0.0, 0.0, 32.0, 32.0]), (cx, cy), (32.0, 32.0), deg.to_radians(), 360, &o);
+            ring.rotated(sprites, css, "cursor.png", Some([0.0, 0.0, 32.0, 32.0]), (cx, cy), (32.0, 32.0), deg.to_radians(), alpha);
         }
+        ring.flush(screen, css, &f.r);
     }
 
     // Milk: one 480px row of the milk texture scrolling sideways, black below.
@@ -608,17 +612,18 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
     // Wrinklers.
     let max = g.get_wrinklers_max().max(1) as f64;
     let mut selected: Option<(WrinklerPose, f64)> = None;
+    let mut bodies = gfx::Batch::new("wrinklers");
     for wr in g.wrinklers.iter().filter(|w| w.phase > 0) {
         let p = wrinkler_pose(g, f, wr, mouse, max, selected.is_some());
         let id = wr.id as f64;
-        let o = BlitOpts { alpha_scale: wr.close.clamp(0.0, 1.0), ..Default::default() };
+        let alpha = wr.close.clamp(0.0, 1.0);
         let sw = (50.0 + (t * 0.2 + id * 3.0).sin()).round() * 2.0;
         let sh = ((200.0 + 5.0 * (t * 0.2 - 2.0 + id * 3.0).sin()) / 2.0).round() * 2.0;
         let rot = (-(p.r / 2.0).round() * 2.0).to_radians();
         let c = sh / 2.0 - 10.0;
         if fancy {
             let (cx, cy) = along(&p, 0.0, c);
-            gfx::rotated(screen, sprites, css, "wrinklerShadow.png", None, (cx, cy + 30.0), (sw, sh), rot, 180, &o);
+            bodies.rotated(sprites, css, "wrinklerShadow.png", None, (cx, cy + 30.0), (sw, sh), rot, alpha);
         }
         let pic = if wr.kind == 1 {
             "shinyWrinkler.png"
@@ -627,18 +632,20 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
         } else {
             "wrinkler.png"
         };
-        gfx::rotated(screen, sprites, css, pic, None, along(&p, 0.0, c), (sw, sh), rot, 180, &o);
+        bodies.rotated(sprites, css, pic, None, along(&p, 0.0, c), (sw, sh), rot, alpha);
         if g.prefs.not_scary {
             let blink = (t * 0.003 + id * 11.0 + 137.0 + (t * 0.017 + id * 13.0).sin()).sin() > 0.9997;
             let eyes = if blink { "wrinklerBlink.png" } else { "wrinklerGooglies.png" };
             let at = along(&p, 0.0, c + (t * 0.2 + id * 3.0 + 1.2).sin());
-            gfx::rotated(screen, sprites, css, eyes, None, at, (sw, sh), rot, 180, &o);
+            bodies.rotated(sprites, css, eyes, None, at, (sw, sh), rot, alpha);
         }
         let seed = mix(g.t.wrapping_mul(977) ^ (wr.id as u64) << 32 ^ 0x5417);
         if wr.kind == 1 && g.prefs.particles && unit(seed, 1) < 0.3 {
+            // The glint is additive over this wrinkler: draw the run so far first.
+            bodies.flush(screen, css, &f.r);
             let gs = (unit(seed, 2) * 30.0 + 5.0).round();
             let (gx, gy) = along(&p, unit(seed, 3) * 50.0 - 25.0, unit(seed, 4) * 200.0);
-            let go = BlitOpts { alpha_scale: (unit(seed, 5) * 0.65 + 0.1) * o.alpha_scale, additive: true, ..Default::default() };
+            let go = BlitOpts { alpha_scale: (unit(seed, 5) * 0.65 + 0.1) * alpha, additive: true, ..Default::default() };
             gfx::image(screen, sprites, css, "glint.png", None, &PxRect::new(gx - gs / 2.0, gy - gs / 2.0, gs, gs), &go);
         }
         // Crumbs from a feeding wrinkler: 3% a frame, one second each.
@@ -672,6 +679,7 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
             selected = Some((p, wr.sucked));
         }
     }
+    bodies.flush(screen, css, &f.r);
     if let Some((p, sucked)) = selected {
         if g.has("Eye of the wrinkler") || g.sesame {
             eye_of_the_wrinkler(screen, sprites, css, g, f, &p, sucked);
@@ -717,18 +725,19 @@ pub fn render(screen: &mut ScreenBuffer, state: &mut UiState, g: &GameState, spr
             opacity: 1.0 - age / g.fps,
         });
     }
+    let mut crumbs = gfx::Batch::new("crumbs");
     for p in &layer2 {
-        let o = BlitOpts { alpha_scale: p.opacity, ..Default::default() };
         if g.season == "fools" {
             let src = [((p.rot * 100.0) as usize % 8) as f64 * 64.0, 0.0, 64.0, 64.0];
             let s = (64.0 * p.size).round();
-            gfx::rotated(screen, sprites, css, "smallDollars.png", Some(src), (p.x, p.y), (s, s), p.rot, 360, &o);
+            crumbs.rotated(sprites, css, "smallDollars.png", Some(src), (p.x, p.y), (s, s), p.rot, p.opacity);
         } else {
             let src = [p.icon[0] as f64 * 48.0, p.icon[1] as f64 * 48.0, 48.0, 48.0];
             let s = (48.0 * p.size).round();
-            gfx::rotated(screen, sprites, css, "icons.png", Some(src), (p.x, p.y), (s, s), p.rot, 360, &o);
+            crumbs.rotated(sprites, css, "icons.png", Some(src), (p.x, p.y), (s, s), p.rot, p.opacity);
         }
     }
+    crumbs.flush(screen, css, &f.r);
     let font = Font::new(Family::Merriweather, 20.0);
     for p in &state.click_particles {
         let age = (now - p.created_at_ms).max(0.0) / 1000.0 * g.fps;

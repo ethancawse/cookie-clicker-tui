@@ -2,6 +2,12 @@
 //! default image smoothing) and rotation about a center, cached per size and
 //! quantized angle.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
 use crate::tui::font::RgbaBitmap;
 use crate::tui::screen::{BlitOpts, ScreenBuffer};
 use crate::tui::sprites::{resample_region, DecodedImage, SpriteAtlas};
@@ -187,6 +193,172 @@ pub fn rotated(
         return;
     };
     screen.blit_device(&key, &bmp, x0 as i32, y0 as i32, opts);
+}
+
+thread_local! {
+    /// Each batch's composed layer, recomposed in place once the compositor
+    /// has released last frame's copy.
+    static BATCH_LAYERS: RefCell<HashMap<(&'static str, u32), Arc<Vec<u32>>>> = RefCell::new(HashMap::new());
+}
+
+struct BatchItem {
+    img: Arc<DecodedImage>,
+    src: [f64; 4],
+    bounds: [f64; 4],
+    /// Center and size in device px.
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    sin: f64,
+    cos: f64,
+    alpha: f32,
+}
+
+/// A run of rotated `drawImage`s that move every frame (cursors, wrinklers,
+/// falling cookies, crumbs), composed together into one reused layer at their
+/// exact positions and angles instead of caching a bitmap per sprite pose.
+pub struct Batch {
+    name: &'static str,
+    seq: u32,
+    items: Vec<BatchItem>,
+}
+
+impl Batch {
+    pub fn new(name: &'static str) -> Self {
+        Self { name, seq: 0, items: Vec::new() }
+    }
+
+    /// Queue `ctx.translate(cx, cy); ctx.rotate(angle); ctx.drawImage(file,
+    /// src, -w/2, -h/2, w, h)` at `globalAlpha` `alpha` (CSS px, radians clockwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rotated(
+        &mut self,
+        sprites: &mut SpriteAtlas,
+        css: &Css,
+        file: &str,
+        src: Option<[f64; 4]>,
+        (cx, cy): (f64, f64),
+        (w, h): (f64, f64),
+        angle: f64,
+        alpha: f64,
+    ) {
+        let Some(img) = sprites.load_image(file) else {
+            return;
+        };
+        let src = whole(&img, src);
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 || src[2] <= 0.0 || src[3] <= 0.0 {
+            return;
+        }
+        let z = css.zoom;
+        let (sin, cos) = angle.sin_cos();
+        let bounds = bounds(&img, src);
+        self.items.push(BatchItem {
+            img,
+            src,
+            bounds,
+            cx: cx * z,
+            cy: cy * z,
+            w: w * z,
+            h: h * z,
+            sin,
+            cos,
+            alpha: alpha.min(1.0) as f32,
+        });
+    }
+
+    /// Compose the queued sprites inside `clip` into this batch's layer and
+    /// draw it; the batch can then queue the next run.
+    pub fn flush(&mut self, screen: &mut ScreenBuffer, css: &Css, clip: &PxRect) {
+        if self.items.is_empty() {
+            return;
+        }
+        let ext = |it: &BatchItem| {
+            let (s, c) = (it.sin.abs(), it.cos.abs());
+            ((it.w * c + it.h * s) / 2.0 + 1.0, (it.w * s + it.h * c) / 2.0 + 1.0)
+        };
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for it in &self.items {
+            let (ex, ey) = ext(it);
+            x0 = x0.min(it.cx - ex);
+            y0 = y0.min(it.cy - ey);
+            x1 = x1.max(it.cx + ex);
+            y1 = y1.max(it.cy + ey);
+        }
+        let (cx0, cy0, cx1, cy1) = css.dev_rect(clip);
+        let (bx0, by0) = ((x0.floor() as i32).max(cx0), (y0.floor() as i32).max(cy0));
+        let (bx1, by1) = ((x1.ceil() as i32).min(cx1), (y1.ceil() as i32).min(cy1));
+        if bx1 <= bx0 || by1 <= by0 {
+            self.items.clear();
+            return;
+        }
+        let (bw, bh) = ((bx1 - bx0) as usize, (by1 - by0) as usize);
+        let key = (self.name, self.seq);
+        let mut buf = BATCH_LAYERS.with(|l| l.borrow_mut().remove(&key)).unwrap_or_default();
+        if Arc::get_mut(&mut buf).is_none() {
+            buf = Arc::new(Vec::new());
+        }
+        let out = Arc::get_mut(&mut buf).expect("unique");
+        out.clear();
+        out.resize(bw * bh, 0);
+        let items = &self.items;
+        out.par_chunks_mut(bw).enumerate().for_each_init(
+            || vec![[0f32; 4]; bw],
+            |acc, (y, row)| {
+                let py = by0 as f64 + y as f64 + 0.5;
+                let mut any = false;
+                for it in items {
+                    let (ex, ey) = ext(it);
+                    if py < it.cy - ey || py > it.cy + ey {
+                        continue;
+                    }
+                    if !any {
+                        acc.fill([0.0; 4]);
+                        any = true;
+                    }
+                    let from = ((it.cx - ex).floor() as i32 - bx0).clamp(0, bw as i32) as usize;
+                    let to = ((it.cx + ex).ceil() as i32 - bx0).clamp(0, bw as i32) as usize;
+                    let (kx, ky) = (it.src[2] / it.w, it.src[3] / it.h);
+                    let dy = py - it.cy;
+                    for (x, c) in acc.iter_mut().enumerate().take(to).skip(from) {
+                        let dx = bx0 as f64 + x as f64 + 0.5 - it.cx;
+                        // Rotate the destination offset back into the image frame.
+                        let ux = dx * it.cos + dy * it.sin + it.w / 2.0;
+                        let uy = -dx * it.sin + dy * it.cos + it.h / 2.0;
+                        if ux < -1.0 || uy < -1.0 || ux > it.w + 1.0 || uy > it.h + 1.0 {
+                            continue;
+                        }
+                        let p = sample(&it.img, it.src[0] + ux * kx, it.src[1] + uy * ky, it.bounds, false);
+                        let a = p[3] as f32 * it.alpha;
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let k = it.alpha / 255.0;
+                        let keep = 1.0 - a;
+                        c[0] = p[0] as f32 * k + c[0] * keep;
+                        c[1] = p[1] as f32 * k + c[1] * keep;
+                        c[2] = p[2] as f32 * k + c[2] * keep;
+                        c[3] = a + c[3] * keep;
+                    }
+                }
+                if !any {
+                    return;
+                }
+                for (px, c) in row.iter_mut().zip(acc.iter()) {
+                    if c[3] <= 1.0 / 512.0 {
+                        continue;
+                    }
+                    let ch = |v: f32| ((v / c[3] * 255.0).round().clamp(0.0, 255.0)) as u32;
+                    let a = (c[3] * 255.0).round().clamp(0.0, 255.0) as u32;
+                    *px = a << 24 | ch(c[0]) << 16 | ch(c[1]) << 8 | ch(c[2]);
+                }
+            },
+        );
+        screen.blit_device_pixels(Arc::clone(&buf), bw, bh, bx0, by0, &BlitOpts::default());
+        BATCH_LAYERS.with(|l| l.borrow_mut().insert(key, buf));
+        self.seq += 1;
+        self.items.clear();
+    }
 }
 
 /// Rounded-rectangle coverage at device pixel `(x, y)` of a `w`×`h` box with
