@@ -1,6 +1,6 @@
 [package]
 name = "cookie-clicker-tui"
-version = "1.0.3"
+version = "1.1.0"
 edition = "2021"
 description = "Standalone 100% pure-Rust terminal remake of Cookie Clicker v2.053 with Sixel/Kitty graphics, TrueColor block fallback, native audio, and all 4 minigames."
 license = "MIT"
