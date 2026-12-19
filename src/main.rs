@@ -225,6 +225,7 @@ fn run_preview_mode(mut opts: AppOptions, dir: &Path, (cols, rows): (usize, usiz
     // A static preview represents settled levels, not the first animation tick.
     app.game.milk_hd = app.game.milk_h;
     app.game.elder_wrath_d = app.game.elder_wrath as f64 + 1.0;
+    app.game.cookies_d = app.game.cookies;
     // Don't let startup and fixture notifications obscure the previewed controls.
     app.game.notes.clear();
 

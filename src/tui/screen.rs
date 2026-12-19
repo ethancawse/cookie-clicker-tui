@@ -1855,7 +1855,30 @@ impl ScreenBuffer {
         dy: f64,
         opts: &BlitOpts,
     ) {
-        if opts.alpha_scale <= 0.0 || self.pixels.is_none() || bmp.width == 0 || bmp.height == 0 {
+        if bmp.width == 0 || bmp.height == 0 {
+            return;
+        }
+        self.blit_queued(bmp.width, bmp.height, dx, dy, opts, |p| p.pack_bitmap(cache_key, bmp, opts));
+    }
+
+    /// Blit pixels already packed as `0xAARRGGBB` (straight alpha) at an
+    /// integer device-pixel position, without caching. For layers that change
+    /// every frame; `brightness`, `tint` and `silhouette` are not applied.
+    pub fn blit_device_pixels(&mut self, pixels: Arc<Vec<u32>>, width: usize, height: usize, x: i32, y: i32, opts: &BlitOpts) {
+        let Some((cw, ch)) = self.pixels.as_ref().map(|p| (p.cw as f64, p.ch as f64)) else {
+            return;
+        };
+        if width == 0 || height == 0 || pixels.len() < width * height {
+            return;
+        }
+        self.blit_queued(width, height, x as f64 / cw, y as f64 / ch, opts, |_| pixels);
+    }
+
+    fn blit_queued<F>(&mut self, bw: usize, bh: usize, dx: f64, dy: f64, opts: &BlitOpts, pack: F)
+    where
+        F: FnOnce(&mut PixelLayer) -> Arc<Vec<u32>>,
+    {
+        if opts.alpha_scale <= 0.0 || self.pixels.is_none() {
             return;
         }
         let clip = self.get_clip();
@@ -1870,7 +1893,7 @@ impl ScreenBuffer {
         // Visible device-pixel span of the bitmap after the pixel clip.
         let px_clip = self.clip_px();
         let (mut vx0, mut vy0) = (ox, oy);
-        let (mut vx1, mut vy1) = (ox + bmp.width as i32, oy + bmp.height as i32);
+        let (mut vx1, mut vy1) = (ox + bw as i32, oy + bh as i32);
         if let Some([a, b, c, d]) = px_clip {
             vx0 = vx0.max(a);
             vy0 = vy0.max(b);
@@ -1891,9 +1914,8 @@ impl ScreenBuffer {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let packed = self.pixels.as_mut().unwrap().pack_bitmap(cache_key, bmp, opts);
+        let packed = pack(self.pixels.as_mut().unwrap());
         let order = self.pixels.as_ref().unwrap().queue.len() as u32;
-        let (bw, bh) = (bmp.width, bmp.height);
 
         for y in y0..y1 {
             for x in x0..x1 {

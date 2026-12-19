@@ -305,13 +305,17 @@ fn draw_hands(
     screen.pop_clip();
 }
 
+pub(crate) fn bakery_tooltip(g: &GameState) -> String {
+    format!(
+        "<div class=\"name\">{}</div><div class=\"line\"></div>Click to rename your bakery.",
+        bakery_title(g)
+    )
+}
+
 fn add_bakery_hit(screen: &mut ScreenBuffer, g: &GameState, x: i32, y: i32, w: i32) {
     let mut hit = HitRegion::new("bakeryName", x, y, w, 1, 18);
     hit.on_click = Some(HitAction::OpenRenameBakery);
-    hit.tooltip = Some(TooltipSource::Static(format!(
-        "<div class=\"name\">{}</div><div class=\"line\"></div>Click to rename your bakery.",
-        bakery_title(g)
-    )));
+    hit.tooltip = Some(TooltipSource::Static(bakery_tooltip(g)));
     screen.add_hit(hit);
 }
 
@@ -321,33 +325,41 @@ fn add_cookie_hit(screen: &mut ScreenBuffer, mut hit: HitRegion) {
     screen.add_hit(hit);
 }
 
-fn add_wrinkler_hit(screen: &mut ScreenBuffer, g: &GameState, wr: &Wrinkler, rect: PanelRect) {
+pub(crate) fn wrinkler_tooltip(g: &GameState, wr: &Wrinkler) -> String {
     let title = if wr.kind == 1 { "Shiny Wrinkler" } else { "Wrinkler" };
     let sucked_line = if g.has("Eye of the wrinkler") || g.sesame {
         format!("<br>Swallowed: <b>{}</b> cookies", fmt(g, wr.sucked, 0))
     } else {
         "<br>Withers 5% CpS — bursts for <b>&gt;110%</b> cookies when popped!".to_string()
     };
-    let mut hit = HitRegion::new(format!("wrinkler-{}", wr.id), rect.x, rect.y, rect.w, rect.h, 24);
-    hit.on_click = Some(HitAction::ClickWrinkler(wr.id));
-    hit.tooltip = Some(TooltipSource::Static(format!(
+    format!(
         "<div class=\"name\">{title} #{}</div><div class=\"line\"></div>HP: <b>{:.1}</b>{sucked_line}<br><small>Click repeatedly to pop!</small>",
         wr.id + 1,
         wr.hp
-    )));
+    )
+}
+
+fn add_wrinkler_hit(screen: &mut ScreenBuffer, g: &GameState, wr: &Wrinkler, rect: PanelRect) {
+    let mut hit = HitRegion::new(format!("wrinkler-{}", wr.id), rect.x, rect.y, rect.w, rect.h, 24);
+    hit.on_click = Some(HitAction::ClickWrinkler(wr.id));
+    hit.tooltip = Some(TooltipSource::Static(wrinkler_tooltip(g, wr)));
     screen.add_hit(hit);
 }
 
-fn add_tab_hit(screen: &mut ScreenBuffer, g: &GameState, tab: &str, rect: PanelRect) {
-    let mut hit = HitRegion::new(format!("specialTab-{tab}"), rect.x, rect.y, rect.w, rect.h, 28);
-    hit.on_click = Some(HitAction::ToggleSpecialTab(tab.to_string()));
-    hit.tooltip = Some(TooltipSource::Static(if tab == "dragon" {
+pub(crate) fn special_tab_tooltip(g: &GameState, tab: &str) -> String {
+    if tab == "dragon" {
         let dname = DRAGON_LEVELS[g.dragon_level.min(DRAGON_LEVELS.len() - 1)].name;
         format!("<div class=\"name\">{dname}</div><div class=\"line\"></div>Click to manage Krumblor, pet, train, and set Dragon Auras.")
     } else {
         let sname = SANTA_LEVELS[g.santa_level.min(SANTA_LEVELS.len() - 1)];
         format!("<div class=\"name\">{sname}</div><div class=\"line\"></div>Click to evolve Santa and unlock festive upgrades.")
-    }));
+    }
+}
+
+fn add_tab_hit(screen: &mut ScreenBuffer, g: &GameState, tab: &str, rect: PanelRect) {
+    let mut hit = HitRegion::new(format!("specialTab-{tab}"), rect.x, rect.y, rect.w, rect.h, 28);
+    hit.on_click = Some(HitAction::ToggleSpecialTab(tab.to_string()));
+    hit.tooltip = Some(TooltipSource::Static(special_tab_tooltip(g, tab)));
     screen.add_hit(hit);
 }
 
@@ -364,7 +376,7 @@ fn harmful_buff(buff: &Buff) -> bool {
         || buff.mult_cps.is_some_and(|m| m < 1.0)
 }
 
-fn buff_details(buff: &Buff, time: &str) -> String {
+pub(crate) fn buff_details(buff: &Buff, time: &str) -> String {
     format!(
         "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>{time} remaining</small>",
         buff_name(buff), buff.desc
@@ -594,7 +606,7 @@ fn render_minimal_bakery(screen: &mut ScreenBuffer, state: &UiState, g: &GameSta
     }
 }
 
-fn pad_million_cookies(mut s: String, cookies: f64, raw_format: bool) -> String {
+pub(crate) fn pad_million_cookies(mut s: String, cookies: f64, raw_format: bool) -> String {
     if cookies >= 1_000_000.0 && !raw_format {
         if let Some(space_pos) = s.find(' ') {
             let add = match s.find('.') {
@@ -611,6 +623,15 @@ fn pad_million_cookies(mut s: String, cookies: f64, raw_format: bool) -> String 
     s
 }
 
+pub(crate) fn dragon_aura_tooltip(aura: &cookie_engine::data::DragonAuraDef, slot: usize) -> String {
+    format!(
+        "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change {} Dragon Aura.</small>",
+        aura.name,
+        aura.desc,
+        if slot == 0 { "primary" } else { "secondary" }
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_dragon_aura_slot(
     screen: &mut ScreenBuffer,
@@ -625,12 +646,7 @@ fn draw_dragon_aura_slot(
 ) {
     let minimal = screen.minimal;
     let id = if slot == 0 { "dragonAura1" } else { "dragonAura2" };
-    let tip = TooltipSource::Static(format!(
-        "<div class=\"name\">{}</div><div class=\"line\"></div>{}<br><small>Click to change {} Dragon Aura.</small>",
-        aura.name,
-        aura.desc,
-        if slot == 0 { "primary" } else { "secondary" }
-    ));
+    let tip = TooltipSource::Static(dragon_aura_tooltip(aura, slot));
     if !minimal && screen.pixels.is_some() && w >= 8 {
         let hover = over(state, x, y, w, 2);
         let cw_box = 4;
