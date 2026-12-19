@@ -174,6 +174,9 @@ pub struct UiState {
     pub vault_expanded: bool,
     pub compact_store: bool,
     pub shelf_rows: usize,
+    /// Full mode: the `.storeSection` under the pointer last frame, which
+    /// `:hover` keeps expanded (`Shelf as u8`).
+    pub store_hover: Option<u8>,
     pub stats_tab: String,
     pub stats_tab_synced: String,
     pub stats_upg_filter: String,
@@ -273,6 +276,7 @@ impl Default for UiState {
             vault_expanded: false,
             compact_store: false,
             shelf_rows: 1,
+            store_hover: None,
             stats_tab: "overview".to_string(),
             stats_tab_synced: "overview".to_string(),
             stats_upg_filter: "owned".to_string(),
