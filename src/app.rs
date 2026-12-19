@@ -2689,7 +2689,9 @@ impl App {
                 Some("Wizard tower") => self.state.scroll_by("grimoire", delta, 100),
                 _ => {
                     let lay = self.compute_layout();
-                    if self.single_pane() || lay.mid.contains(self.state.mouse.x, self.state.mouse.y) {
+                    if crate::ui::full::View::of(&self.screen).is_some() && lay.mid.contains(self.state.mouse.x, self.state.mouse.y) {
+                        crate::ui::full::middle::scroll_by_keys(&mut self.state, delta);
+                    } else if self.single_pane() || lay.mid.contains(self.state.mouse.x, self.state.mouse.y) {
                         self.state.scroll_by("centerBuildings", delta, 100);
                     } else {
                         self.state.scroll_by("buildings", delta, 100);
