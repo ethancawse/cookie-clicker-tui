@@ -21,6 +21,8 @@ pub enum Family {
     Arial,
     /// `Courier, monospace`.
     Courier,
+    /// `Comic Sans MS` — the `.close` buttons.
+    ComicSans,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,6 +172,13 @@ fn candidates(key: FaceKey) -> Vec<(&'static str, bool, bool)> {
             pick("Courier New.ttf", "Courier New Bold.ttf", "Courier New Italic.ttf", "Courier New Bold Italic.ttf"),
             pick("LiberationMono-Regular.ttf", "LiberationMono-Bold.ttf", "LiberationMono-Italic.ttf", "LiberationMono-BoldItalic.ttf"),
             pick("DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf"),
+        ],
+        Family::ComicSans => vec![
+            pick("comic.ttf", "comicbd.ttf", "comici.ttf", "comicz.ttf"),
+            pick("Comic Sans MS.ttf", "Comic Sans MS Bold.ttf", "Comic Sans MS.ttf", "Comic Sans MS Bold.ttf"),
+            pick("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+            pick("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf", "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"),
+            pick("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"),
         ],
     }
 }

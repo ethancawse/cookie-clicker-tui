@@ -1703,13 +1703,7 @@ fn render_display_mode_selector(
 
     let gap = if btns_w >= 26 || (btns_w >= 14 && btns_w < 24) { 1 } else { 0 };
     let usable = (btns_w - gap * 2).max(3);
-    let active_mode = if state.preferred_display == DisplayMode::Full
-        && state.full_status == FullStatus::Probing
-    {
-        DisplayMode::Full
-    } else {
-        state.effective_display
-    };
+    let active_mode = active_display_mode(state);
 
     let mut bx = btns_x;
     let mut rem_w = usable;
@@ -1727,8 +1721,61 @@ fn render_display_mode_selector(
         };
         let disabled = mode == DisplayMode::Full && state.full_status.is_disabled();
         let is_active = mode == active_mode;
+        let (tip_html, mode_hint) = display_mode_tip(state, mode);
 
-        let (tip_html, mode_hint) = match mode {
+        button(
+            screen,
+            state,
+            bx,
+            ry,
+            bw,
+            label,
+            ButtonOpts {
+                id: format!("displayMode-{}", mode.as_str()),
+                active: is_active,
+                primary: !compact_steam && is_active,
+                disabled,
+                fg: if disabled {
+                    None
+                } else if is_active {
+                    Some(0xffffff)
+                } else {
+                    Some(menu.ink)
+                },
+                on_click: Some(HitAction::SetDisplayMode(mode)),
+                tooltip: Some(TooltipSource::Static(tip_html)),
+                ..Default::default()
+            },
+        );
+        if over(state, bx, ry, bw, 1) {
+            hint = mode_hint;
+        }
+        bx += bw + gap;
+    }
+
+    if desc_w >= 10 {
+        let lbl = "(display mode; F7 cycles)";
+        if screen.pixels.is_some() {
+            label_left(screen, desc_x as f64, ry as f64, desc_w as f64, lbl, 0x8f8f8f, 0.78, 0.85, false, false);
+        } else {
+            screen.draw_text(desc_x, ry, lbl, menu.muted, None, 0, desc_w as usize);
+        }
+    }
+    hint
+}
+
+/// The display mode the selector shows as current.
+pub(crate) fn active_display_mode(state: &UiState) -> DisplayMode {
+    if state.preferred_display == DisplayMode::Full && state.full_status == FullStatus::Probing {
+        DisplayMode::Full
+    } else {
+        state.effective_display
+    }
+}
+
+/// Tooltip HTML and one-line hint for a display mode button.
+pub(crate) fn display_mode_tip(state: &UiState, mode: DisplayMode) -> (String, String) {
+        match mode {
             DisplayMode::Minimal => (
                 "<div class=\"name\">Minimal</div><div class=\"line\"></div>Text-only terminal layout with native borders and labels. No sprite rendering.<br><small>Press F7 to cycle available modes.</small>".to_string(),
                 "Minimal: text-only layout, no sprite rendering (F7 cycles).".to_string(),
@@ -1787,47 +1834,7 @@ fn render_display_mode_selector(
                     format!("Full temporarily unavailable: viewport {width_px}×{height_px} px exceeds 12 MP limit."),
                 ),
             },
-        };
-
-        button(
-            screen,
-            state,
-            bx,
-            ry,
-            bw,
-            label,
-            ButtonOpts {
-                id: format!("displayMode-{}", mode.as_str()),
-                active: is_active,
-                primary: !compact_steam && is_active,
-                disabled,
-                fg: if disabled {
-                    None
-                } else if is_active {
-                    Some(0xffffff)
-                } else {
-                    Some(menu.ink)
-                },
-                on_click: Some(HitAction::SetDisplayMode(mode)),
-                tooltip: Some(TooltipSource::Static(tip_html)),
-                ..Default::default()
-            },
-        );
-        if over(state, bx, ry, bw, 1) {
-            hint = mode_hint;
         }
-        bx += bw + gap;
-    }
-
-    if desc_w >= 10 {
-        let lbl = "(display mode; F7 cycles)";
-        if screen.pixels.is_some() {
-            label_left(screen, desc_x as f64, ry as f64, desc_w as f64, lbl, 0x8f8f8f, 0.78, 0.85, false, false);
-        } else {
-            screen.draw_text(desc_x, ry, lbl, menu.muted, None, 0, desc_w as usize);
-        }
-    }
-    hint
 }
 
 fn render_options_menu_authentic(
