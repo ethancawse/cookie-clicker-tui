@@ -43,14 +43,18 @@ fn free_overlay_row(screen: &ScreenBuffer, x: i32, y: i32, w: i32, h: i32) -> i3
 fn shimmer_hit(s: &Shimmer, x: i32, y: i32, w: i32, h: i32) -> HitRegion {
     let mut hit = HitRegion::new(format!("shimmer-{}", s.id), x, y, w, h, 93);
     hit.on_click = Some(HitAction::ClickShimmer(s.id));
-    hit.tooltip = Some(TooltipSource::Static(if s.kind == "reindeer" {
+    hit.tooltip = Some(shimmer_tooltip(s));
+    hit
+}
+
+pub(crate) fn shimmer_tooltip(s: &Shimmer) -> TooltipSource {
+    TooltipSource::Static(if s.kind == "reindeer" {
         "<div class=\"name\">Reindeer!</div><div class=\"line\"></div>Click fast to catch this festive reindeer!".to_string()
     } else if s.wrath {
         "<div class=\"name\">Wrath Cookie</div><div class=\"line\"></div><span class=\"red\">Click at your own risk... or reward!</span>".to_string()
     } else {
         "<div class=\"name\">Golden Cookie!</div><div class=\"line\"></div><span class=\"green\">Click before it vanishes!</span>".to_string()
-    }));
-    hit
+    })
 }
 
 pub fn render_shimmers(
@@ -59,6 +63,9 @@ pub fn render_shimmers(
     g: &GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::shimmers::render(screen, state, g, sprites, &v);
+    }
     if g.shimmers.is_empty() {
         return;
     }
@@ -371,18 +378,33 @@ pub fn choice_selector_items(g: &GameState, uid: usize) -> Vec<(i32, String)> {
     let uname = UPGRADES.get(uid).map(|u| u.name).unwrap_or("");
     match uname {
         "Milk selector" => {
+            // `main.js:10706`: plain milks (type 0) up to the achievement
+            // rank, then the fanciful ones (type 1: unranked past Plain milk)
+            // with "Fanciful dairy selection", ordered by type.
+            let fanciful = |idx: usize, m: &cookie_engine::data::MilkDef| idx > 1 && m.rank == 0;
+            let has_fancy = g.has("Fanciful dairy selection");
             let mut out = vec![(0, "Automatic".to_string())];
-            for (idx, m) in ALL_MILKS.iter().enumerate().skip(1) {
-                if (m.rank as f64) <= g.milk_progress.floor() || m.rank == 0 {
-                    out.push((idx as i32, m.name.to_string()));
+            for pass in [false, true] {
+                for (idx, m) in ALL_MILKS.iter().enumerate().skip(1) {
+                    if fanciful(idx, m) != pass || (pass && !has_fancy) {
+                        continue;
+                    }
+                    if (m.rank as f64) <= g.milk_progress.floor() {
+                        out.push((idx as i32, m.name.to_string()));
+                    }
                 }
             }
             out
         }
         "Background selector" => {
+            // `main.js:10920`: the later wallpapers need
+            // "Distinguished wallpaper assortment".
+            let has_more = g.has("Distinguished wallpaper assortment");
             let mut out = vec![(0, "Automatic".to_string())];
             for (idx, b) in ALL_BGS.iter().enumerate().skip(1) {
-                out.push((idx as i32, b.name.to_string()));
+                if b.order < 4.9 || has_more {
+                    out.push((idx as i32, b.name.to_string()));
+                }
             }
             out
         }
@@ -653,6 +675,9 @@ pub fn render_choice_selector(
     g: &GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::selectors::render(screen, state, g, sprites, &v);
+    }
     if g.choice_selector_on < 0 {
         return;
     }
@@ -793,6 +818,9 @@ pub fn render_notifications(
     g: &GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::notes::render(screen, state, g, sprites, &v);
+    }
     if g.notes.is_empty() {
         return;
     }
@@ -1015,6 +1043,9 @@ pub fn render_sesame_panel(
     g: &GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::panels::sesame(screen, state, g, sprites, &v);
+    }
     if !g.sesame || !state.show_sesame {
         return;
     }
@@ -1094,46 +1125,7 @@ pub fn render_sesame_panel(
         );
     }
 
-    let mut actions: Vec<(String, String)> = Vec::new();
-    if tab == "golden" {
-        actions.push(("Golden Cookie".into(), "gc".into()));
-        actions.push(("Wrath Cookie".into(), "wrath".into()));
-        actions.push(("Spawn Reindeer".into(), "reindeer".into()));
-        actions.push(("Spawn Wrinkler".into(), "wrinkler".into()));
-        actions.push(("Pop Wrinklers".into(), "popWrinklers".into()));
-        for &(label, force) in GOLDEN_COOKIE_CHOICES {
-            actions.push((label.to_string(), format!("force:{force}")));
-        }
-    } else {
-        for &(lbl, key) in &[
-            ("Ascend", "ascend"),
-            ("x10", "x10"),
-            ("/10", "d10"),
-            ("x1k", "x1000"),
-            ("/1k", "d1000"),
-            ("Buy 100 all", "buy100"),
-            ("Sell 100 all", "sell100"),
-            ("+10 lumps", "lumps10"),
-            ("+1k lumps", "lumps1k"),
-            ("Reset levels", "resetLevels"),
-            ("HC x1k", "hc1k"),
-            ("Ruin The Fun", "ruin"),
-            ("All debugs", "allDebugs"),
-            ("No upgrades", "noUpgrades"),
-            ("All upgrades", "allUpgrades"),
-            ("No achievs", "noAchievs"),
-            ("All achievs", "allAchievs"),
-            ("Reset specials", "resetSpecials"),
-            ("Max specials", "maxSpecials"),
-            ("Reset refills", "resetRefills"),
-            ("Re-seed", "reseed"),
-            ("Max heralds", "maxHeralds"),
-            ("Minigames Lv10", "mgLv10"),
-            ("Wipe", "wipe"),
-        ] {
-            actions.push((lbl.to_string(), key.to_string()));
-        }
-    }
+    let actions = sesame_actions(tab);
 
     let mut ay = tab_y + 2;
     if has_px {
@@ -1175,6 +1167,51 @@ pub fn render_sesame_panel(
     }
 }
 
+/// The dev panel's buttons for `tab`: (label, `SesameAction` key).
+pub(crate) fn sesame_actions(tab: &str) -> Vec<(String, String)> {
+    let mut actions: Vec<(String, String)> = Vec::new();
+    if tab == "golden" {
+        actions.push(("Golden Cookie".into(), "gc".into()));
+        actions.push(("Wrath Cookie".into(), "wrath".into()));
+        actions.push(("Spawn Reindeer".into(), "reindeer".into()));
+        actions.push(("Spawn Wrinkler".into(), "wrinkler".into()));
+        actions.push(("Pop Wrinklers".into(), "popWrinklers".into()));
+        for &(label, force) in GOLDEN_COOKIE_CHOICES {
+            actions.push((label.to_string(), format!("force:{force}")));
+        }
+    } else {
+        for &(lbl, key) in &[
+            ("Ascend", "ascend"),
+            ("x10", "x10"),
+            ("/10", "d10"),
+            ("x1k", "x1000"),
+            ("/1k", "d1000"),
+            ("Buy 100 all", "buy100"),
+            ("Sell 100 all", "sell100"),
+            ("+10 lumps", "lumps10"),
+            ("+1k lumps", "lumps1k"),
+            ("Reset levels", "resetLevels"),
+            ("HC x1k", "hc1k"),
+            ("Ruin The Fun", "ruin"),
+            ("All debugs", "allDebugs"),
+            ("No upgrades", "noUpgrades"),
+            ("All upgrades", "allUpgrades"),
+            ("No achievs", "noAchievs"),
+            ("All achievs", "allAchievs"),
+            ("Reset specials", "resetSpecials"),
+            ("Max specials", "maxSpecials"),
+            ("Reset refills", "resetRefills"),
+            ("Re-seed", "reseed"),
+            ("Max heralds", "maxHeralds"),
+            ("Minigames Lv10", "mgLv10"),
+            ("Wipe", "wipe"),
+        ] {
+            actions.push((lbl.to_string(), key.to_string()));
+        }
+    }
+    actions
+}
+
 /* ============================================================================
    4B. SLEEP MODE OVERLAY
    ============================================================================ */
@@ -1185,6 +1222,9 @@ pub fn render_sleep_overlay(
     g: &GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::panels::sleep(screen, state, g, sprites, &v);
+    }
     if !g.timedout {
         return;
     }
@@ -1359,6 +1399,9 @@ pub fn render_game_prompt(
     g: &mut GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::prompts::render(screen, state, g, sprites, &v);
+    }
     if !g.prompt_on {
         return;
     }
@@ -2427,6 +2470,9 @@ pub fn render_custom_modal(
     state: &UiState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::panels::custom_modal(screen, state, sprites, &v);
+    }
     let Some(ref m) = state.custom_modal else {
         return;
     };
@@ -2471,11 +2517,39 @@ pub fn render_custom_modal(
    7. HELP & SHORTCUTS OVERLAY
    ============================================================================ */
 
+/// Help overlay rows (key, description); sections start at 0, 6 and 13.
+pub(crate) const HELP_TIPS: &[(&str, &str)] = &[
+    ("Left Click", "Click Cookie, Golden/Wrath Cookies, Wrinklers, Store, Menus, Minigames"),
+    ("Right Click", "Quick-sell 1 building in Store · Unslot spirit in Pantheon"),
+    ("Shift + Click", "Buy or sell 100 · Vault an upgrade · Plant multiple seeds"),
+    ("Ctrl + Click", "Buy or sell 10 · Shift+Ctrl on a seed harvests mature plants of that type"),
+    ("Drag & Drop", "Drag spirits to sockets in Pantheon · Pan Ascension constellation"),
+    ("Mouse Wheel", "Scroll panels/lists · Zoom Ascension · Click cookie (Trigger finger)"),
+    ("Space / Enter", "Bake · Enter activates the focused control when navigating"),
+    ("Ctrl+S / S", "Save game immediately (autosaves every 60s)"),
+    ("Ctrl+O / E", "Import Save (Ctrl+O) · Export Save (E / Ctrl+E)"),
+    ("O / T / I / A", "Options · Stats (Tab cycles tabs) · Info · Legacy / Ascend"),
+    ("N / G / U", "Rename Bakery · Pop active Golden Cookie/Reindeer · Harvest Lump"),
+    ("B / C / M", "Toggle Buy/Sell · Toggle Store Cards/List · Mute/Unmute SFX"),
+    ("1 / 2 / 3 / 4", "Toggle Garden / Stock Market / Pantheon / Grimoire (when Lv.1+)"),
+    ("Tab/Shift+Tab", "Next/previous visible minigame control · Enter to use · Esc to leave focus"),
+    ("Up/Dn/PgUp/Dn", "Scroll active panel/menu/store (or pan Ascension map)"),
+    ("Left / Right", "Switch panes in a narrow window (under 36 columns)"),
+    ("Tab / Esc", "Cycle menu sections or prompt buttons · Close a menu"),
+    ("F7", "Cycle available display modes (Minimal / Classic / Full)"),
+    ("Ctrl+L", "Force full redraw · [ and ] scroll tooltips"),
+    ("X / V / Z", "Shift / Ctrl / both on the focused or hovered control"),
+    ("? / F1 / Q", "Show help · Q saves and quits during play"),
+];
+
 pub fn render_help_overlay(
     screen: &mut ScreenBuffer,
     state: &mut UiState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::panels::help(screen, state, sprites, &v);
+    }
     if !state.show_help {
         return;
     }
@@ -2485,29 +2559,7 @@ pub fn render_help_overlay(
     back.on_click = Some(HitAction::HelpClose);
     screen.add_hit(back);
 
-    const TIPS: &[(&str, &str)] = &[
-        ("Left Click", "Click Cookie, Golden/Wrath Cookies, Wrinklers, Store, Menus, Minigames"),
-        ("Right Click", "Quick-sell 1 building in Store · Unslot spirit in Pantheon"),
-        ("Shift + Click", "Buy or sell 100 · Vault an upgrade · Plant multiple seeds"),
-        ("Ctrl + Click", "Buy or sell 10 · Shift+Ctrl on a seed harvests mature plants of that type"),
-        ("Drag & Drop", "Drag spirits to sockets in Pantheon · Pan Ascension constellation"),
-        ("Mouse Wheel", "Scroll panels/lists · Zoom Ascension · Click cookie (Trigger finger)"),
-        ("Space / Enter", "Bake · Enter activates the focused control when navigating"),
-        ("Ctrl+S / S", "Save game immediately (autosaves every 60s)"),
-        ("Ctrl+O / E", "Import Save (Ctrl+O) · Export Save (E / Ctrl+E)"),
-        ("O / T / I / A", "Options · Stats (Tab cycles tabs) · Info · Legacy / Ascend"),
-        ("N / G / U", "Rename Bakery · Pop active Golden Cookie/Reindeer · Harvest Lump"),
-        ("B / C / M", "Toggle Buy/Sell · Toggle Store Cards/List · Mute/Unmute SFX"),
-        ("1 / 2 / 3 / 4", "Toggle Garden / Stock Market / Pantheon / Grimoire (when Lv.1+)"),
-        ("Tab/Shift+Tab", "Next/previous visible minigame control · Enter to use · Esc to leave focus"),
-        ("Up/Dn/PgUp/Dn", "Scroll active panel/menu/store (or pan Ascension map)"),
-        ("Left / Right", "Switch panes in a narrow window (under 36 columns)"),
-        ("Tab / Esc", "Cycle menu sections or prompt buttons · Close a menu"),
-        ("F7", "Cycle available display modes (Minimal / Classic / Full)"),
-        ("Ctrl+L", "Force full redraw · [ and ] scroll tooltips"),
-        ("X / V / Z", "Shift / Ctrl / both on the focused or hovered control"),
-        ("? / F1 / Q", "Show help · Q saves and quits during play"),
-    ];
+    const TIPS: &[(&str, &str)] = HELP_TIPS;
 
     enum HelpRow {
         Sec(&'static str),
@@ -2851,6 +2903,9 @@ pub fn render_tooltip(
     g: &GameState,
     sprites: &mut SpriteAtlas,
 ) {
+    if let Some(v) = crate::ui::full::View::of(screen) {
+        return crate::ui::full::overlays::tooltip::render(screen, state, g, sprites, &v);
+    }
     state.tooltip_rect = None;
     let mut mouse = state.mouse;
     let hit = if state.minigame_focus.is_empty() {

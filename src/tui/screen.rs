@@ -500,6 +500,9 @@ pub struct HitRegion {
     pub drop_slot: Option<usize>,
     pub tooltip: Option<TooltipSource>,
     pub order: u32,
+    /// Full mode: the element's exact box `[x, y, w, h]` in CSS px, before
+    /// rounding to cells and clipping (tooltip anchoring uses it).
+    pub px: Option<[f64; 4]>,
     ellipse: Option<Ellipse>,
 }
 
@@ -521,6 +524,7 @@ impl HitRegion {
             drop_slot: None,
             tooltip: None,
             order: 0,
+            px: None,
             ellipse: None,
         }
     }
