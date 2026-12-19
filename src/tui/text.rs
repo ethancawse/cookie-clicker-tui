@@ -253,7 +253,7 @@ pub fn line_metrics(font: &Font) -> LineMetrics {
     }
 }
 
-/// Chrome's synthetic small caps scale.
+/// Chrome's synthetic small caps scale, for faces without `smcp`.
 const SMALL_CAPS: f64 = 0.7;
 
 struct Shaped {
@@ -269,10 +269,14 @@ fn shape(font: &Font, text: &str, letter_spacing: f64) -> (Vec<Shaped>, f64) {
     let Some(primary) = face_for(font) else {
         return (Vec::new(), 0.0);
     };
-    let mut out = Vec::with_capacity(text.len());
+    // Like Blink: OpenType small capitals when the face has them, otherwise
+    // lowercase is synthesized as scaled-down capitals.
+    let real_small_caps = font.small_caps && primary.font.has_small_caps();
+    let mut out: Vec<Shaped> = Vec::with_capacity(text.len());
     let mut pen = 0.0;
     for c in text.chars() {
-        let (c, size) = if font.small_caps && c.is_lowercase() {
+        let lower = font.small_caps && c.is_lowercase();
+        let (c, size) = if lower && !real_small_caps {
             (c.to_uppercase().next().unwrap_or(c), font.size * SMALL_CAPS)
         } else {
             (c, font.size)
@@ -289,12 +293,20 @@ fn shape(font: &Font, text: &str, letter_spacing: f64) -> (Vec<Shaped>, f64) {
                 chosen = (fb, gid);
             }
         }
-        let (face, gid) = chosen;
+        let (face, mut gid) = chosen;
+        if lower && real_small_caps && Arc::ptr_eq(&face, &primary) {
+            gid = face.font.small_cap(gid);
+        }
         let adv = if gid == 0 && c == ' ' {
             face.font.em as f64 / 4.0
         } else {
             face.font.glyph_advance(gid) as f64
         };
+        if let Some(prev) = out.last() {
+            if Arc::ptr_eq(&prev.face, &face) && prev.size == size {
+                pen += face.font.kerning(prev.gid, gid) as f64 * size / face.font.em as f64;
+            }
+        }
         out.push(Shaped { face: Arc::clone(&face), gid, x: pen, size });
         pen += adv * size / face.font.em as f64 + letter_spacing;
     }

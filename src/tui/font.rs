@@ -49,6 +49,13 @@ pub(crate) struct ParsedFont {
     pub ascent: i32,
     pub descent: i32,
     pub line_gap: i32,
+    /// GSUB `smcp` lookups, each a list of single-substitution subtable offsets.
+    smcp: Vec<Vec<usize>>,
+    /// GPOS `kern` lookups, each a list of pair-adjustment subtable offsets.
+    kern: Vec<Vec<usize>>,
+    /// Legacy `kern` format 0 pairs (offset of the first pair, count), used
+    /// like HarfBuzz when GPOS has no `kern` feature for Latin.
+    kern_pairs: (usize, usize),
 }
 
 pub(crate) const MERRIWEATHER_BLACK_DATA: &[u8] = MERRIWEATHER_BLACK;
@@ -85,6 +92,9 @@ impl ParsedFont {
         let mut loca = 0usize;
         let mut hhea = 0usize;
         let mut hmtx = 0usize;
+        let mut gsub = 0usize;
+        let mut gpos = 0usize;
+        let mut kern = 0usize;
         for i in 0..num_tables {
             let p = 12 + 16 * i;
             if p + 12 > data.len() {
@@ -99,6 +109,9 @@ impl ParsedFont {
                 b"loca" => loca = off,
                 b"hhea" => hhea = off,
                 b"hmtx" => hmtx = off,
+                b"GSUB" => gsub = off,
+                b"GPOS" => gpos = off,
+                b"kern" => kern = off,
                 _ => {}
             }
         }
@@ -158,7 +171,15 @@ impl ParsedFont {
             ascent,
             descent,
             line_gap,
+            smcp: Vec::new(),
+            kern: Vec::new(),
+            kern_pairs: (0, 0),
         };
+        f.smcp = f.feature_lookups(gsub, b"smcp", 1, 7);
+        f.kern = f.feature_lookups(gpos, b"kern", 2, 9);
+        if f.kern.is_empty() {
+            f.kern_pairs = f.legacy_kern_pairs(kern);
+        }
         let zero = f.glyph_id(48);
         let h_id = f.glyph_id(72);
         f.advance = f.glyph_advance(zero);
@@ -182,6 +203,271 @@ impl ParsedFont {
 
     pub(crate) fn data_clone(&self) -> Vec<u8> {
         self.data.clone()
+    }
+
+    /* OpenType layout: only what Chrome applies to the game's Latin text,
+       `smcp` for `font-variant: small-caps` and `kern` pair adjustments.
+       Reads are bounds-checked: malformed tables yield zero counts. */
+
+    fn g16(&self, p: usize) -> u16 {
+        self.data.get(p..p + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn g32(&self, p: usize) -> u32 {
+        (self.g16(p) as u32) << 16 | self.g16(p + 2) as u32
+    }
+
+    /// Feature indices of the Latin (else default) script's default language.
+    fn latin_features(&self, table: usize) -> Vec<u16> {
+        let scripts = table + self.g16(table + 4) as usize;
+        let n = self.g16(scripts) as usize;
+        let find = |tag: &[u8]| {
+            (0..n).map(|i| scripts + 2 + 6 * i).find(|&rec| self.data.get(rec..rec + 4) == Some(tag))
+        };
+        let Some(rec) = find(b"latn").or_else(|| find(b"DFLT")) else {
+            return Vec::new();
+        };
+        let script = scripts + self.g16(rec + 4) as usize;
+        if self.g16(script) == 0 {
+            return Vec::new();
+        }
+        let lang = script + self.g16(script) as usize;
+        let mut out: Vec<u16> = (0..self.g16(lang + 4) as usize).map(|i| self.g16(lang + 6 + 2 * i)).collect();
+        let required = self.g16(lang + 2);
+        if required != 0xffff {
+            out.push(required);
+        }
+        out
+    }
+
+    /// Subtables of each lookup `feature` uses for Latin text in the
+    /// GSUB/GPOS table at `table`, in lookup order, unwrapping `extension`
+    /// lookups to `kind`.
+    fn feature_lookups(&self, table: usize, feature: &[u8; 4], kind: u16, extension: u16) -> Vec<Vec<usize>> {
+        if table == 0 {
+            return Vec::new();
+        }
+        let enabled = self.latin_features(table);
+        let features = table + self.g16(table + 6) as usize;
+        let lookups = table + self.g16(table + 8) as usize;
+        let mut indices: Vec<u16> = Vec::new();
+        for &i in &enabled {
+            let rec = features + 2 + 6 * i as usize;
+            if i >= self.g16(features) || self.data.get(rec..rec + 4) != Some(&feature[..]) {
+                continue;
+            }
+            let ft = features + self.g16(rec + 4) as usize;
+            for j in 0..self.g16(ft + 2) as usize {
+                indices.push(self.g16(ft + 4 + 2 * j));
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        let count = self.g16(lookups);
+        indices
+            .into_iter()
+            .filter(|&idx| idx < count)
+            .map(|idx| {
+                let lookup = lookups + self.g16(lookups + 2 + 2 * idx as usize) as usize;
+                let ty = self.g16(lookup);
+                (0..self.g16(lookup + 4) as usize)
+                    .filter_map(|k| {
+                        let sub = lookup + self.g16(lookup + 6 + 2 * k) as usize;
+                        if ty == kind {
+                            Some(sub)
+                        } else if ty == extension && self.g16(sub) == 1 && self.g16(sub + 2) == kind {
+                            Some(sub + self.g32(sub + 4) as usize)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<usize>>()
+            })
+            .filter(|subtables| !subtables.is_empty())
+            .collect()
+    }
+
+    /// The first horizontal format 0 subtable of a version 0 `kern` table.
+    fn legacy_kern_pairs(&self, kern: usize) -> (usize, usize) {
+        if kern == 0 || self.g16(kern) != 0 {
+            return (0, 0);
+        }
+        let mut sub = kern + 4;
+        for _ in 0..self.g16(kern + 2) {
+            let (len, coverage) = (self.g16(sub + 2) as usize, self.g16(sub + 4));
+            // Format 0, horizontal, not minimum or cross-stream.
+            if coverage >> 8 == 0 && coverage & 0x7 == 1 {
+                return (sub + 14, self.g16(sub + 6) as usize);
+            }
+            if len == 0 {
+                break;
+            }
+            sub += len;
+        }
+        (0, 0)
+    }
+
+    fn coverage_index(&self, cov: usize, gid: u16) -> Option<usize> {
+        let n = self.g16(cov + 2) as usize;
+        let (mut lo, mut hi) = (0, n);
+        match self.g16(cov) {
+            1 => {
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let g = self.g16(cov + 4 + 2 * mid);
+                    match g.cmp(&gid) {
+                        std::cmp::Ordering::Equal => return Some(mid),
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                    }
+                }
+                None
+            }
+            2 => {
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let r = cov + 4 + 6 * mid;
+                    let (start, end) = (self.g16(r), self.g16(r + 2));
+                    if gid < start {
+                        hi = mid;
+                    } else if gid > end {
+                        lo = mid + 1;
+                    } else {
+                        return Some(self.g16(r + 4) as usize + (gid - start) as usize);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn class_of(&self, def: usize, gid: u16) -> usize {
+        match self.g16(def) {
+            1 => {
+                let start = self.g16(def + 2);
+                if gid >= start && gid - start < self.g16(def + 4) {
+                    self.g16(def + 6 + 2 * (gid - start) as usize) as usize
+                } else {
+                    0
+                }
+            }
+            2 => {
+                let (mut lo, mut hi) = (0, self.g16(def + 2) as usize);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let r = def + 4 + 6 * mid;
+                    if gid < self.g16(r) {
+                        hi = mid;
+                    } else if gid > self.g16(r + 2) {
+                        lo = mid + 1;
+                    } else {
+                        return self.g16(r + 4) as usize;
+                    }
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the face has OpenType small capitals; Chrome synthesizes
+    /// them only when it doesn't.
+    pub(crate) fn has_small_caps(&self) -> bool {
+        !self.smcp.is_empty()
+    }
+
+    /// `gid` after the `smcp` lookups.
+    pub(crate) fn small_cap(&self, gid: usize) -> usize {
+        let mut g = gid as u16;
+        for lookup in &self.smcp {
+            for &sub in lookup {
+                let Some(ci) = self.coverage_index(sub + self.g16(sub + 2) as usize, g) else {
+                    continue;
+                };
+                match self.g16(sub) {
+                    1 => g = g.wrapping_add(self.g16(sub + 4)),
+                    2 if ci < self.g16(sub + 4) as usize => g = self.g16(sub + 6 + 2 * ci),
+                    _ => {}
+                }
+                break;
+            }
+        }
+        g as usize
+    }
+
+    /// `kern` advance adjustment between `left` and `right`, in font units.
+    pub(crate) fn kerning(&self, left: usize, right: usize) -> i32 {
+        let (left, right) = (left as u16, right as u16);
+        let (pairs, count) = self.kern_pairs;
+        if count > 0 {
+            let key = (left as u32) << 16 | right as u32;
+            let (mut lo, mut hi) = (0, count);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let rec = pairs + 6 * mid;
+                match self.g32(rec).cmp(&key) {
+                    std::cmp::Ordering::Equal => return self.g16(rec + 4) as i16 as i32,
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                }
+            }
+            return 0;
+        }
+        let mut total = 0;
+        for lookup in &self.kern {
+            for &sub in lookup {
+                let Some(ci) = self.coverage_index(sub + self.g16(sub + 2) as usize, left) else {
+                    continue;
+                };
+                let (vf1, vf2) = (self.g16(sub + 4), self.g16(sub + 6));
+                let (s1, s2) = (2 * vf1.count_ones() as usize, 2 * vf2.count_ones() as usize);
+                let x_advance = |rec: usize| {
+                    if vf1 & 4 == 0 {
+                        0
+                    } else {
+                        self.g16(rec + 2 * (vf1 & 3).count_ones() as usize) as i16 as i32
+                    }
+                };
+                match self.g16(sub) {
+                    1 => {
+                        if ci >= self.g16(sub + 8) as usize {
+                            continue;
+                        }
+                        let set = sub + self.g16(sub + 10 + 2 * ci) as usize;
+                        let stride = 2 + s1 + s2;
+                        let (mut lo, mut hi) = (0, self.g16(set) as usize);
+                        let mut found = None;
+                        while lo < hi {
+                            let mid = (lo + hi) / 2;
+                            let rec = set + 2 + stride * mid;
+                            match self.g16(rec).cmp(&right) {
+                                std::cmp::Ordering::Equal => {
+                                    found = Some(rec);
+                                    break;
+                                }
+                                std::cmp::Ordering::Less => lo = mid + 1,
+                                std::cmp::Ordering::Greater => hi = mid,
+                            }
+                        }
+                        // A format 1 subtable applies only to listed pairs.
+                        let Some(rec) = found else { continue };
+                        total += x_advance(rec + 2);
+                    }
+                    2 => {
+                        let c1 = self.class_of(sub + self.g16(sub + 8) as usize, left);
+                        let c2 = self.class_of(sub + self.g16(sub + 10) as usize, right);
+                        let (n1, n2) = (self.g16(sub + 12) as usize, self.g16(sub + 14) as usize);
+                        if c1 < n1 && c2 < n2 {
+                            total += x_advance(sub + 16 + (c1 * n2 + c2) * (s1 + s2));
+                        }
+                    }
+                    _ => continue,
+                }
+                break;
+            }
+        }
+        total
     }
 
     pub(crate) fn glyph_advance(&self, id: usize) -> u16 {
