@@ -92,8 +92,11 @@ pub(super) fn backdrop(screen: &mut ScreenBuffer, sprites: &mut SpriteAtlas, css
     css::paint(screen, css, sec, &key, &opts, |x, y, _, _| {
         let vx = (x0 as f64 + x as f64 + 0.5) / z;
         let vy = (y0 as f64 + y as f64 + 0.5) / z;
+        // `fillPattern` draws each 512px tile with `drawImage`, smoothing
+        // the 256px grandma backgrounds and clamping at tile edges.
         let tile = |img: &DecodedImage| {
-            sample_nearest(img, vx.rem_euclid(512.0) * img.width as f64 / 512.0, vy.rem_euclid(512.0) * img.height as f64 / 512.0)
+            let (sx, sy) = (vx.rem_euclid(512.0) * img.width as f64 / 512.0, vy.rem_euclid(512.0) * img.height as f64 / 512.0);
+            if img.width == 512 && img.height == 512 { sample_nearest(img, sx, sy) } else { sample_linear(img, sx, sy) }
         };
         let mut b = tile(&bg);
         if let Some(f) = &fade_img {
